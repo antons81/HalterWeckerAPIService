@@ -10,7 +10,7 @@ Group=deploy
 WorkingDirectory=/srv/haltewecker/pipeline/HalterWeckerAPIService
 Environment=REPO=/srv/haltewecker/pipeline/HalterWeckerAPIService
 Environment=DATA_ROOT=/srv/haltewecker/data
-Environment=HALTEWECKER_INCREMENTAL_PROVIDER_IDS=israel-mot,ttc-surface,ttc-subway,norway,sweden,poland-warsaw,poland-wkd,511-bay-area,australia-translink-seq,australia-transport-nsw,cta-chicago,mbta-boston,stm-montreal
+Environment=HALTEWECKER_INCREMENTAL_PROVIDER_IDS=ttc-surface,ttc-subway,norway,sweden,poland-warsaw,poland-wkd,511-bay-area,australia-translink-seq,australia-transport-nsw,cta-chicago,mbta-boston,stm-montreal
 Environment=HALTEWECKER_INCREMENTAL_PRODUCTION=0
 Environment=HALTEWECKER_RUNTIME_PROVIDER_IDS=
 Environment=HALTEWECKER_INCREMENTAL_MIN_FREE_GB=20

@@ -195,6 +195,16 @@ class ConsumerPreflightTests(unittest.TestCase):
                 check["hasSchedule"] = False
             exec(compile(STATIC_CITY_PROBE, "candidate HTTP probe", "exec"), {})
 
+    def test_board_timeout_identifies_the_candidate_and_query(self):
+        check = {"cityID": "wien", "stopID": "stop-1", "backend": "fallback",
+                 "from": "2026-11-27T00:00:00", "to": "2026-11-27T23:59:59"}
+        plan = {"releaseID": "candidate", "checks": [check]}
+        with patch.object(sys, "argv", ["probe", "plan.json"]), \
+             patch("builtins.open", return_value=io.StringIO(json.dumps(plan))), \
+             patch("urllib.request.urlopen", side_effect=TimeoutError):
+            with self.assertRaisesRegex(RuntimeError, "release=candidate city=wien stop=stop-1 .*backend=fallback"):
+                exec(compile(STATIC_CITY_PROBE, "candidate HTTP probe", "exec"), {})
+
     def test_fixed_smoke_stop_can_have_no_services_without_hiding_city_loss(self):
         cities = ("wien", "helsinki", "bochum", "berlin")
         plan = {"releaseID": "candidate", "supportedCities": 4, "apiCities": 4,

@@ -322,10 +322,12 @@ fi
 # The selected providers use incremental artifacts only as build caches. Every
 # provider is still imported into the single full SQLite database.
 if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
-  configured_incremental_providers="${HALTEWECKER_INCREMENTAL_PROVIDER_IDS-israel-mot,ttc-surface,ttc-subway,norway,sweden,poland-warsaw,poland-wkd,511-bay-area,australia-translink-seq,australia-transport-nsw,cta-chicago,mbta-boston,stm-montreal}"
-  expected_incremental_providers="israel-mot,ttc-surface,ttc-subway,norway,sweden,poland-warsaw,poland-wkd,511-bay-area,australia-translink-seq,australia-transport-nsw,cta-chicago,mbta-boston,stm-montreal"
-  if [[ "$configured_incremental_providers" != "$expected_incremental_providers" ]]; then
-    echo "[StopData] ERROR: incremental cache allowlist must match the 13 approved providers" >&2
+  expected_incremental_providers="ttc-surface,ttc-subway,norway,sweden,poland-warsaw,poland-wkd,511-bay-area,australia-translink-seq,australia-transport-nsw,cta-chicago,mbta-boston,stm-montreal"
+  configured_incremental_providers="${HALTEWECKER_INCREMENTAL_PROVIDER_IDS-$expected_incremental_providers}"
+  # Older installed units still pass the former exact list. Never forward Israel to the build.
+  if [[ "$configured_incremental_providers" != "$expected_incremental_providers" &&
+        "$configured_incremental_providers" != "israel-mot,$expected_incremental_providers" ]]; then
+    echo "[StopData] ERROR: incremental cache allowlist must match the 12 approved providers" >&2
     exit 64
   fi
   HALTEWECKER_INCREMENTAL_PROVIDER_IDS="$expected_incremental_providers"

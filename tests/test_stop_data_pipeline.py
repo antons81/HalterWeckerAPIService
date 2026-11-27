@@ -21,7 +21,7 @@ NIGHTLY_WRAPPER = REPOSITORY_ROOT / "scripts" / "update_stop_data_wrapper.sh"
 NIGHTLY_SERVICE = REPOSITORY_ROOT / "deploy" / "systemd" / "haltewecker-stop-data.service"
 NIGHTLY_TIMER = REPOSITORY_ROOT / "deploy" / "systemd" / "haltewecker-stop-data.timer"
 INCREMENTAL_PROVIDERS = (
-    "israel-mot,ttc-surface,ttc-subway,norway,sweden,poland-warsaw,poland-wkd,"
+    "ttc-surface,ttc-subway,norway,sweden,poland-warsaw,poland-wkd,"
     "511-bay-area,australia-translink-seq,australia-transport-nsw,cta-chicago,"
     "mbta-boston,stm-montreal"
 )
@@ -989,9 +989,19 @@ assert callable(validate_validation_receipt)
             HALTEWECKER_INCREMENTAL_PROVIDER_IDS=INCREMENTAL_PROVIDERS + ",germany",
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("allowlist must match the 13 approved providers", result.stderr)
+        self.assertIn("allowlist must match the 12 approved providers", result.stderr)
         self.assertEqual(os.readlink(self.data_root / "current-release"), previous_release)
         self.assertEqual(os.readlink(self.data_root / "current"), previous_stops)
+
+    def test_previous_installed_allowlist_excludes_retired_provider_from_build(self) -> None:
+        self.configure_resume_pointer_layout()
+        result = self.run_pipeline(
+            USE_DEFAULT_PRODUCTION="1", HALTEWECKER_ACTIVATION_DRY_RUN="1",
+            HALTEWECKER_INCREMENTAL_PROVIDER_IDS="israel-mot," + INCREMENTAL_PROVIDERS,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"incrementalProviders={INCREMENTAL_PROVIDERS} ", result.stdout)
+        self.assertNotIn("incrementalProviders=israel-mot,", result.stdout)
 
     def test_incremental_cache_providers_are_not_runtime_shards(self) -> None:
         self.configure_resume_pointer_layout()

@@ -54,10 +54,16 @@ def board(city, stop, start, end):
     zone = check.get("timezone", "Europe/Berlin")
     lower, upper = parse_iso_boundary(start, zone).timestamp(), parse_iso_boundary(end, zone).timestamp()
     query = urlencode(dict(cityID=city, stopID=stop, limit=3, **{"from": start, "to": end}))
-    with urlopen(root + "/static-departures/board?" + query, timeout=30) as response:
-        if response.status != 200:
-            raise RuntimeError("candidate city is unavailable: " + city)
-        payload = json.load(response)
+    try:
+        with urlopen(root + "/static-departures/board?" + query, timeout=30) as response:
+            if response.status != 200:
+                raise RuntimeError("candidate city is unavailable: " + city)
+            payload = json.load(response)
+    except TimeoutError as error:
+        raise RuntimeError(
+            f"candidate board timed out: release={plan['releaseID']} city={city} stop={stop} "
+            f"from={start} to={end} backend={check['backend']} timeout=30s"
+        ) from error
     if not isinstance(payload.get("departures"), list):
         raise RuntimeError("invalid candidate board: " + city)
     epochs = [departure_datetime(row, zone).timestamp() for row in payload["departures"]]
