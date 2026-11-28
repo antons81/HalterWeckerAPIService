@@ -339,7 +339,11 @@ source_ids = [
     or source.get(\"importIntoStaticDepartures\") is True
 ]
 sources = {\"germany\": artifact(\"germany\"), \"swiss\": artifact(\"swiss\")}
-external = {source_id: artifact(source_id) for source_id in source_ids}
+external = {
+    source_id: artifact(source_id)
+    for source_id in source_ids
+    if source_id != os.environ.get("OMIT_EXTERNAL_SOURCE")
+}
 output.write_text(json.dumps({\"sources\": sources, \"external\": external, \"nlFailure\": None}), encoding=\"utf-8\")
 PY
     exit 0
@@ -1863,6 +1867,50 @@ assert callable(validate_validation_receipt)
         self.assertEqual((source / "manifest.json").read_bytes(), source_manifest)
         self.assertEqual(os.path.realpath(self.data_root / "current"), str(source))
         self.assertFalse(list((self.data_root / "releases").glob(".no-activate-*")))
+
+    def test_source_continuity_allows_any_external_feed_retired_from_registry(self) -> None:
+        self.configure_resume_pointer_layout()
+        old_release = self.data_root / "releases" / "old"
+        (old_release / "gtfs-artifacts.json").write_text(json.dumps({
+            "sources": {"germany": {"path": "old-germany.zip"}},
+            "external": {
+                "israel-mot": {"path": "old-israel.zip"},
+                "retired-external-fixture": {"path": "old-retired.zip"},
+                "sweden": {"path": "old-sweden.zip"},
+            },
+        }), encoding="utf-8")
+
+        result = self.run_pipeline(USE_DEFAULT_PRODUCTION="1", HALTEWECKER_ACTIVATION_DRY_RUN="1")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("retiredExternalSources=israel-mot,retired-external-fixture", result.stdout)
+        self.assertIn("stage=validation status=PASS", result.stdout)
+
+    def test_source_continuity_still_rejects_missing_primary_feed(self) -> None:
+        self.configure_resume_pointer_layout()
+        old_release = self.data_root / "releases" / "old"
+        (old_release / "gtfs-artifacts.json").write_text(json.dumps({
+            "sources": {"missing-primary": {"path": "old-primary.zip"}},
+            "external": {"missing-primary": {"path": "old-external.zip"}},
+        }), encoding="utf-8")
+
+        result = self.run_pipeline(USE_DEFAULT_PRODUCTION="1", HALTEWECKER_ACTIVATION_DRY_RUN="1")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Candidate lost sources from active release: missing-primary", result.stderr)
+        self.assertFalse((self.root / "static-calls.log").exists())
+
+    def test_source_validation_still_rejects_missing_registered_external_feed(self) -> None:
+        self.configure_resume_pointer_layout()
+        result = self.run_pipeline(
+            USE_DEFAULT_PRODUCTION="1",
+            HALTEWECKER_ACTIVATION_DRY_RUN="1",
+            OMIT_EXTERNAL_SOURCE="sweden",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Static-enabled source is missing from import plan: sweden", result.stderr)
+        self.assertFalse((self.root / "static-calls.log").exists())
 
     def test_validation_failure_does_not_trigger_static_departures(self) -> None:
         result = self.run_pipeline(BUILD_INVALID="1")

@@ -2070,25 +2070,34 @@ old_root = (
     else previous_release_link
 )
 old_artifacts_path = old_root / "gtfs-artifacts.json"
-old_artifacts = None
 if old_artifacts_path.is_file():
     old_artifacts = json.loads(old_artifacts_path.read_text(encoding="utf-8"))
-    old_ids = {
+    old_primary_ids = {
         str(source_id)
-        for group in ("sources", "external")
-        for source_id, entry in (old_artifacts.get(group) or {}).items()
+        for source_id, entry in (old_artifacts.get("sources") or {}).items()
         if isinstance(entry, dict) and entry.get("path")
     }
+    old_external_ids = {
+        str(source_id)
+        for source_id, entry in (old_artifacts.get("external") or {}).items()
+        if isinstance(entry, dict) and entry.get("path")
+    }
+    configured_external_ids = {str(source["id"]) for source in registry}
+    # The current registry declares which external feeds should still be built.
+    retired_external_ids = old_external_ids - configured_external_ids - old_primary_ids
     try:
-        validate_previous_release_sources(old_ids, set(source_artifacts))
+        validate_previous_release_sources(
+            old_primary_ids | old_external_ids,
+            set(source_artifacts),
+            allowlisted=retired_external_ids,
+        )
     except ValueError as error:
         raise SystemExit(str(error)) from error
-    missing_old = sorted(
-        source_id for source_id in old_ids if source_id not in source_artifacts
-    )
-    if missing_old:
-        raise SystemExit(
-            "Candidate lost sources from active release: " + ", ".join(missing_old)
+    retired_from_candidate = sorted(retired_external_ids - source_artifacts.keys())
+    if retired_from_candidate:
+        print(
+            "[StopData] stage=validation retiredExternalSources=" + ",".join(retired_from_candidate),
+            flush=True,
         )
 if reuse_stop_data:
     if manifest.get("sourceArtifacts") != source_artifacts:
