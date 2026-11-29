@@ -168,6 +168,47 @@ class StaticDeparturesHTTPServer:
 
 
 class StaticDeparturesDatabaseTests(unittest.TestCase):
+    def test_provider_stop_ownership_uses_indexed_membership_without_overmatching(self) -> None:
+        with sqlite3.connect(":memory:") as connection:
+            connection.executescript("""
+                CREATE TABLE raw_stops (stop_id TEXT PRIMARY KEY, canonical_stop_id TEXT);
+                CREATE TABLE trips (trip_id TEXT PRIMARY KEY);
+                CREATE TABLE provider_entities (
+                    entity_type TEXT, key_1 TEXT, provider_id TEXT,
+                    PRIMARY KEY (entity_type, key_1, provider_id)
+                ) WITHOUT ROWID;
+                CREATE TABLE provider_city_stops (
+                    provider_id TEXT, city_id TEXT, stop_id TEXT,
+                    PRIMARY KEY (provider_id, city_id, stop_id)
+                ) WITHOUT ROWID;
+                CREATE TABLE provider_city_modes (
+                    provider_id TEXT, city_id TEXT, stop_id_prefix TEXT,
+                    PRIMARY KEY (provider_id, city_id)
+                ) WITHOUT ROWID;
+                INSERT INTO provider_city_modes VALUES ('p', 'city', 'p:');
+                INSERT INTO provider_city_stops VALUES
+                    ('p', 'city', 'direct'), ('p', 'city', 'parent'),
+                    ('p', 'city', 'unprefixed'), ('p', 'city', 'p:existing'),
+                    ('p', 'another-city', 'elsewhere');
+                INSERT INTO raw_stops VALUES
+                    ('direct', NULL), ('child', 'parent'), ('p:unprefixed', NULL),
+                    ('p:existing', NULL), ('p:p:existing', NULL),
+                    ('p:elsewhere', NULL), ('not-owned', 'parent');
+                INSERT INTO provider_entities
+                    SELECT 'raw_stops', stop_id, 'p' FROM raw_stops WHERE stop_id <> 'not-owned';
+                INSERT INTO trips VALUES ('owned'), ('foreign');
+                INSERT INTO provider_entities VALUES ('trips', 'owned', 'p'), ('trips', 'foreign', 'q');
+            """)
+            database = Database("unused")
+            with mock.patch.object(database, "_connection", return_value=connection):
+                ownership = database._provider_stop_ownership_predicate()
+            sql = f"SELECT rs.stop_id, t.trip_id FROM raw_stops rs CROSS JOIN trips t WHERE {ownership}"
+            self.assertEqual(set(connection.execute(sql, ("city",))), {
+                (stop, "owned") for stop in ("direct", "child", "p:unprefixed", "p:existing")
+            })
+            plan = [row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + sql, ("city",))]
+            self.assertTrue(any("SEARCH city_stop" in row and "stop_id=?" in row for row in plan), plan)
+
     def test_reopens_when_atomic_symlink_target_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

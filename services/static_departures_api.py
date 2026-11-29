@@ -1893,39 +1893,42 @@ class Database:
             else f"{raw_stop_alias}.stop_id"
         )
         provider_mode_columns = table_columns["provider_city_modes"]
-        has_provider_mode_prefix = "stop_id_prefix" in provider_mode_columns
-        stop_prefix = "COALESCE(provider_mode.stop_id_prefix,'')" if has_provider_mode_prefix else "''"
         provider_mode_join = (
             "LEFT JOIN provider_city_modes AS provider_mode "
-            "ON provider_mode.provider_id=city_stop.provider_id "
-            "AND provider_mode.city_id=city_stop.city_id"
-            if provider_mode_columns
+            "ON provider_mode.provider_id=stop_owner.provider_id "
+            "AND provider_mode.city_id=requested_city.city_id"
+            if "stop_id_prefix" in provider_mode_columns
             else ""
         )
-        normalized_city_stop_id = (
-            f"CASE WHEN {stop_prefix}<>'' AND "
-            f"substr(city_stop.stop_id,1,length({stop_prefix}))={stop_prefix} "
-            f"THEN city_stop.stop_id ELSE {stop_prefix} || city_stop.stop_id END"
-        )
+        raw_stop = f"{raw_stop_alias}.stop_id"
+        city_stop_ids = [raw_stop, canonical_stop]
+        if provider_mode_join:
+            prefix = "COALESCE(provider_mode.stop_id_prefix,'')"
+            for target in (raw_stop, canonical_stop):
+                unprefixed = f"substr({target},length({prefix})+1)"
+                # Invert the existing prefix rule so the city stop ID remains indexable.
+                city_stop_ids.append(
+                    f"CASE WHEN {prefix}<>'' AND substr({target},1,length({prefix}))={prefix} "
+                    f"AND substr({unprefixed},1,length({prefix}))<>{prefix} THEN {unprefixed} END"
+                )
+        stop_id_candidates = ", ".join(city_stop_ids)
         return f"""
             EXISTS (
                 SELECT 1
-                FROM provider_entities AS stop_owner
+                FROM (SELECT ? AS city_id) AS requested_city
+                CROSS JOIN provider_entities AS stop_owner
                 JOIN provider_entities AS trip_owner
                   ON trip_owner.provider_id=stop_owner.provider_id
                  AND trip_owner.entity_type='trips'
                  AND trip_owner.key_1={trip_alias}.trip_id
-                JOIN provider_city_stops AS city_stop
-                  ON city_stop.provider_id=stop_owner.provider_id
-                 AND city_stop.city_id=?
                 {provider_mode_join}
                 WHERE stop_owner.entity_type='raw_stops'
-                  AND stop_owner.key_1={raw_stop_alias}.stop_id
-                  AND (
-                      city_stop.stop_id={raw_stop_alias}.stop_id
-                      OR city_stop.stop_id={canonical_stop}
-                      OR {normalized_city_stop_id}={raw_stop_alias}.stop_id
-                      OR {normalized_city_stop_id}={canonical_stop}
+                  AND stop_owner.key_1={raw_stop}
+                  AND EXISTS (
+                      SELECT 1 FROM provider_city_stops AS city_stop
+                      WHERE city_stop.provider_id=stop_owner.provider_id
+                        AND city_stop.city_id=requested_city.city_id
+                        AND city_stop.stop_id IN ({stop_id_candidates})
                   )
             )
         """
@@ -2531,26 +2534,34 @@ class Database:
             route_type_expression = "r.route_type" if "route_type" in route_columns else "''"
             cursor = self._connection().execute(
                 f"""
-                SELECT a.service_date,s.departure_time,s.departure_seconds,s.stop_sequence,s.raw_stop_id,
-                       t.trip_id,t.route_id,
+                WITH matching_departures AS MATERIALIZED (
+                    SELECT a.service_date,s.departure_time,s.departure_seconds,s.stop_sequence,
+                           s.raw_stop_id,s.trip_id,{BOARD_EPOCH_SQL} AS departure_epoch
+                    FROM stop_times s
+                    JOIN raw_stops rs ON rs.stop_id=s.raw_stop_id
+                    JOIN trips t ON t.trip_id=s.trip_id
+                    JOIN active_services a ON a.service_id=t.service_id
+                    WHERE {stop_predicate}
+                      {ownership_clause}
+                      AND {time_predicate}
+                    ORDER BY departure_epoch,t.trip_id,s.stop_sequence
+                    LIMIT ?
+                )
+                SELECT matched.service_date,matched.departure_time,matched.departure_seconds,
+                       matched.stop_sequence,matched.raw_stop_id,t.trip_id,t.route_id,
                        COALESCE(NULLIF(r.short_name,''),NULLIF(r.long_name,''),t.route_id),
                        COALESCE(NULLIF(t.headsign,''),NULLIF(destination_stops.stop_name,''),'Unbekanntes Ziel'),
                        t.direction_id, t.terminal_stop_id, {platform_expression},
                        {floor_expression}, rs.parent_station, {location_type_expression},
                        {stop_desc_expression}, {agency_id_expression}, {agency_name_expression},
                        {route_type_expression}
-                FROM stop_times s
-                JOIN raw_stops rs ON rs.stop_id=s.raw_stop_id
-                JOIN trips t ON t.trip_id=s.trip_id
-                JOIN active_services a ON a.service_id=t.service_id
+                FROM matching_departures matched
+                JOIN raw_stops rs ON rs.stop_id=matched.raw_stop_id
+                JOIN trips t ON t.trip_id=matched.trip_id
                 LEFT JOIN routes r ON r.route_id=t.route_id
                 {agency_join}
                 LEFT JOIN raw_stops AS destination_stops ON destination_stops.stop_id=t.terminal_stop_id
-                WHERE {stop_predicate}
-                  {ownership_clause}
-                  AND {time_predicate}
-                ORDER BY {BOARD_EPOCH_SQL},t.trip_id,s.stop_sequence
-                LIMIT ?
+                ORDER BY matched.departure_epoch,t.trip_id,matched.stop_sequence
                 """,
                 (*stop_parameters, *ownership_parameters, *time_parameters, limit)
             )
