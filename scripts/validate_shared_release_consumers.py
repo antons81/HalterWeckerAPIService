@@ -42,6 +42,7 @@ def candidate_control_cities(coverage: dict[str, object]) -> list[str]:
 
 STATIC_CITY_PROBE = '''
 import json, sys
+from datetime import timedelta
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from static_departures_api import departure_datetime, parse_iso_boundary
@@ -82,7 +83,16 @@ for check in plan["checks"]:
 for smoke in plan["smokeChecks"]:
     city, stop = smoke["cityID"], smoke["stopID"]
     check = next(row for row in plan["checks"] if row["cityID"] == city)
-    rows = board(city, stop, check["from"], check["to"])
+    end = check["to"]
+    if not smoke["hasSchedule"]:
+        zone = check.get("timezone", "Europe/Berlin")
+        start = parse_iso_boundary(check["from"], zone)
+        original_end = parse_iso_boundary(end, zone)
+        # A fixed stop with no schedule assertion only needs an API liveness probe.
+        one_day_end = start + timedelta(days=1) - timedelta(seconds=1)
+        if one_day_end.timestamp() < original_end.timestamp():
+            end = one_day_end.isoformat()
+    rows = board(city, stop, check["from"], end)
     if smoke["hasSchedule"] and not rows:
         raise RuntimeError("candidate lost scheduled smoke departures: " + city + "/" + stop)
 for check in plan["packageChecks"]:

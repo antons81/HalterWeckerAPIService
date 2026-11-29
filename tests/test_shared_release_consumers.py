@@ -228,6 +228,38 @@ class ConsumerPreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "lost scheduled smoke departures"):
                 exec(compile(STATIC_CITY_PROBE, "candidate HTTP probe", "exec"), {})
 
+    def test_fixed_stop_liveness_uses_one_day_but_scheduled_probes_keep_their_window(self):
+        check = {
+            "cityID": "wien", "stopID": "city-probe", "hasSchedule": False,
+            "timezone": "Europe/Vienna", "backend": "sqlite",
+            "from": "2026-11-29T00:00:00", "to": "2026-12-13T23:59:59",
+        }
+        plan = {
+            "releaseID": "candidate", "supportedCities": 1, "apiCities": 1,
+            "packageCities": 0, "packageChecks": [], "checks": [check],
+            "smokeChecks": [
+                {"cityID": "wien", "stopID": "liveness-stop", "hasSchedule": False},
+                {"cityID": "wien", "stopID": "scheduled-stop", "hasSchedule": True},
+            ],
+        }
+        windows = {}
+        def response(url, **kwargs):
+            query = parse_qs(urlparse(url).query)
+            stop = query["stopID"][0]
+            windows[stop] = query["to"][0]
+            departures = [{"serviceDate": "2026-12-04", "scheduledTime": "08:00:00"}] if stop == "scheduled-stop" else []
+            result = io.StringIO(json.dumps({"departures": departures}))
+            result.status = 200
+            return result
+        with patch.object(sys, "argv", ["probe", "plan.json"]), \
+             patch("builtins.open", side_effect=lambda *args: io.StringIO(json.dumps(plan))), \
+             patch("urllib.request.urlopen", side_effect=response), patch("builtins.print"):
+            exec(compile(STATIC_CITY_PROBE, "candidate HTTP probe", "exec"), {})
+
+        self.assertEqual(windows["liveness-stop"], "2026-11-29T23:59:59+01:00")
+        self.assertEqual(windows["scheduled-stop"], check["to"])
+        self.assertEqual(windows["city-probe"], check["to"])
+
     def test_broken_rollback_rejects_candidate_before_candidate_preflight(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
