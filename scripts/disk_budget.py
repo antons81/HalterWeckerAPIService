@@ -14,6 +14,7 @@ import sys
 import subprocess
 import time
 from pathlib import Path
+from typing import Callable
 
 GIB = 1024 ** 3
 MINIMUM_FREE_GIB = 20
@@ -66,9 +67,19 @@ def disposable_staging_peak_bytes(
     return retained_artifacts + max(preparation, database + staging_workspace)
 
 
-def run_guarded(command: list[str], root: Path, minimum_gib: int = 20, *, interval: float = 0.25) -> int:
-    threshold = guard_threshold_bytes(minimum_gib)
-    minimum_observed = free_bytes(root)
+def run_guarded(
+    command: list[str], root: Path, minimum_gib: int = 20, *, interval: float = 0.25,
+    minimum_available_bytes: int = 0, observe_free: Callable[[int], object] | None = None,
+) -> int:
+    threshold = max(guard_threshold_bytes(minimum_gib), minimum_available_bytes)
+
+    def sample():
+        available = free_bytes(root)
+        if observe_free is not None:
+            observe_free(available)
+        return available
+
+    minimum_observed = sample()
     if minimum_observed < threshold:
         print("[DiskBudget] FAIL: insufficient free space before build", flush=True)
         return 75
@@ -82,7 +93,7 @@ def run_guarded(command: list[str], root: Path, minimum_gib: int = 20, *, interv
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[signum] = signal.signal(signum, interrupted)
         while True:
-            minimum_observed = min(minimum_observed, free_bytes(root))
+            minimum_observed = min(minimum_observed, sample())
             if minimum_observed < threshold:
                 print("[DiskBudget] FAIL: disk reserve reached; stopping candidate build", flush=True)
                 terminate_build(process)

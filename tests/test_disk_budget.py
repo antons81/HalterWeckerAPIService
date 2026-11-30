@@ -43,6 +43,21 @@ class DiskBudgetTests(unittest.TestCase):
         kill.assert_called_once_with(process.pid, signal.SIGTERM)
         process.wait.assert_called_once_with(timeout=5)
 
+    def test_planned_stage_peak_can_tighten_runtime_guard(self):
+        process = Mock(pid=12345)
+        process.poll.side_effect = [None, -signal.SIGTERM]
+        observer = Mock()
+        with patch("scripts.disk_budget.free_bytes", side_effect=[40 * GIB, 39 * GIB, 36 * GIB]), \
+             patch("scripts.disk_budget.subprocess.Popen", return_value=process), \
+             patch("scripts.disk_budget.os.killpg") as kill:
+            result = run_guarded(
+                ["build"], Path("/tmp"), interval=0,
+                minimum_available_bytes=37 * GIB, observe_free=observer,
+            )
+        self.assertEqual(result, 75)
+        self.assertEqual([entry.args[0] for entry in observer.call_args_list], [40 * GIB, 39 * GIB, 36 * GIB])
+        kill.assert_called_once_with(process.pid, signal.SIGTERM)
+
     def test_failed_space_measurement_leaves_no_running_build(self):
         process = Mock(pid=12345)
         process.poll.return_value = None

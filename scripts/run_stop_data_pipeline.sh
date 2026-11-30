@@ -9,6 +9,13 @@ if [[ "${1:-}" == "--plan-incremental" ]]; then
     --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" "$@"
 fi
 
+if [[ "${1:-}" == "--reuse-artifacts" ]]; then
+  shift
+  cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+  exec python3 -B -m scripts.incremental_artifacts \
+    --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" "$@"
+fi
+
 RUN_MODE="normal"
 RESUME_RELEASE_ID=""
 NO_ACTIVATE="${HALTEWECKER_NIGHTLY_NO_ACTIVATE:-0}"
