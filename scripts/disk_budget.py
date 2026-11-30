@@ -51,11 +51,15 @@ def background_command(command: list[str]) -> list[str]:
     return [*arguments, *command]
 
 
-def run_guarded(command: list[str], root: Path, minimum_gib: int = 20, *, interval: float = 0.25) -> int:
+def guard_threshold_bytes(minimum_gib: int) -> int:
     if minimum_gib < MINIMUM_FREE_GIB:
         raise ValueError("disk reserve cannot be lower than 20 GiB")
     # A buffer leaves room for buffered writes and process termination.
-    threshold = (minimum_gib + 5) * GIB
+    return (minimum_gib + 5) * GIB
+
+
+def run_guarded(command: list[str], root: Path, minimum_gib: int = 20, *, interval: float = 0.25) -> int:
+    threshold = guard_threshold_bytes(minimum_gib)
     minimum_observed = free_bytes(root)
     if minimum_observed < threshold:
         print("[DiskBudget] FAIL: insufficient free space before build", flush=True)

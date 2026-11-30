@@ -2,6 +2,13 @@
 set -euo pipefail
 export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
 
+if [[ "${1:-}" == "--plan-incremental" ]]; then
+  shift
+  planner_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+  exec python3 -B "$planner_dir/incremental_build_planner.py" --dry-run \
+    --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" "$@"
+fi
+
 RUN_MODE="normal"
 RESUME_RELEASE_ID=""
 NO_ACTIVATE="${HALTEWECKER_NIGHTLY_NO_ACTIVATE:-0}"

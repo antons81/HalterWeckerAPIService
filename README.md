@@ -48,6 +48,63 @@ curl -sS https://api.asoftlabs.app/static-departures/health
 
 The expected service state is `Result=success` and `ExecMainStatus=0`; the health response exposes the active database version and generation time.
 
+### Unified SQLite build planner (Phase 1)
+
+Run the read-only planner against a **local** release fixture and a verified candidate input manifest:
+
+```sh
+bash scripts/run_stop_data_pipeline.sh --plan-incremental \
+  --data-root /path/to/local-fixture --inputs /path/to/verified-inputs.json
+```
+
+The fixture uses the normal `current-release` symlink, `releases/<releaseID>/release-metadata.json`
+and `departures.sqlite`. The planner reads the symlink target and the manifest's
+`sourceArtifacts` and `inputProvenance`. It compares their checksums with the
+phase-1 baseline evidence under `incrementalBuild`, if present. A legacy release
+without this evidence falls back to `FULL_REBUILD`. The nightly build does not
+consume these decisions in Phase 1.
+
+The input manifest is JSON with these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `schemaVersion` | Planner evidence version, currently `1`. |
+| `importerFingerprint`, `databaseSchemaFingerprint`, `sharedInputsFingerprint` | SHA-256 fingerprints of importer behavior, unified database schema and shared inputs that cannot be attributed to one source. |
+| `ownershipVerified` | Whether scoped ownership has been established for this inventory. Missing or unverifiable ownership precludes scoped writes. |
+| `sources` | Complete configured inventory keyed by source ID, including supplemental inputs and unavailable sources. |
+| `removedSources` | Explicitly retired source IDs from the baseline. Omitted sources require this declaration. |
+| `diskEstimates` | `candidateDatabaseBytes`, `artifactsBytes`, and `workspaceBytes`, estimated for the requested work on the data filesystem. Missing estimates leave a writing plan unready. |
+
+Each source records:
+
+- Archive `sha256`, `status` (`verified`, `preserved-stale`, or `unavailable`), and optional
+  `httpStatus`, `etag`, and `lastModified`. A usable HTTP 304 record requires provenance
+  for the locally validated archive. The planner compares checksums and reports changes
+  to validators without publishing their values.
+- Optional `components`, keyed by component ID with the same archive fields. Before a
+  bundle is merged, its top-level checksum may be omitted when component evidence is
+  complete. The published baseline requires the final bundle checksum as well.
+- `dependencies`, with SHA-256 fingerprints for `config`, `namespace`, `ownership`, `stops`,
+  `shapes`, `indexes`, and `calendar`.
+- `requiredWindow`, holding `validFrom` and `validThrough` in schedule-local calendar
+  dates, or `null` for a nonscheduled input. `coverage` with the same date fields attests
+  that the archive can supply the required window after applying calendar exceptions.
+  The baseline uses `publishedWindow` in place of `requiredWindow`.
+
+The caller supplies verified input and calendar evidence. This command performs no
+HTTP requests, downloads, archive merges, or writes. The JSON report records both the
+per-source decision, any underlying work for a stale archive, and effective work after
+a global rebuild override. A blocked plan or an
+unknown/insufficient disk budget returns 75. A ready plan returns 0. Invalid evidence
+returns 2. Readiness here refers to planning only.
+
+The disk calculation accounts for the active release as already allocated. Rollback
+reuses the same baseline during activation. A scoped plan budgets the staging SQLite
+and a conservative journal allowance of one candidate database plus page overhead.
+The full rebuild estimate follows the current full-import path, which disables SQLite
+journaling on its private candidate. The planner shares the existing disk guard's
+reserve and write buffer. Runtime guarding and retention remain separate.
+
 ### Manual scoped static-departures rebuild
 
 The canonical nightly/full pipeline remains unchanged. For manual development work,
