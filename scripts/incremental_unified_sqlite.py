@@ -462,6 +462,16 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
              ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
              (("releaseID", job["releaseID"]), ("databaseVersion", job["databaseVersion"]),
               ("generatedAt", datetime.now(timezone.utc).isoformat())))
+        if job.get("releaseManifest"):
+            connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (("stopDataReleaseID", job["releaseID"]),
+                 ("stopDataManifestVersion", job["releaseManifest"]["version"])))
+            if job.get("germanyWindow"):
+                window = job["germanyWindow"]
+                connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (("validFrom", window["validFrom"]), ("validThrough", window["validThrough"])))
         connection.commit()
         metrics["after"] = database_stats(connection)
         metrics["rows"] = {"reused_stop_times": remaining, "deleted_stop_times": total - remaining,
@@ -597,6 +607,8 @@ def execute(args) -> dict:
         write_json(job, {"supervisorPID": os.getpid(), "baseline": str(database), "baselineIdentity": baseline_identity,
                          "adapters": adapters, "windows": windows, "work": work,
                          "baselineManifestSHA256": manifest_record["sha256"], "baselineReleaseID": release_id,
+                         "releaseManifest": getattr(args, "release_manifest", None),
+                         "germanyWindow": windows.get("germany"),
                          "releaseID": identifier(output.name, "candidate ID"), "databaseVersion": str(uuid.uuid4())})
         command = [sys.executable, "-B", "-m", "scripts.incremental_unified_sqlite", "--worker", str(job)]
         status = run_guarded(command, directory, args.minimum_free_gib,
