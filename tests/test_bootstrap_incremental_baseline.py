@@ -1,0 +1,62 @@
+"""Check bootstrap evidence against a canonical SQLite schema fixture."""
+
+import json
+import sqlite3
+import unittest
+
+from scripts import bootstrap_incremental_baseline as bootstrap
+from scripts.incremental_build_planner import Manifest, Operation, build_plan, load_baseline
+from tests import test_incremental_unified_sqlite as fixtures
+from tests.test_incremental_build_planner import sha
+
+
+class BootstrapTests(unittest.TestCase):
+    def test_manifest_is_consumable_and_leaves_database_unchanged(self):
+        f = fixtures.UnifiedSQLiteTests("test_noop_and_preserved_stale")
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        metadata_path = f.release / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata.pop("incrementalBuild")
+        metadata.update(stopManifestVersion="fixture", inputProvenance={
+            "kyiv:supplemental-stop-catalog": {"sha256": sha("catalog")},
+        })
+        metadata_path.write_text(json.dumps(metadata))
+        stop_data = f.release / "stop-data"
+        stop_data.mkdir()
+        (stop_data / "manifest.json").write_text(json.dumps(metadata | {"version": "fixture"}))
+        (f.release / "gtfs-artifacts.json").write_text(json.dumps({"external": {
+            key: {"sha256": entry["sha256"], "status": "preserved-stale" if key == "vor" else "unchanged"}
+            for key, entry in f.sources.items()
+        }}))
+        with sqlite3.connect(f.db) as sql:
+            sql.executemany("INSERT INTO metadata VALUES(?,?)", [
+                ("releaseID", f.release.name), ("stopDataReleaseID", f.release.name),
+                ("stopDataManifestVersion", "fixture"),
+            ])
+        before = fixtures.content(f.db)
+        before_files = set(f.release.iterdir())
+        bootstrap.bootstrap(f.release, bootstrap.Path(__file__).resolve().parents[1])
+        self.assertEqual(before, fixtures.content(f.db))
+        self.assertEqual(before_files, set(f.release.iterdir()))
+        encoded = json.loads(metadata_path.read_text())["incrementalBuild"]
+        self.assertEqual(encoded["artifactDigests"]["departures.sqlite"]["sha256"], before)
+        self.assertEqual(encoded["sources"]["vor"]["status"], "preserved-stale")
+        self.assertFalse(encoded["sources"]["kyiv:supplemental-stop-catalog"]["sqlOwnershipWitness"])
+        _, inventory, baseline = load_baseline(f.release)
+        for item in encoded["sources"].values():
+            item["requiredWindow"] = item["publishedWindow"]
+            item["coverage"] = item["publishedWindow"]
+        candidate = Manifest.parse(encoded, baseline=False)
+        self.assertEqual(build_plan(candidate, baseline, inventory, set())["operation"], Operation.NOOP)
+        source = encoded["sources"]["cta-chicago"]
+        source["requiredWindow"] = dict(source["requiredWindow"], validThrough="2026-12-16")
+        source["coverage"] = source["requiredWindow"]
+        self.assertEqual(build_plan(Manifest.parse(encoded, baseline=False), baseline, inventory, set())["operation"],
+                         Operation.CALENDAR_ONLY)
+        source["sha256"] = sha("updated archive")
+        self.assertEqual(build_plan(Manifest.parse(encoded, baseline=False), baseline, inventory, set())["operation"],
+                         Operation.SCOPED_UPDATE)
+        encoded["sources"]["kyiv:supplemental-stop-catalog"]["sha256"] = sha("updated catalog")
+        self.assertEqual(build_plan(Manifest.parse(encoded, baseline=False), baseline, inventory, set())["operation"],
+                         Operation.FULL_REBUILD)

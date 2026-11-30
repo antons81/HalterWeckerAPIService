@@ -2259,6 +2259,11 @@ if destination.exists() or destination.is_symlink():
 os.replace(source, destination)
 PY
 
+  if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" && "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" ]]; then
+    (cd "$REPO" && run_disk_guarded python3 -B -m scripts.bootstrap_incremental_baseline \
+      --release "$RELEASE_DIR" --repository "$REPO")
+  fi
+
   echo "[StaticDepartures] release=$RELEASE_ID stage=import duration=$(elapsed_seconds "$STATIC_STARTED")"
 
 if [ -n "${SWEDEN_GTFS_URL:-}" ]; then

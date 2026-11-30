@@ -1,0 +1,229 @@
+"""Record evidence from a completed canonical full-SQLite build.
+
+Created by Anton on 2026-11-30.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import tempfile
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
+
+from scripts.artifact_provenance import artifact_provenance, canonical_content_provenance
+from scripts.incremental_build_planner import DEPENDENCIES, Manifest, read_object
+from scripts.incremental_unified_sqlite import assert_sealed, open_readonly, schema, source_registry
+from scripts.static_departures_ownership import OWNERSHIP_SCHEMA_VERSION, has_ownership_schema
+from scripts.validate_release_consistency import validate_release
+
+IMPORTER = ("import_static_departures_database.py", "build_german_departure_index.py",
+            "static_departures_ownership.py", "gtfs_agency.py", "gtfs_csv.py")
+GENERATORS = ("build_stop_packages.py", "external_gtfs.py", "external_staging.py",
+              "build_swiss_departure_index.py", "prepare_gtfs_artifacts.py",
+              "prepare_custom_gtfs_artifacts.py", "download_austrian_gtfs.py")
+
+
+def digest(value, label):
+    return canonical_content_provenance(value, identity=label)[0]
+
+
+def fingerprints(paths, root):
+    return {name: artifact_provenance(root / name)[0] for name in sorted(paths)}
+
+
+def accepted_records(release):
+    records = {}
+    for name in ("gtfs-artifacts.json", "custom-gtfs-artifacts.json", "austrian-artifacts.json"):
+        path = release / name
+        if not path.is_file():
+            continue
+        manifest = read_object(path)
+        for key in ("sources", "external", "supplemental"):
+            entries = manifest.get(key, {})
+            if isinstance(entries, list):
+                entries = {entry["source"]: entry for entry in entries}
+            for source, entry in entries.items():
+                old = records.get(source, {})
+                if old and old.get("sha256") != entry.get("sha256"):
+                    raise ValueError(f"conflicting accepted digests for {source}")
+                combined = old | entry
+                if "preserved-stale" in (old.get("status"), entry.get("status")):
+                    combined["status"] = "preserved-stale"
+                records[source] = combined
+    return records
+
+
+def witness_dates(connection, source):
+    rows = connection.execute("""
+        SELECT DISTINCT a.service_date
+        FROM provider_entities AS owned
+        JOIN active_services AS a ON a.service_id=owned.key_1
+        WHERE owned.provider_id=? AND owned.entity_type IN ('calendar','calendar_dates')
+        AND EXISTS (
+          SELECT 1 FROM trips AS t WHERE t.service_id=a.service_id
+          AND EXISTS(SELECT 1 FROM provider_entities AS p WHERE p.provider_id=owned.provider_id
+                     AND p.entity_type='trips' AND p.key_1=t.trip_id)
+          AND EXISTS(SELECT 1 FROM stop_times AS st WHERE st.trip_id=t.trip_id)
+        )
+        ORDER BY a.service_date
+    """, (source,))
+    return [date.fromisoformat(row[0]).isoformat() for row in rows]
+
+
+def contiguous_window(dates):
+    if not dates:
+        return None
+    last = first = date.fromisoformat(dates[-1])
+    for day in reversed(dates[:-1]):
+        previous = date.fromisoformat(day)
+        if first - previous != timedelta(days=1):
+            break
+        first = previous
+    return {"validFrom": first.isoformat(), "validThrough": last.isoformat()}
+
+
+def archive_fields(entry):
+    fields = {"sha256": entry["sha256"],
+              "status": "preserved-stale" if entry.get("status") == "preserved-stale" else "verified"}
+    for key in ("etag", "lastModified"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip() and value.strip().lower() != "none":
+            fields[key] = value
+    return fields
+
+
+def make_evidence(release, repository, metadata):
+    raw = accepted_records(release)
+    provenance = dict(metadata.get("sourceArtifacts", {}))
+    for key, value in metadata.get("inputProvenance", {}).items():
+        if key in provenance and provenance[key]["sha256"] != value["sha256"]:
+            raise ValueError(f"conflicting release provenance for {key}")
+        provenance[key] = value
+    registry = source_registry(repository)
+    generator_hashes = fingerprints(GENERATORS, repository / "scripts")
+    importer_hashes = fingerprints(IMPORTER, repository / "scripts")
+    assets = {}
+    for name in ("stop-data", "gtfs-artifacts.json", "custom-gtfs-artifacts.json",
+                 "austrian-artifacts.json", "external-artifacts", "source-bundles"):
+        path = release / name
+        if path.is_file() or (path.is_dir() and any(item.is_file() for item in path.rglob("*"))):
+            checksum, size = artifact_provenance(path)
+            assets[name] = {"sha256": checksum, "size": size}
+    if not {"stop-data", "gtfs-artifacts.json"} <= assets.keys():
+        raise ValueError("missing mandatory release artifacts")
+    sources = {}
+    database = release / "departures.sqlite"
+    assert_sealed(database)
+    database_checksum, database_size = artifact_provenance(database)
+    assets["departures.sqlite"] = {"sha256": database_checksum, "size": database_size}
+    with closing(open_readonly(database)) as connection:
+        schema_hash = digest(schema(connection), "sqlite-schema")
+        state = dict(connection.execute("SELECT key,value FROM metadata"))
+        ownership = has_ownership_schema(connection) and connection.execute(
+            "SELECT value FROM ownership_metadata WHERE key='schemaVersion'"
+        ).fetchone() == (OWNERSHIP_SCHEMA_VERSION,)
+        for key, entry in sorted(provenance.items()):
+            observed = raw.get(key, {})
+            if observed and observed["sha256"] != entry["sha256"]:
+                raise ValueError(f"accepted digest differs from release provenance for {key}")
+            config = registry.get(key, {})
+            owned = bool(ownership and connection.execute(
+                "SELECT 1 FROM provider_entities WHERE provider_id=? AND entity_type='trips' LIMIT 1",
+                (key,),
+            ).fetchone())
+            dates = witness_dates(connection, key) if owned else []
+            window = contiguous_window(dates)
+            components = {}
+            for item in observed.get("componentSources", []):
+                component = item["componentID"]
+                if component in components:
+                    raise ValueError(f"duplicate component for {key}")
+                components[component] = archive_fields(item)
+            configured = config.get("source", {})
+            city_file = configured.get("cities")
+            city_hash = artifact_provenance(repository / city_file)[0] if city_file else None
+            groups = {
+                "config": [config, city_hash],
+                "namespace": [config.get("identifierPrefix"), config.get("stopPrefix")],
+                "ownership": [OWNERSHIP_SCHEMA_VERSION, config.get("kind")],
+                "stops": [city_hash, generator_hashes],
+                "shapes": [generator_hashes, configured.get("mergeGroup")],
+                "indexes": [schema_hash, importer_hashes],
+                "calendar": [config.get("timezone"), importer_hashes],
+            }
+            scope = bool(owned and window and key in {"cta-chicago", "stm-montreal"}
+                         and not config.get("mergeGroup") and not config.get("agencyID"))
+            limitations = []
+            if not owned:
+                limitations.append("no-provider-trip-ownership-witness")
+            elif not window:
+                limitations.append("no-contiguous-published-calendar-witness")
+            if not scope:
+                limitations.append("scoped-release-artifacts-unproven")
+            sources[key] = archive_fields(observed | {"sha256": entry["sha256"]}) | {
+                "components": components,
+                "dependencies": {name: digest(groups[name], name) for name in DEPENDENCIES},
+                "publishedWindow": window,
+                "publishedServiceDates": dates,
+                "timezone": config.get("timezone"),
+                "namespace": {"identifierPrefix": config.get("identifierPrefix"), "stopPrefix": config.get("stopPrefix")},
+                "sqlOwnershipWitness": owned,
+                "sourceRole": "supplemental-stop-catalog" if key == "kyiv:supplemental-stop-catalog"
+                              else config.get("kind", "supplemental"),
+                "operations": (
+                    ["REUSE", "CALENDAR_ONLY"] + (["SCOPED_UPDATE"] if scope else [])
+                    if window else ["REUSE"] if key == "kyiv:supplemental-stop-catalog" else []
+                ),
+                "limitations": limitations,
+            }
+
+    result = {
+        "schemaVersion": 1, "importerFingerprint": digest(importer_hashes, "importer"),
+        "databaseSchemaFingerprint": schema_hash,
+        "sharedInputsFingerprint": digest({
+            "generators": generator_hashes,
+            "sharedConfig": fingerprints(("cities.json", "swiss-cities.json", "city-id-aliases.json"), repository / "config"),
+        }, "shared-inputs"),
+        "ownershipVerified": ownership,
+        "sources": sources, "artifactDigests": assets, "generatorFingerprints": generator_hashes,
+        "importerFiles": importer_hashes, "databaseSchemaVersion": state.get("schemaVersion"),
+        "databaseWindow": {key: state.get(key) for key in ("validFrom", "validThrough", "timezone")},
+        "externalGeometryEvidence": "not-captured-by-full-sqlite-build",
+    }
+    Manifest.parse(result, baseline=True)
+    return result
+
+
+def bootstrap(release, repository):
+    validate_release(release)
+    path = release / "release-metadata.json"
+    metadata = read_object(path)
+    metadata["incrementalBuild"] = make_evidence(release, repository, metadata)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".incremental-baseline-",
+                                     dir=release, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
+            json.dump(metadata, stream, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    validate_release(release)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", type=Path, required=True)
+    parser.add_argument("--repository", type=Path, required=True)
+    args = parser.parse_args()
+    bootstrap(args.release.resolve(strict=True), args.repository.resolve(strict=True))
+
+
+if __name__ == "__main__":
+    main()

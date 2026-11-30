@@ -49,6 +49,8 @@ def digest(value: object, label: str) -> str:
 
 
 def identifier(value: object, label: str) -> str:
+    if label == "source ID" and value == "kyiv:supplemental-stop-catalog":
+        return value
     if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
         raise ValueError(f"{label} is invalid")
     return value
@@ -117,6 +119,7 @@ class Source:
     dependencies: dict[str, str]
     window: Window | None
     coverage: Window | None
+    operations: frozenset[str] | None = None
 
     @classmethod
     def parse(cls, payload: dict, *, baseline: bool) -> Source:
@@ -138,7 +141,15 @@ class Source:
             raise ValueError(f"source must declare {window_key} (null for nonscheduled sources)")
         window = Window.parse(payload[window_key]) if payload[window_key] is not None else None
         coverage = Window.parse(payload["coverage"]) if payload.get("coverage") is not None else None
-        return cls(archive, components, dependencies, window, coverage)
+        operations = payload.get("operations") if baseline else None
+        if operations is not None and (
+            not isinstance(operations, list) or any(
+                item not in ("REUSE", "CALENDAR_ONLY", "SCOPED_UPDATE", "REMOVE_SOURCE") for item in operations
+            )
+        ):
+            raise ValueError("invalid baseline operation evidence")
+        return cls(archive, components, dependencies, window, coverage,
+                   frozenset(operations) if operations is not None else None)
 
     def archives(self) -> dict[str, Archive]:
         return {"archive": self.archive, **{f"component:{key}": value for key, value in self.components.items()}}
@@ -251,6 +262,8 @@ def source_decision(source: Source, previous: Source | None, *, already_present:
             operation, reason = Operation.CALENDAR_ONLY, "calendar-window-or-dependencies-changed"
         else:
             operation, reason = Operation.REUSE, "verified-content-and-dependencies-match"
+    if previous and previous.operations is not None and operation not in previous.operations:
+        result["fullRebuildReasons"].append("operation-not-proven-by-bootstrap")
     stale = any(archive.status == "preserved-stale" for archive in archives.values())
     if result["blockers"]:
         operation, reason = Operation.FULL_REBUILD, "source-evidence-incomplete"
@@ -285,6 +298,8 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         blockers.extend(f"{key}:{reason}" for reason in decision["blockers"])
         rebuild.extend(f"{key}:{reason}" for reason in decision["fullRebuildReasons"])
     for key in sorted(removals):
+        if baseline and baseline.sources[key].operations is not None and Operation.REMOVE_SOURCE not in baseline.sources[key].operations:
+            rebuild.append(f"{key}:removal-not-proven-by-bootstrap")
         decisions[key] = {"operation": Operation.REMOVE_SOURCE, "work": Operation.REMOVE_SOURCE,
                           "reason": "explicit-source-removal"}
 
