@@ -58,6 +58,14 @@ def guard_threshold_bytes(minimum_gib: int) -> int:
     return (minimum_gib + 5) * GIB
 
 
+
+def disposable_staging_peak_bytes(
+    *, database: int, retained_artifacts: int, preparation: int, staging_workspace: int,
+) -> int:
+    """Peak for one candidate with no disk journal and a pre-copy cleanup barrier."""
+    return retained_artifacts + max(preparation, database + staging_workspace)
+
+
 def run_guarded(command: list[str], root: Path, minimum_gib: int = 20, *, interval: float = 0.25) -> int:
     threshold = guard_threshold_bytes(minimum_gib)
     minimum_observed = free_bytes(root)

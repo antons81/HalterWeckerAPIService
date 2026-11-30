@@ -171,24 +171,52 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(result["sources"]["vienna"]["work"], Operation.SCOPED_UPDATE)
         self.assertEqual(result["sources"]["helsinki"]["work"], Operation.REUSE)
 
-    def test_disk_budget_counts_staging_journal_and_guard_without_double_counting_baseline(self):
+    def test_disposable_clone_fits_with_same_guard_without_disk_journal(self):
         plan = {"operation": Operation.SCOPED_UPDATE}
-        estimates = {"candidateDatabaseBytes": 43 * GIB, "artifactsBytes": 2 * GIB, "workspaceBytes": 3 * GIB}
-        budget = disk_plan(plan, estimates, 42 * GIB, 130 * GIB, 20)
+        estimates = {
+            "candidateDatabaseBytes": 55 * GIB,
+            "artifactsBytes": 5 * GIB,
+            "workspaceBytes": 10 * GIB,
+            "beforeCloneWorkspaceBytes": 14 * GIB,
+        }
+        budget = disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 20)
         self.assertEqual(budget["status"], "PASS")
         self.assertEqual(budget["activeDatabaseBytes"], 42 * GIB)
         self.assertEqual(budget["rollbackAdditionalBytes"], 0)
-        self.assertEqual(budget["stagingDatabaseBytes"], 43 * GIB)
-        self.assertGreater(budget["sqliteJournalBytes"], 43 * GIB)
+        self.assertEqual(budget["stagingPolicy"], "disposable-journal-off")
+        self.assertEqual(budget["stagingDatabaseBytes"], 55 * GIB)
+        self.assertEqual(budget["sqliteJournalBytes"], 0)
+        self.assertEqual(budget["additionalBytes"], 70 * GIB)
         self.assertEqual(budget["guardThresholdBytes"], 25 * GIB)
-        self.assertEqual(disk_plan(plan, estimates, 42 * GIB, budget["requiredFreeBytes"] - 1, 20)["status"],
+        self.assertEqual(budget["requiredFreeBytes"], 95 * GIB)
+        self.assertEqual(disk_plan(plan, estimates, 42 * GIB, 95 * GIB - 1, 20)["status"],
                          "INSUFFICIENT")
-        self.assertEqual(disk_plan(plan, {}, 42 * GIB, 130 * GIB, 20)["status"], "UNKNOWN")
-        self.assertEqual(disk_plan({"operation": Operation.NOOP}, {}, 42 * GIB, 0, 20)["additionalBytes"], 0)
-        self.assertEqual(disk_plan({"operation": Operation.FULL_REBUILD}, estimates, 42 * GIB, 130 * GIB, 20)
-                         ["sqliteJournalBytes"], 0)
         with self.assertRaisesRegex(ValueError, "disk reserve"):
-            disk_plan(plan, estimates, 42 * GIB, 130 * GIB, 19)
+            disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 19)
+
+    def test_budget_accounts_for_larger_preclone_peak_and_active_file_size(self):
+        estimates = {
+            "candidateDatabaseBytes": 40 * GIB,
+            "artifactsBytes": 5 * GIB,
+            "workspaceBytes": 2 * GIB,
+            "beforeCloneWorkspaceBytes": 68 * GIB,
+        }
+        budget = disk_plan({"operation": Operation.CALENDAR_ONLY}, estimates, 42 * GIB, 100 * GIB, 20)
+        self.assertEqual(budget["status"], "PASS")
+        self.assertEqual(budget["stagingDatabaseBytes"], 42 * GIB)
+        self.assertEqual(budget["additionalBytes"], 73 * GIB)
+        self.assertEqual(budget["beforeCloneWorkspaceBytes"], 68 * GIB)
+        full = disk_plan({"operation": Operation.FULL_REBUILD}, estimates, 42 * GIB, 100 * GIB, 20)
+        self.assertEqual(full["stagingDatabaseBytes"], 40 * GIB)
+
+    def test_missing_stage_estimates_block_writes_but_noop_has_no_disk_cost(self):
+        writing = disk_plan({"operation": Operation.SCOPED_UPDATE}, {}, 42 * GIB, 100 * GIB, 20)
+        self.assertEqual(writing["status"], "UNKNOWN")
+        self.assertIn("beforeCloneWorkspaceBytes", writing["missingEstimates"])
+        noop = disk_plan({"operation": Operation.NOOP}, {}, 42 * GIB, 0, 20)
+        self.assertEqual(noop["status"], "PASS")
+        self.assertEqual(noop["additionalBytes"], 0)
+        self.assertIsNone(noop["stagingPolicy"])
 
     def test_dry_run_exits_before_build_even_on_legacy_baseline_or_low_disk(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "run_stop_data_pipeline.sh"

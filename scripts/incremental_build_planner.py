@@ -14,9 +14,9 @@ from enum import Enum
 from pathlib import Path
 
 if __package__:
-    from .disk_budget import GIB, MINIMUM_FREE_GIB, free_bytes, guard_threshold_bytes
+    from .disk_budget import GIB, MINIMUM_FREE_GIB, disposable_staging_peak_bytes, free_bytes, guard_threshold_bytes
 else:
-    from disk_budget import GIB, MINIMUM_FREE_GIB, free_bytes, guard_threshold_bytes
+    from disk_budget import GIB, MINIMUM_FREE_GIB, disposable_staging_peak_bytes, free_bytes, guard_threshold_bytes
 
 
 PLAN_SCHEMA = 1
@@ -308,21 +308,21 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
 
 def disk_plan(plan: dict, estimates: dict, active_database: int, available: int, minimum_gib: int) -> dict:
     threshold = guard_threshold_bytes(minimum_gib)
-    allowed_fields = {"candidateDatabaseBytes", "artifactsBytes", "workspaceBytes"}
-    if estimates.keys() - allowed_fields:
+    required_fields = {"candidateDatabaseBytes", "artifactsBytes", "workspaceBytes", "beforeCloneWorkspaceBytes"}
+    if estimates.keys() - required_fields:
         raise ValueError("unknown disk estimate field")
     values = {key: byte_count(value, key) for key, value in estimates.items()}
     needs_build = plan["operation"] != Operation.NOOP
-    missing = sorted(allowed_fields - values.keys()) if needs_build else []
+    missing = sorted(required_fields - values.keys()) if needs_build else []
     staging = values.get("candidateDatabaseBytes", 0) if needs_build else 0
-    journal = 0
     if needs_build and plan["operation"] != Operation.FULL_REBUILD:
         staging = max(staging, active_database)
-        # Budget up to one copy of the database plus page-record overhead.
-        journal = staging + (staging + 99) // 100
     artifacts = values.get("artifactsBytes", 0) if needs_build else 0
     workspace = values.get("workspaceBytes", 0) if needs_build else 0
-    additional = staging + journal + artifacts + workspace
+    preparation = values.get("beforeCloneWorkspaceBytes", 0) if needs_build else 0
+    additional = disposable_staging_peak_bytes(
+        database=staging, retained_artifacts=artifacts, preparation=preparation, staging_workspace=workspace,
+    )
     required = (additional + threshold) if needs_build else 0
     if needs_build and staging == 0 and "candidateDatabaseBytes" not in missing:
         raise ValueError("a writing plan needs a nonzero candidate database estimate")
@@ -331,9 +331,11 @@ def disk_plan(plan: dict, estimates: dict, active_database: int, available: int,
         "missingEstimates": missing,
         "activeDatabaseBytes": active_database,
         "rollbackAdditionalBytes": 0,
+        "stagingPolicy": "disposable-journal-off" if needs_build else None,
         "stagingDatabaseBytes": staging,
-        "sqliteJournalBytes": journal,
+        "sqliteJournalBytes": 0,
         "artifactsBytes": artifacts,
+        "beforeCloneWorkspaceBytes": preparation,
         "workspaceBytes": workspace,
         "additionalBytes": additional,
         "availableBytes": available,

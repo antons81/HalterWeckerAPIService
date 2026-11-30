@@ -73,7 +73,7 @@ The input manifest is JSON with these fields:
 | `ownershipVerified` | Whether scoped ownership has been established for this inventory. Missing or unverifiable ownership precludes scoped writes. |
 | `sources` | Complete configured inventory keyed by source ID, including supplemental inputs and unavailable sources. |
 | `removedSources` | Explicitly retired source IDs from the baseline. Omitted sources require this declaration. |
-| `diskEstimates` | `candidateDatabaseBytes`, `artifactsBytes`, and `workspaceBytes`, estimated for the requested work on the data filesystem. Missing estimates leave a writing plan unready. |
+| `diskEstimates` | `candidateDatabaseBytes`, `artifactsBytes`, `workspaceBytes` (coexists with SQLite), and `beforeCloneWorkspaceBytes` (released before the SQLite copy), all on the data filesystem. Missing estimates leave a writing plan unready. |
 
 Each source records:
 
@@ -98,12 +98,12 @@ a global rebuild override. A blocked plan or an
 unknown/insufficient disk budget returns 75. A ready plan returns 0. Invalid evidence
 returns 2. Readiness here refers to planning only.
 
-The disk calculation accounts for the active release as already allocated. Rollback
-reuses the same baseline during activation. A scoped plan budgets the staging SQLite
-and a conservative journal allowance of one candidate database plus page overhead.
-The full rebuild estimate follows the current full-import path, which disables SQLite
-journaling on its private candidate. The planner shares the existing disk guard's
-reserve and write buffer. Runtime guarding and retention remain separate.
+The disk calculation treats the active release as already allocated. The planned
+incremental executor uses one disposable SQLite candidate without a disk journal
+and must discard it on every storage or update failure. The estimate combines
+retained artifacts with the larger of the preparation and SQLite stages and shares
+the existing disk guard's reserve and write buffer. The planning mode does not
+enable this executor. See [disk strategy and measurements](docs/incremental-sqlite-disk-strategy.md).
 
 ### Manual scoped static-departures rebuild
 
