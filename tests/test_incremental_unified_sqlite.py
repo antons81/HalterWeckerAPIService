@@ -1,0 +1,370 @@
+"""Local disposable SQLite and provider update regression fixtures.
+
+Created by Anton on 2026-11-30.
+"""
+
+import hashlib
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import unittest
+import zipfile
+from argparse import Namespace
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from scripts import incremental_unified_sqlite as stage
+from scripts.build_german_departure_index import (
+    connect,
+    populate_gtfs,
+    resolve_canonical_stops,
+    update_terminal_stops,
+)
+from scripts.incremental_build_planner import GIB
+from scripts.static_departures_ownership import register_city_mode, register_city_stops, rebuild_city_departure_modes, rebuild_city_stops
+from services.gtfs_board_window import departure_instant
+from tests.test_incremental_build_planner import evidence, sha, source, window
+
+
+PROVIDERS = {"cta-chicago": ["chicago"], "stm-montreal": ["montreal"], "germany": ["berlin"], "vor": ["st-poelten", "wien"]}
+
+
+def make_feed(path, label, count=2, *, missing_stop=False, exceptions=False, native_prefix="", agency="a"):
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        tables = {
+            "agency": f"agency_id,agency_name\n{agency},{label}\n",
+            "routes": f"route_id,route_short_name,route_type,agency_id\nr,7,3,{agency}\n",
+            "stops": f"stop_id,stop_name,stop_lat,stop_lon\ns1,{label},48.2,16.3\ns2,Terminal,48.3,16.4\n",
+            "trips": "route_id,service_id,trip_id\n" + "".join(f"r,svc,t{i}\n" for i in range(count)),
+            "stop_times": "trip_id,stop_id,stop_sequence,departure_time\n" + "".join(
+                f"t{i},s1,1,24:10:00\nt{i},{'absent' if missing_stop else 's2'},2,24:20:00\n" for i in range(count)
+            ),
+            "calendar": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                        "svc,1,1,1,1,1,1,1,20261001,20261231\n",
+        }
+        if exceptions:
+            tables["calendar_dates"] = "service_id,date,exception_type\nsvc,20261129,2\nsvc,20261204,1\n"
+        for name, contents in tables.items():
+            if name in ("stops", "stop_times"):
+                contents = contents.replace(",s1,", f",{native_prefix}s1,").replace(",s2,", f",{native_prefix}s2,")
+                if name == "stops":
+                    contents = contents.replace("\ns1,", f"\n{native_prefix}s1,").replace("\ns2,", f"\n{native_prefix}s2,")
+            archive.writestr(name + ".txt", contents)
+
+
+def content(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class UnifiedSQLiteTests(unittest.TestCase):
+    def setUp(self):
+        fixture = TemporaryDirectory(prefix="haltewecker-phase3-test-")
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+        self.data = self.root / "data"
+        self.release = self.data / "releases/baseline"
+        self.release.mkdir(parents=True)
+        self.pointer = self.data / "current-release"
+        self.pointer.symlink_to("releases/baseline")
+        self.db = self.release / stage.DATABASE
+        self.input = self.root / "inputs.json"
+        self.output = self.root / "candidate"
+        self.args = Namespace(data_root=self.data, inputs=self.input, output=self.output, minimum_free_gib=20)
+        self.registry = stage.source_registry(stage.REPO)
+        self.sources = {}
+        for provider in ("cta-chicago", "stm-montreal", "germany", "vor"):
+            self.set_feed(provider, exceptions=provider == "vor")
+        self.make_full(self.db, self.sources)
+        self.save_baseline()
+        self.baseline_sha = content(self.db)
+        self.write_inputs()
+
+    def set_feed(self, provider, count=2, label=None, **kwargs):
+        name = f"{provider}-{count}-{label or 'original'}.zip"
+        path = self.root / name
+        make_feed(path, label or provider, count, native_prefix="austrian-" if provider == "vor" else "", **kwargs)
+        members = self.root / f"{provider}-memberships.json"
+        prefix = self.registry[provider]["stopPrefix"] + ("austrian-" if provider == "vor" else "")
+        members.write_text(json.dumps({city: [prefix + "s1", prefix + "s2"] for city in PROVIDERS[provider]}))
+        self.sources[provider] = source(sha256=content(path), path=name, sqliteMemberships={
+            "path": members.name, "sha256": content(members),
+        })
+
+    def save_baseline(self, release=None, sources=None):
+        release = release or self.release
+        sources = sources or self.sources
+        published = {name: entry | {"publishedWindow": entry["requiredWindow"]} for name, entry in sources.items()}
+        (release / "release-metadata.json").write_text(json.dumps({
+            "releaseID": release.name,
+            "sourceArtifacts": {name: {"sha256": entry["sha256"]} for name, entry in sources.items()},
+            "incrementalBuild": evidence(published),
+        }))
+
+    def write_inputs(self, **overrides):
+        self.input.write_text(json.dumps(evidence(self.sources, diskEstimates={
+            "candidateDatabaseBytes": 2 * GIB, "artifactsBytes": 0,
+            "beforeCloneWorkspaceBytes": 20 * GIB, "workspaceBytes": 2 * GIB,
+        }, **overrides)))
+
+    def make_full(self, path, sources):
+        with closing(connect(path)) as connection:
+            connection.executescript("""
+                CREATE INDEX raw_stops_by_canonical ON raw_stops(canonical_stop_id, stop_id);
+                CREATE TABLE city_aliases(alias_city_id TEXT PRIMARY KEY,canonical_city_id TEXT);
+                CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT);
+                CREATE TABLE city_departure_modes(city_id TEXT PRIMARY KEY, mode TEXT, timezone TEXT,
+                    stop_id_prefix TEXT, identifier_prefix TEXT);
+            """)
+            for key, entry in sources.items():
+                adapter = self.registry[key]
+                with zipfile.ZipFile(self.root / entry["path"]) as archive:
+                    populate_gtfs(connection, archive, provider_id=key,
+                                  identifier_prefix=adapter["identifierPrefix"], stop_id_prefix=adapter["stopPrefix"])
+                for city, stops in json.loads((self.root / entry["sqliteMemberships"]["path"]).read_text()).items():
+                    register_city_stops(connection, key, ((city, stop) for stop in stops))
+                    register_city_mode(connection, key, city, adapter["mode"], adapter["timezone"],
+                                       adapter["stopPrefix"] if adapter["kind"] == "external" else "",
+                                       adapter.get("publicIdentifierPrefix", ""))
+                stage.update_window(connection, key, entry["requiredWindow"])
+            resolve_canonical_stops(connection)
+            update_terminal_stops(connection)
+            rebuild_city_stops(connection)
+            rebuild_city_departure_modes(connection)
+            connection.commit()
+
+    def build(self):
+        if stage.free_bytes(self.root) < 45 * GIB:
+            self.skipTest("local space is below the configured fixture guard")
+        result = stage.execute(self.args)
+        self.assertEqual(content(self.db), self.baseline_sha)
+        return result
+
+    def assert_discarded(self):
+        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.root.glob(".phase3-sqlite-*")), [])
+        self.assertEqual(content(self.db), self.baseline_sha)
+        self.assertEqual(self.pointer.readlink(), Path("releases/baseline"))
+
+    def test_noop_and_preserved_stale(self):
+        self.sources["vor"].update(status="preserved-stale", httpStatus=503)
+        self.write_inputs()
+        with patch.object(stage, "run_guarded", side_effect=AssertionError("NOOP executed a worker")):
+            report = stage.execute(self.args)
+        self.assertEqual(report["status"], "NOOP")
+        self.assertEqual(report["plan"]["sources"]["vor"]["operation"], "PRESERVED_STALE")
+        self.assert_discarded()
+
+    def test_geometry_only_does_not_build_sqlite(self):
+        self.sources["cta-chicago"]["dependencies"]["shapes"] = sha("new geometry")
+        self.write_inputs()
+        with patch.object(stage, "run_guarded", side_effect=AssertionError("geometry started SQLite")):
+            result = stage.execute(self.args)
+        self.assertEqual(result["status"], "NOOP")
+        self.assertEqual(result["sqliteWork"]["cta-chicago"], "REUSE")
+        self.assert_discarded()
+
+    def test_multiple_sizes_and_full_equivalence(self):
+        self.set_feed("cta-chicago", 3, "small")
+        self.set_feed("germany", 2500, "large")
+        self.set_feed("vor", 5, "vienna", exceptions=True)
+        self.write_inputs()
+        report = self.build()
+        self.assertEqual(report["status"], "DETACHED_READY")
+        self.assertEqual(report["metrics"]["rows"], {
+            "reused_stop_times": 4, "deleted_stop_times": 12, "inserted_stop_times": 5016,
+        })
+        detached = self.output / stage.DATABASE
+        self.assertEqual(detached.stat().st_nlink, 1)
+        self.assertFalse(os.path.samefile(self.db, detached))
+        full = self.root / "full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(detached)) as current, closing(stage.open_readonly(full)) as rebuilt:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(current.execute(f"SELECT * FROM {table}")),
+                                     sorted(rebuilt.execute(f"SELECT * FROM {table}")))
+            self.assertEqual(current.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertIsNone(current.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_calendar_only_keeps_structure_and_previous_service_date(self):
+        self.sources["vor"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+        self.write_inputs()
+        self.sources["vor"]["path"] = "not-needed.zip"
+        self.write_inputs()
+        report = self.build()
+        self.assertEqual(report["plan"]["operation"], "CALENDAR_ONLY")
+        self.assertEqual(report["metrics"]["rows"]["inserted_stop_times"], 0)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT MIN(service_date),MAX(service_date) FROM active_services "
+                                        "WHERE service_id='vor:svc'").fetchone(), ("20261130", "20261216"))
+            self.assertEqual(db.execute("SELECT departure_seconds FROM stop_times WHERE trip_id='vor:t0' "
+                                        "ORDER BY departure_seconds").fetchone(), (87000,))
+        # API conversion across Vienna's fall DST boundary with GTFS 24:00+.
+        value = departure_instant("2026-10-25", "24:10:00", "Europe/Vienna")
+        self.assertEqual(value.replace(tzinfo=None), datetime(2026, 10, 26, 0, 10))
+
+    def test_add_remove_preserves_common_city_and_shared_stop(self):
+        # A second owner of one stop and one city survives removal of the first.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            stop = self.registry["cta-chicago"]["stopPrefix"] + "s1"
+            db.execute("INSERT INTO provider_entities(entity_type,provider_id,key_1) VALUES('raw_stops','germany',?)", (stop,))
+            register_city_stops(db, "germany", [("chicago", stop)])
+            rebuild_city_stops(db, ["chicago"])
+        self.baseline_sha = content(self.db)
+        del self.sources["cta-chicago"]
+        self.write_inputs(removedSources=["cta-chicago"])
+        report = self.build()
+        self.assertEqual(report["plan"]["sources"]["cta-chicago"]["operation"], "REMOVE_SOURCE")
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT stop_id FROM city_stops WHERE city_id='chicago'").fetchall(), [(stop,)])
+
+    def test_add_source(self):
+        saved = self.sources.pop("cta-chicago")
+        smaller = self.root / "smaller.sqlite"
+        self.make_full(smaller, self.sources)
+        os.replace(smaller, self.db)
+        self.save_baseline()
+        self.baseline_sha = content(self.db)
+        self.sources["cta-chicago"] = saved
+        self.write_inputs()
+        result = self.build()
+        self.assertEqual(result["plan"]["sources"]["cta-chicago"]["operation"], "ADD_SOURCE")
+        self.assertEqual(result["metrics"]["rows"]["inserted_stop_times"], 4)
+
+    def test_compound_and_agency_filtered_additions_use_pinned_inputs(self):
+        for provider in ("mta-ny-nyct-bus", "mbta-boston"):
+            adapter = self.registry[provider]
+            PROVIDERS[provider] = [
+                city["id"] for city in stage.load_external_cities(adapter["source"], stage.REPO)
+            ]
+            self.addCleanup(PROVIDERS.pop, provider)
+            self.set_feed(provider, 3, agency=adapter.get("agencyID") or "a")
+        compound = self.sources["mta-ny-nyct-bus"]
+        component = {"path": compound["path"], "sha256": compound["sha256"], "status": "verified"}
+        compound["components"] = {key: component for key in self.registry["mta-ny-nyct-bus"]["components"]}
+        self.write_inputs()
+        result = self.build()
+        self.assertEqual(result["metrics"]["rows"]["inserted_stop_times"], 12)
+        self.assertEqual({file.name for file in self.output.iterdir()}, {stage.DATABASE, stage.RECEIPT})
+
+    def test_bad_input_and_guard_rejection_clean_up(self):
+        self.set_feed("cta-chicago", 3, "orphan", missing_stop=True)
+        self.write_inputs()
+        with patch.object(stage, "free_bytes", return_value=24 * GIB):
+            with self.assertRaisesRegex(stage.BuildBlocked, "disk forecast"):
+                stage.execute(self.args)
+        with self.assertRaisesRegex(stage.BuildBlocked, "worker failed"):
+            self.build()
+        self.assert_discarded()
+
+    def test_sql_errors_during_delete_and_insert_discard_candidate(self):
+        for operation in ("DELETE", "INSERT"):
+            with self.subTest(operation=operation):
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute("DROP TRIGGER IF EXISTS injected_abort")
+                    db.execute(f"CREATE TRIGGER injected_abort BEFORE {operation} ON stop_times "
+                               "BEGIN SELECT RAISE(ABORT, 'fixture write fault'); END")
+                self.baseline_sha = content(self.db)
+                self.set_feed("cta-chicago", 3, "fault-" + operation)
+                self.write_inputs()
+                with self.assertRaisesRegex(stage.BuildBlocked, "worker failed"):
+                    self.build()
+                self.assert_discarded()
+
+    def test_phase2_receipt_opens_normalized_input_without_copying_it(self):
+        self.set_feed("cta-chicago", 8, "normalized")
+        provider = "cta-chicago"
+        base = self.root / "phase2"
+        directory = base / "phase2-artifacts" / provider / "structural"
+        directory.mkdir(parents=True)
+        normalized = directory / "normalized.sqlite"
+        with zipfile.ZipFile(self.root / self.sources[provider]["path"]) as archive:
+            stage.NormalizedProviderContext.from_archive(archive, database_path=normalized).close()
+        normalized_sha = content(normalized)
+        row = self.registry[provider]["source"]
+        recipe = {"componentIDs": [], "fingerprint": stage.content_key({
+            "config": row, "cities": stage.load_external_cities(row, stage.REPO),
+        }, "phase2-provider-config")}
+        manifest = stage.Manifest.parse(evidence(self.sources), baseline=False)
+        receipt = base / "phase2-artifacts.json"
+        receipt.write_text(json.dumps({
+            "schemaVersion": 1,
+            "generatorFingerprint": stage.content_key({
+                name: stage.record(stage.REPO / "scripts" / name)["sha256"] for name in stage.GENERATORS
+            }, "phase2-generator-files"),
+            "sources": {provider: {
+                "structuralKeys": stage.structural_keys(manifest.sources[provider], recipe),
+                "files": {"structural/normalized.sqlite": stage.record(normalized)},
+            }},
+        }))
+        self.sources[provider]["phase2Receipt"] = {"path": "phase2/phase2-artifacts.json", "sha256": content(receipt)}
+        self.write_inputs()
+        result = self.build()
+        self.assertEqual(result["metrics"]["rows"]["inserted_stop_times"], 16)
+        self.assertEqual(content(normalized), normalized_sha)
+        self.assertEqual({item.name for item in self.output.iterdir()}, {stage.DATABASE, stage.RECEIPT})
+
+    def test_shared_structural_collision_blocks_instead_of_overwriting(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            stop = self.registry["cta-chicago"]["stopPrefix"] + "s1"
+            db.execute("INSERT INTO provider_entities(entity_type,provider_id,key_1) VALUES('raw_stops','germany',?)", (stop,))
+        self.baseline_sha = content(self.db)
+        self.set_feed("cta-chicago", 3, "collision")
+        self.write_inputs()
+        with self.assertRaisesRegex(stage.BuildBlocked, "worker failed"):
+            self.build()
+        self.assert_discarded()
+
+    def test_declared_foreign_key_violation_rejects_detached_result(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TABLE fixture_reference(id TEXT REFERENCES raw_stops(stop_id))")
+            db.execute("INSERT INTO fixture_reference VALUES ('invalid')")
+        self.baseline_sha = content(self.db)
+        self.set_feed("cta-chicago", 3, "foreign")
+        self.write_inputs()
+        with self.assertRaisesRegex(stage.BuildBlocked, "worker failed"):
+            self.build()
+        self.assert_discarded()
+
+    def test_guard_reaps_killed_worker_and_discards_corrupt_bytes(self):
+        self.set_feed("cta-chicago", 3, "interrupted")
+        self.write_inputs()
+
+        def fail(_command, directory, *_args, **_kwargs):
+            worker = subprocess.run([sys.executable, "-B", "-c",
+                "from pathlib import Path; import os,signal,sys; "
+                "from scripts.incremental_unified_sqlite import clone_database; "
+                "db=clone_database(Path(sys.argv[1]),Path(sys.argv[2])); "
+                "db.execute('PRAGMA cache_size=1'); db.execute('BEGIN'); "
+                "db.execute('DELETE FROM stop_times'); os.kill(os.getpid(),signal.SIGKILL)",
+                str(self.db), str(directory / "result" / stage.DATABASE)], check=False)
+            return 128 - worker.returncode
+
+        with patch.object(stage, "run_guarded", side_effect=fail):
+            with self.assertRaisesRegex(stage.BuildBlocked, "worker failed \\(137\\)"):
+                self.build()
+        self.assert_discarded()
+
+    def test_sequential_updates_record_freelist(self):
+        self.set_feed("cta-chicago", 20, "first")
+        self.write_inputs()
+        first = self.build()
+        adopted = self.data / "releases" / "candidate"
+        self.output.rename(adopted)
+        self.save_baseline(adopted)
+        self.pointer.unlink()
+        self.pointer.symlink_to("releases/candidate")
+        first_sha = content(adopted / stage.DATABASE)
+        self.set_feed("cta-chicago", 20, "second")
+        self.write_inputs()
+        self.args.output = self.root / "next-candidate"
+        second = stage.execute(self.args)
+        self.assertEqual(first["metrics"]["after"], second["metrics"]["before"])
+        self.assertEqual(content(adopted / stage.DATABASE), first_sha)

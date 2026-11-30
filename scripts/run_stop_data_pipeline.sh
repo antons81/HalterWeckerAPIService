@@ -16,6 +16,13 @@ if [[ "${1:-}" == "--reuse-artifacts" ]]; then
     --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" "$@"
 fi
 
+if [[ "${1:-}" == "--stage-unified-sqlite" ]]; then
+  shift
+  cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+  exec python3 -B -m scripts.incremental_unified_sqlite \
+    --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" "$@"
+fi
+
 RUN_MODE="normal"
 RESUME_RELEASE_ID=""
 NO_ACTIVATE="${HALTEWECKER_NIGHTLY_NO_ACTIVATE:-0}"

@@ -1,0 +1,655 @@
+"""Build one detached unified SQLite candidate from verified local inputs.
+
+Created by Anton on 2026-11-30.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import resource
+import signal
+import sqlite3
+import sys
+import tempfile
+import time
+import uuid
+import zipfile
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from scripts.austrian_sources import load_austrian_sources
+from scripts.build_german_departure_index import populate_active_services, populate_gtfs, update_terminal_stops
+from scripts.disk_budget import GIB, MINIMUM_FREE_GIB, free_bytes, run_guarded
+from scripts.external_gtfs import load_external_cities, load_external_gtfs_sources
+from scripts.gtfs_agency import agency_scoped_archive
+from scripts.external_staging import NormalizedProviderContext
+from scripts.incremental_artifacts import (
+    GENERATORS, BuildBlocked, content_key, record, regular_file, structural_keys, write_json,
+)
+from scripts.incremental_build_planner import Manifest, Operation, build_plan, disk_plan, identifier, load_baseline, read_object
+from scripts.static_departures_ownership import (
+    OWNERSHIP_SCHEMA_VERSION,
+    delete_provider_data,
+    has_ownership_schema,
+    provider_city_ids,
+    rebuild_city_departure_modes,
+    rebuild_city_stops,
+    register_city_mode,
+    register_city_stops,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+DATABASE = "departures.sqlite"
+RECEIPT = "phase3-sqlite.json"
+REQUIRED_INDEXES = {"trips_by_route", "trips_by_service", "stop_times_by_trip", "stop_times_by_stop_departure",
+                    "raw_stops_by_canonical", "provider_entities_by_provider"}
+
+
+def identity(path: Path) -> tuple:
+    value = path.stat()
+    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def assert_sealed(database: Path) -> None:
+    if database.stat().st_size <= 100:
+        raise BuildBlocked("SQLite is empty or incomplete")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = database.with_name(database.name + suffix)
+        if sidecar.exists() or sidecar.is_symlink():
+            raise BuildBlocked("SQLite has sidecars")
+    with database.open("rb") as stream:
+        header = stream.read(20)
+    if header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
+        raise BuildBlocked("SQLite must be a sealed rollback-mode database")
+
+
+def pin_database(release: Path) -> tuple[Path, tuple]:
+    database = regular_file(release, DATABASE)
+    assert_sealed(database)
+    return database, identity(database)
+
+
+def open_readonly(database: Path) -> sqlite3.Connection:
+    return sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)
+
+
+def schema(connection: sqlite3.Connection) -> list[tuple]:
+    return connection.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+    ).fetchall()
+
+
+def clone_database(source: Path, target: Path) -> sqlite3.Connection:
+    if target.exists() or target.is_symlink():
+        raise BuildBlocked("staging SQLite destination must be new")
+    connection = sqlite3.connect(target)
+    try:
+        if connection.execute("PRAGMA journal_mode=OFF").fetchone()[0] != "off":
+            raise BuildBlocked("disposable SQLite journal policy was not applied")
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute("PRAGMA temp_store=FILE")
+        connection.execute("PRAGMA cache_size=-65536")
+        with closing(open_readonly(source)) as baseline:
+            baseline.backup(connection, pages=2048)
+        if target.stat().st_nlink != 1 or os.path.samefile(source, target):
+            raise BuildBlocked("staging SQLite must have an independent inode")
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+def source_registry(repository: Path) -> dict:
+    sources = {"germany": {"kind": "germany", "identifierPrefix": "", "stopPrefix": "",
+                            "timezone": "Europe/Berlin", "mode": "canonical"}}
+    for row in load_austrian_sources(repository / "config/austrian-sources.json"):
+        sources[row["id"]] = {
+            "kind": "austria", "identifierPrefix": row["identifierPrefix"],
+            "stopPrefix": "" if row.get("preserveStopIDs") else row["identifierPrefix"],
+            "timezone": "Europe/Vienna", "mode": "exact-stop-with-parent-fallback",
+            "cityIDs": sorted(row["cities"]),
+        }
+    for row in load_external_gtfs_sources(repository / "config/external-gtfs-sources.json"):
+        prefix = str(row["identifierPrefix"])
+        sources[row["id"]] = {
+            "kind": "external", "identifierPrefix": prefix,
+            "stopPrefix": str(row.get("staticStopIDPrefix", row.get("namespace") or prefix)),
+            "timezone": row.get("timezone", "Europe/Berlin"), "mode": row.get("staticDepartureMode") or "canonical",
+            "publicIdentifierPrefix": row.get("staticIdentifierPrefix", ""),
+            "sqlEnabled": row.get("importIntoStaticDepartures", False), "mergeGroup": row.get("mergeGroup"),
+            "components": [item["id"] for item in row.get("feedBundle", [])],
+            "agencyID": row.get("agencyID"), "source": row,
+        }
+    return sources
+
+
+def verified_input(root: Path, evidence: dict) -> Path:
+    if not isinstance(evidence, dict):
+        raise BuildBlocked("pinned input evidence must be an object")
+    relative = evidence.get("path", "")
+    if not isinstance(relative, str) or not relative:
+        raise BuildBlocked("pinned input path required")
+    path = regular_file(root, relative)
+    if record(path)["sha256"] != evidence.get("sha256"):
+        raise BuildBlocked(f"pinned input checksum mismatch: {path.name}")
+    return path
+
+
+def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source) -> dict:
+    if adapter["kind"] == "external":
+        if not adapter["sqlEnabled"]:
+            raise BuildBlocked(f"{source_id}: package-only source requires a full rebuild")
+        if adapter["agencyID"] and adapter["components"]:
+            raise BuildBlocked(f"{source_id}: compound plus agency-filtered input needs a bounded adapter")
+        adapter = adapter | {"cityIDs": sorted(str(item["id"]) for item in load_external_cities(adapter["source"], REPO))}
+    components = raw.get("components", {})
+    order = adapter.get("components", [])
+    if set(order) != set(components):
+        raise BuildBlocked(f"{source_id}: incomplete compound feed evidence")
+    archive = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
+    city_path = verified_input(root, raw.get("sqliteMemberships", {}))
+    cities = read_object(city_path)
+    if "cityIDs" in adapter and list(sorted(cities)) != adapter["cityIDs"]:
+        raise BuildBlocked(f"{source_id}: membership cities differ from adapter configuration")
+    if not cities or any(not isinstance(stops, list) or not stops
+                         or any(not isinstance(stop, str) or not stop for stop in stops)
+                         for stops in cities.values()):
+        raise BuildBlocked(f"{source_id}: incomplete pinned stop memberships")
+    normalized = None
+    pinned = [*archive, city_path]
+    if "phase2Receipt" in raw:
+        if adapter["kind"] != "external" or adapter["agencyID"] or adapter["mergeGroup"]:
+            raise BuildBlocked(f"{source_id}: Phase 2 normalization does not cover this adapter")
+        receipt_path = verified_input(root, raw["phase2Receipt"])
+        receipt = read_object(receipt_path)
+        generator = content_key({
+            name: record(REPO / "scripts" / name)["sha256"] for name in GENERATORS
+        }, "phase2-generator-files")
+        if receipt.get("schemaVersion") != 1 or receipt.get("generatorFingerprint") != generator:
+            raise BuildBlocked(f"{source_id}: unrecognized Phase 2 generator evidence")
+        entry = receipt.get("sources", {}).get(source_id, {})
+        config = adapter["source"]
+        recipe = {"componentIDs": order, "fingerprint": content_key({
+            "config": config, "cities": load_external_cities(config, REPO),
+        }, "phase2-provider-config")}
+        if entry.get("structuralKeys", {}).get("normalization") != structural_keys(source, recipe)["normalization"]:
+            raise BuildBlocked(f"{source_id}: normalized input does not match the planned archive")
+        relative = "structural/normalized.sqlite"
+        normalized = regular_file(receipt_path.parent, f"phase2-artifacts/{source_id}/{relative}")
+        assert_sealed(normalized)
+        if record(normalized) != entry.get("files", {}).get(relative):
+            raise BuildBlocked(f"{source_id}: normalized input checksum mismatch")
+        pinned += [receipt_path, normalized]
+    worker_fields = ("kind", "identifierPrefix", "stopPrefix", "timezone", "mode", "publicIdentifierPrefix", "agencyID")
+    worker_adapter = {name: adapter[name] for name in worker_fields if name in adapter}
+    return worker_adapter | {"archives": [str(path) for path in archive], "cities": cities,
+                      "normalized": str(normalized) if normalized else None,
+                      "pinnedInputs": {str(path): identity(path) for path in pinned}}
+
+
+def owned_count(connection: sqlite3.Connection, provider_ids: list[str]) -> int:
+    if not provider_ids:
+        return 0
+    params = ",".join("?" for _ in provider_ids)
+    return connection.execute(
+        f"""SELECT count(*) FROM stop_times WHERE trip_id IN (
+            SELECT key_1 FROM provider_entities WHERE entity_type='trips' AND provider_id IN ({params}))""",
+        provider_ids,
+    ).fetchone()[0]
+
+
+def touched_ids(connection: sqlite3.Connection, providers: list[str]) -> set[str]:
+    return set(provider_city_ids(connection, providers)) if providers else set()
+
+
+def update_window(connection: sqlite3.Connection, provider: str, window: dict) -> None:
+    from scripts.incremental_build_planner import Window
+
+    dates = Window.parse(window)
+    if connection.execute(
+        """SELECT 1 FROM provider_entities mine JOIN provider_entities other
+           ON mine.key_1=other.key_1 AND other.provider_id<>mine.provider_id
+           WHERE mine.provider_id=? AND mine.entity_type IN ('calendar','calendar_dates')
+             AND other.entity_type IN ('calendar','calendar_dates') LIMIT 1""", (provider,),
+    ).fetchone():
+        raise BuildBlocked(f"{provider}: shared service IDs require a full rebuild")
+    connection.execute(
+        """DELETE FROM active_services WHERE service_id IN (
+           SELECT key_1 FROM provider_entities WHERE provider_id=? AND entity_type IN ('calendar','calendar_dates'))""",
+        (provider,),
+    )
+    requested = [dates.start + timedelta(days=offset) for offset in range((dates.end - dates.start).days + 1)]
+    max_departure = connection.execute(
+        """SELECT max(s.departure_seconds) FROM stop_times s WHERE s.trip_id IN (
+            SELECT key_1 FROM provider_entities WHERE provider_id=? AND entity_type='trips')""",
+        (provider,),
+    ).fetchone()[0] or 0
+    # Include overnight service and allow for the local DST transition.
+    lookback = [dates.start - timedelta(days=offset) for offset in range(max_departure // 86400 + 1, 0, -1)]
+    populate_active_services(connection, [*lookback, *requested], [provider])
+    published = set(connection.execute(
+        """SELECT DISTINCT a.service_date FROM active_services a
+           JOIN provider_entities e ON e.key_1=a.service_id AND e.provider_id=?
+              AND e.entity_type IN ('calendar','calendar_dates')
+           WHERE EXISTS (SELECT 1 FROM trips t WHERE t.service_id=a.service_id
+                         AND EXISTS (SELECT 1 FROM stop_times s WHERE s.trip_id=t.trip_id))""",
+        (provider,),
+    ))
+    if any((day.strftime("%Y%m%d"),) not in published for day in requested):
+        raise BuildBlocked(f"{provider}: no scheduled departures on every requested service day")
+
+
+def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict, workspace: Path) -> None:
+    parameters = {"provider_id": provider, "identifier_prefix": adapter["identifierPrefix"],
+                  "stop_id_prefix": adapter["stopPrefix"]}
+    if adapter["normalized"]:
+        path = Path(adapter["normalized"])
+        assert_sealed(path)
+        with closing(NormalizedProviderContext.from_database(path)) as normalized:
+            populate_gtfs(connection, normalized, **parameters)
+    else:
+        archives = [Path(path) for path in adapter["archives"]]
+        bundle = workspace / "bundle.zip"
+        archive = archives[0]
+        try:
+            if len(archives) > 1:
+                sys.path.insert(0, str(REPO / "scripts"))
+                try:
+                    from prepare_gtfs_artifacts import merge_gtfs_feed_bundle
+
+                    merge_gtfs_feed_bundle(archives, bundle)
+                finally:
+                    sys.path.pop(0)
+                archive = bundle
+            with zipfile.ZipFile(archive) as feed, closing(agency_scoped_archive(feed, adapter.get("agencyID"))) as selected:
+                populate_gtfs(connection, selected, **parameters)
+        finally:
+            bundle.unlink(missing_ok=True)
+    for path, expected in adapter["pinnedInputs"].items():
+        if tuple(expected) != identity(Path(path)):
+            raise BuildBlocked(f"{provider}: pinned import input changed")
+    for city, stops in sorted(adapter["cities"].items()):
+        identifier(city, "city ID")
+        for stop in set(stops):
+            if connection.execute(
+                "SELECT 1 FROM provider_entities WHERE provider_id=? AND entity_type='raw_stops' AND key_1=?",
+                (provider, stop),
+            ).fetchone() is None:
+                raise BuildBlocked(f"{provider}: unknown stop in city membership")
+        register_city_stops(connection, provider, ((city, stop) for stop in sorted(set(stops))))
+        register_city_mode(connection, provider, city, adapter["mode"], adapter["timezone"],
+                           adapter["stopPrefix"] if adapter["kind"] == "external" else "",
+                           adapter.get("publicIdentifierPrefix", ""))
+
+
+def validate_candidate(connection: sqlite3.Connection, expected_schema: list[tuple]) -> None:
+    if schema(connection) != expected_schema:
+        raise BuildBlocked("SQLite schema changed in an incremental update")
+    if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise BuildBlocked("SQLite integrity_check failed")
+    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise BuildBlocked("SQLite foreign_key_check failed")
+    for name, sql in (
+        ("stop_times.trip_id", "SELECT 1 FROM stop_times s WHERE NOT EXISTS(SELECT 1 FROM trips t WHERE t.trip_id=s.trip_id)"),
+        ("stop_times.raw_stop_id", "SELECT 1 FROM stop_times s WHERE NOT EXISTS(SELECT 1 FROM raw_stops r WHERE r.stop_id=s.raw_stop_id)"),
+        ("trips.route_id", "SELECT 1 FROM trips t WHERE NOT EXISTS(SELECT 1 FROM routes r WHERE r.route_id=t.route_id)"),
+        ("trips.service_id", """SELECT 1 FROM trips t WHERE NOT EXISTS(SELECT 1 FROM calendar c WHERE c.service_id=t.service_id)
+                                  AND NOT EXISTS(SELECT 1 FROM calendar_dates c WHERE c.service_id=t.service_id)"""),
+        ("raw_stops.canonical", "SELECT 1 FROM raw_stops s WHERE s.canonical_stop_id IS NULL OR NOT EXISTS(SELECT 1 FROM raw_stops r WHERE r.stop_id=s.canonical_stop_id)"),
+        ("city_stops.stop_id", "SELECT 1 FROM city_stops s WHERE NOT EXISTS(SELECT 1 FROM raw_stops r WHERE r.stop_id=s.stop_id)"),
+        ("provider_city_stops.stop_id", "SELECT 1 FROM provider_city_stops s WHERE NOT EXISTS(SELECT 1 FROM raw_stops r WHERE r.stop_id=s.stop_id)"),
+    ):
+        if connection.execute(sql + " LIMIT 1").fetchone():
+            raise BuildBlocked(f"orphan reference: {name}")
+    for table, key in (("raw_stops", "stop_id"), ("routes", "route_id"), ("trips", "trip_id"), ("calendar", "service_id")):
+        # The ordered EXCEPT uses an on-disk temporary B-tree with legacy indexes.
+        if connection.execute(
+            f"""SELECT {key} FROM {table} EXCEPT SELECT key_1 FROM provider_entities
+                WHERE entity_type=? LIMIT 1""", (table,),
+        ).fetchone():
+            raise BuildBlocked(f"unowned structural row: {table}")
+        if connection.execute(
+            f"""SELECT 1 FROM provider_entities p WHERE p.entity_type=? AND NOT EXISTS (
+                SELECT 1 FROM {table} t WHERE t.{key}=p.key_1) LIMIT 1""", (table,),
+        ).fetchone():
+            raise BuildBlocked(f"orphan ownership: {table}")
+    for name, sql in (
+        ("trips.terminal_stop_id", """SELECT 1 FROM trips t WHERE t.terminal_stop_id<>''
+            AND NOT EXISTS(SELECT 1 FROM raw_stops r WHERE r.stop_id=t.terminal_stop_id)"""),
+        ("routes.agency_id", """SELECT 1 FROM routes r WHERE r.agency_id<>''
+            AND NOT EXISTS(SELECT 1 FROM agencies a WHERE a.agency_id=r.agency_id)"""),
+        ("calendar_dates ownership", """SELECT 1 FROM provider_entities p WHERE p.entity_type='calendar_dates'
+            AND NOT EXISTS(SELECT 1 FROM calendar_dates c WHERE c.service_id=p.key_1 AND c.service_date=p.key_2)"""),
+        ("active_services.service_id", """SELECT 1 FROM active_services a WHERE
+            NOT EXISTS(SELECT 1 FROM calendar c WHERE c.service_id=a.service_id)
+            AND NOT EXISTS(SELECT 1 FROM calendar_dates d WHERE d.service_id=a.service_id AND d.service_date=a.service_date)"""),
+    ):
+        if connection.execute(sql + " LIMIT 1").fetchone():
+            raise BuildBlocked(f"orphan reference: {name}")
+    for table, relationships in (
+        ("transfers", (("from_stop_id", "raw_stops", "stop_id"), ("to_stop_id", "raw_stops", "stop_id"),
+                       ("from_trip_id", "trips", "trip_id"), ("to_trip_id", "trips", "trip_id"),
+                       ("from_route_id", "routes", "route_id"), ("to_route_id", "routes", "route_id"))),
+        ("pathways", (("from_stop_id", "raw_stops", "stop_id"), ("to_stop_id", "raw_stops", "stop_id"))),
+    ):
+        for column, target, key in relationships:
+            # These identifiers are fixed to the existing importer schema above.
+            if connection.execute(f"""SELECT 1 FROM {table} e WHERE e.{column}<>''
+                AND NOT EXISTS(SELECT 1 FROM {target} t WHERE t.{key}=e.{column}) LIMIT 1""").fetchone():
+                raise BuildBlocked(f"orphan reference: {table}.{column}")
+
+
+@contextmanager
+def timed(metrics: dict, stage: str):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        metrics["seconds"][stage] = metrics["seconds"].get(stage, 0) + time.monotonic() - started
+
+
+def database_stats(connection: sqlite3.Connection) -> dict:
+    return {name: connection.execute(f"PRAGMA {name}").fetchone()[0]
+            for name in ("page_count", "freelist_count", "page_size")}
+
+
+def build_database(source: Path, destination: Path, job: dict) -> dict:
+    metrics = {"seconds": {}}
+    with timed(metrics, "copy"):
+        connection = clone_database(source, destination)
+    with closing(connection):
+        expected = schema(connection)
+        if not has_ownership_schema(connection) or connection.execute(
+            "SELECT value FROM ownership_metadata WHERE key='schemaVersion'"
+        ).fetchone() != (OWNERSHIP_SCHEMA_VERSION,) or not REQUIRED_INDEXES <= {
+            name for kind, name, _, _ in expected if kind == "index"
+        }:
+            raise BuildBlocked("baseline ownership or indexes require a full rebuild")
+        work = job["work"]
+        removed = [key for key, value in work.items() if value in (Operation.SCOPED_UPDATE, Operation.REMOVE_SOURCE)]
+        imported = list(job["adapters"])
+        metrics["before"] = database_stats(connection)
+        metrics["baseline_bytes"] = source.stat().st_size
+        total = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0]
+        original_touched = owned_count(connection, removed)
+        cities = touched_ids(connection, removed)
+        if any(not connection.execute("SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (key,)).fetchone()
+               for key in removed):
+            raise BuildBlocked("structural scope lacks verified provider ownership")
+        connection.execute("CREATE TEMP TABLE phase3_stops(stop_id TEXT PRIMARY KEY) WITHOUT ROWID")
+        connection.execute("CREATE TEMP TABLE phase3_agencies(agency_id TEXT PRIMARY KEY) WITHOUT ROWID")
+        for provider in removed:
+            track_keys(connection, provider)
+        with timed(metrics, "delete"):
+            for provider in removed:
+                delete_provider_data(connection, [provider], bounded_foreign=True)
+                for (table,) in connection.execute(
+                    "SELECT name FROM sqlite_temp_schema WHERE type='table' AND name GLOB 'scoped_*'"
+                ).fetchall():
+                    connection.execute(f'DROP TABLE temp."{table}"')
+        remaining = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0]
+        if total - remaining > original_touched:
+            raise BuildBlocked("scoped removal exceeded its stop-time ownership")
+        connection.execute("""CREATE TEMP TRIGGER phase3_agency_collision BEFORE INSERT ON main.agencies
+            WHEN EXISTS (SELECT 1 FROM agencies a WHERE a.agency_id=NEW.agency_id AND a.agency_name<>NEW.agency_name)
+             AND EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=NEW.agency_id)
+            BEGIN SELECT RAISE(ABORT, 'agency ID collision with retained routes'); END""")
+        with timed(metrics, "import"):
+            for key, adapter in job["adapters"].items():
+                import_provider(connection, key, adapter, destination.parent)
+                track_keys(connection, key, agencies=False)
+        with timed(metrics, "derived"):
+            for provider in imported:
+                duplicates = connection.execute(
+                    """SELECT 1 FROM stop_times WHERE trip_id IN (
+                        SELECT key_1 FROM provider_entities WHERE entity_type='trips' AND provider_id=?)
+                        GROUP BY trip_id, stop_sequence HAVING count(*)>1 LIMIT 1""", (provider,),
+                ).fetchone()
+                if duplicates:
+                    raise BuildBlocked(f"{provider}: duplicate stop sequence in imported trip")
+            if removed or imported:
+                connection.execute("""UPDATE raw_stops SET canonical_stop_id=COALESCE(
+                    (SELECT p.stop_id FROM raw_stops p WHERE p.stop_id=raw_stops.parent_station), stop_id)
+                    WHERE stop_id IN (SELECT stop_id FROM phase3_stops)
+                       OR parent_station IN (SELECT stop_id FROM phase3_stops)""")
+                update_terminal_stops(connection, imported)
+                cities.update(touched_ids(connection, imported))
+                for city in cities:
+                    modes = connection.execute(
+                        "SELECT DISTINCT mode, timezone FROM provider_city_modes WHERE city_id=? LIMIT 2", (city,),
+                    ).fetchall()
+                    if len(modes) > 1:
+                        raise BuildBlocked(f"{city}: incompatible shared-city modes or timezones")
+                rebuild_city_stops(connection, cities)
+                rebuild_city_departure_modes(connection, cities)
+                connection.execute("""DELETE FROM agencies WHERE agency_id IN (SELECT agency_id FROM phase3_agencies)
+                    AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=agencies.agency_id)""")
+        with timed(metrics, "calendar"):
+            for provider, window in job["windows"].items():
+                update_window(connection, provider, window)
+        connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+             (("releaseID", job["releaseID"]), ("databaseVersion", job["databaseVersion"]),
+              ("generatedAt", datetime.now(timezone.utc).isoformat())))
+        connection.commit()
+        metrics["after"] = database_stats(connection)
+        metrics["rows"] = {"reused_stop_times": remaining, "deleted_stop_times": total - remaining,
+                           "inserted_stop_times": owned_count(connection, imported)}
+    with timed(metrics, "validate_reopened"):
+        pin_database(destination.parent)
+        with closing(open_readonly(destination)) as reopened:
+            validate_candidate(reopened, expected)
+        with destination.open("rb") as stream:
+            os.fsync(stream.fileno())
+    metrics["candidate_bytes"] = destination.stat().st_size
+    metrics["growth_bytes"] = metrics["candidate_bytes"] - metrics["baseline_bytes"]
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    metrics["peak_worker_rss_bytes"] = rss if sys.platform == "darwin" else rss * 1024
+    return metrics
+
+
+def track_keys(connection: sqlite3.Connection, provider: str, *, agencies: bool = True) -> None:
+    connection.execute("""INSERT OR IGNORE INTO phase3_stops
+        SELECT key_1 FROM provider_entities WHERE provider_id=? AND entity_type='raw_stops'""", (provider,))
+    if agencies:
+        connection.execute("""INSERT OR IGNORE INTO phase3_agencies
+            SELECT r.agency_id FROM routes r JOIN provider_entities p ON p.key_1=r.route_id
+            WHERE p.provider_id=? AND p.entity_type='routes' AND r.agency_id<>''""", (provider,))
+
+
+def preparation(payload: dict, work: dict, baseline, candidate: Manifest, source_root: Path) -> tuple[dict, dict]:
+    registry = source_registry(REPO)
+    adapters, windows = {}, {}
+    for provider, operation in work.items():
+        if operation == Operation.REMOVE_SOURCE:
+            if provider not in registry:
+                raise BuildBlocked(f"{provider}: removal ownership adapter is unknown")
+            continue
+        source = payload["sources"][provider]
+        configured = registry.get(provider)
+        if operation not in (Operation.CALENDAR_ONLY, Operation.REUSE) and not configured:
+            raise BuildBlocked(f"{provider}: unknown provider requires a full rebuild")
+        if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
+            if configured is None or (configured["kind"] == "external" and not configured["sqlEnabled"]):
+                raise BuildBlocked(f"{provider}: no supported SQLite adapter")
+            if source.get("requiredWindow") is None:
+                raise BuildBlocked(f"{provider}: verified calendar window is required")
+            windows[provider] = source["requiredWindow"]
+        if operation in (Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
+            if baseline and provider in baseline.sources and source["dependencies"]["config"] != baseline.sources[provider].dependencies["config"]:
+                raise BuildBlocked(f"{provider}: configuration changes require a full rebuild")
+            adapters[provider] = adapter_inputs(provider, configured, source, source_root, candidate.sources[provider])
+        elif operation == Operation.REUSE:
+            # The planner compares the accepted digest to the published one.
+            # Recheck the pinned bytes without materializing an input database.
+            for entry in source.get("components", {}).values() or (source,):
+                verified_input(source_root, entry)
+    return adapters, windows
+
+
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def execute(args) -> dict:
+    root = args.data_root.resolve(strict=True)
+    pointer = root / "current-release"
+    release = pointer.resolve(strict=True)
+    if not pointer.is_symlink() or release.parent != (root / "releases").resolve(strict=True):
+        raise BuildBlocked("active pointer does not select a unified release")
+    manifest = regular_file(release, "release-metadata.json")
+    manifest_record = record(manifest)
+    database, baseline_identity = pin_database(release)
+    release_id, inventory, baseline = load_baseline(release)
+    payload = read_object(args.inputs)
+    candidate = Manifest.parse(payload, baseline=False)
+    removal_list = payload.get("removedSources", [])
+    if not isinstance(removal_list, list):
+        raise BuildBlocked("invalid removal inventory")
+    removals = {identifier(item, "removed source ID") for item in removal_list}
+    if len(removal_list) != len(removals):
+        raise BuildBlocked("duplicate removed source")
+    plan = build_plan(candidate, baseline, inventory, removals)
+    if plan["blockers"] or plan["operation"] == Operation.FULL_REBUILD:
+        raise BuildBlocked("full rebuild required or input evidence incomplete: " +
+                           ", ".join(plan["blockers"] + plan["fullRebuildReasons"]))
+    work = {key: decision["effectiveWork"] for key, decision in plan["sources"].items()}
+    for provider, decision in plan["sources"].items():
+        changes = decision.get("changedDependencies", [])
+        if decision["reason"] == "structural-dependencies-changed" and changes == ["shapes"]:
+            current = candidate.sources[provider].window
+            previous = baseline.sources[provider].window
+            if (current is None) == (previous is None):
+                work[provider] = Operation.CALENDAR_ONLY if current and not previous.covers(current) else Operation.REUSE
+    adapters, windows = preparation(payload, work, baseline, candidate, args.inputs.resolve().parent)
+    report = {"stage": "experimental-unified-sqlite", "baselineReleaseID": release_id,
+              "plan": plan, "sqliteWork": work}
+
+    def check_baseline():
+        _, pinned = pin_database(release)
+        if pointer.resolve(strict=True) != release or record(manifest) != manifest_record or pinned != baseline_identity:
+            raise BuildBlocked("baseline database, manifest or pointer changed")
+
+    check_baseline()
+    if all(operation == Operation.REUSE for operation in work.values()):
+        return report | {"status": "NOOP", "peak_disk_usage": 0}
+    parent = args.output.parent.resolve(strict=True)
+    output = parent / args.output.name
+    if output.exists() or output.is_symlink() or output == root or root in output.parents:
+        raise BuildBlocked("output must be a new detached directory outside the data root")
+    if parent.stat().st_dev != root.stat().st_dev:
+        raise BuildBlocked("detached output and database must be on the same filesystem")
+    started_free = free_bytes(parent)
+    budget = disk_plan(plan, payload.get("diskEstimates", {}), database.stat().st_size,
+                       min(started_free, 100 * GIB), args.minimum_free_gib)
+    if budget["status"] != "PASS":
+        raise BuildBlocked(f"detached SQLite disk forecast blocked: {budget['status']}")
+    if budget["additionalBytes"] > 70 * GIB:
+        raise BuildBlocked("detached SQLite forecast exceeds the 70 GiB experimental ceiling")
+    peak = 0
+
+    def observe(available: int):
+        nonlocal peak
+        peak = max(peak, started_free - available)
+
+    with tempfile.TemporaryDirectory(prefix=".phase3-sqlite-", dir=parent) as workspace:
+        directory = Path(workspace)
+        result = directory / "result"
+        result.mkdir()
+        receipt_file = result / RECEIPT
+        result_path = result / DATABASE
+        job = directory / "job.json"
+        write_json(job, {"baseline": str(database), "baselineIdentity": baseline_identity,
+                         "adapters": adapters, "windows": windows, "work": work,
+                         "baselineManifestSHA256": manifest_record["sha256"], "baselineReleaseID": release_id,
+                         "releaseID": identifier(output.name, "candidate ID"), "databaseVersion": str(uuid.uuid4())})
+        command = [sys.executable, "-B", "-m", "scripts.incremental_unified_sqlite", "--worker", str(job)]
+        status = run_guarded(command, directory, args.minimum_free_gib,
+                             minimum_available_bytes=started_free - budget["additionalBytes"], observe_free=observe)
+        if status:
+            raise BuildBlocked(f"SQLite worker failed ({status}); detached candidate discarded")
+        metrics = read_object(regular_file(result, RECEIPT))
+        check_baseline()
+        detached, _ = pin_database(result)
+        if detached.stat().st_size > budget["stagingDatabaseBytes"]:
+            raise BuildBlocked("SQLite growth exceeded the candidate file estimate")
+        if os.path.samefile(detached, database) or detached.stat().st_nlink != 1:
+            raise BuildBlocked("detached result lost inode independence")
+        peak = max(peak, sum(path.stat().st_blocks * 512 for path in (receipt_file, result_path, job)))
+        observe(free_bytes(parent))
+        if peak > budget["additionalBytes"] or free_bytes(parent) < budget["guardThresholdBytes"]:
+            raise BuildBlocked("disk guard or measured peak exceeded after validation")
+        sync_directory(result)
+        output.mkdir()
+        try:
+            os.replace(result, output)
+        except BaseException:
+            output.rmdir()
+            raise
+    return report | {"status": "DETACHED_READY", "disk": budget, "metrics": metrics, "peak_disk_usage": peak}
+
+
+def worker(job_file: Path) -> None:
+    directory = job_file.parent
+    if not directory.name.startswith(".phase3-sqlite-") or directory.resolve(strict=True) != directory:
+        raise BuildBlocked("SQLite worker requires an owned private workspace")
+    job = read_object(job_file)
+    source = Path(job["baseline"])
+    if identity(source) != tuple(job["baselineIdentity"]):
+        raise BuildBlocked("baseline changed before backup")
+    os.environ["SQLITE_TMPDIR"] = str(directory)
+    os.environ["TMPDIR"] = str(directory)
+    target = directory / "result"
+    if target.is_symlink() or not target.is_dir() or any(target.iterdir()):
+        raise BuildBlocked("SQLite worker requires a new result directory")
+    metrics = build_database(source, target / DATABASE, job)
+    if identity(source) != tuple(job["baselineIdentity"]):
+        raise BuildBlocked("baseline changed during build")
+    receipt = target / RECEIPT
+    write_json(receipt, metrics | {"baselineReleaseID": job["baselineReleaseID"],
+                                  "baselineManifestSHA256": job["baselineManifestSHA256"],
+                                  "candidateReleaseID": job["releaseID"]})
+    with receipt.open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--inputs", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--minimum-free-gib", type=int, default=MINIMUM_FREE_GIB)
+    parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker:
+        try:
+            worker(args.worker)
+        except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as error:
+            print(json.dumps({"stage": "sqlite-worker", "status": "FAILED", "reason": str(error)}), file=sys.stderr)
+            return 1
+        return 0
+    if not all((args.data_root, args.inputs, args.output)):
+        parser.error("--data-root, --inputs and --output are required")
+
+    def interrupted(_signum, _frame):
+        raise BuildBlocked("detached SQLite build interrupted")
+
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        report = execute(args)
+    except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as error:
+        print(json.dumps({"stage": "experimental-unified-sqlite", "status": "BLOCKED", "reason": str(error)}))
+        return 75
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

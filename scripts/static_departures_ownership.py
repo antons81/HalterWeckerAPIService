@@ -317,6 +317,8 @@ def _timed_delete_statement(
 def _prepare_scoped_delete_sets(
     connection: sqlite3.Connection,
     selected: list[str],
+    *,
+    bounded_foreign: bool = False,
 ) -> None:
     placeholders = _provider_placeholders(selected)
     params = tuple(selected)
@@ -350,6 +352,15 @@ def _prepare_scoped_delete_sets(
             f"CREATE TEMP TABLE {table_name} ({column_definition})",
         )
 
+    foreign_filter = ""
+    foreign_params = params
+    if bounded_foreign:
+        # Only matching keys can affect which selected rows may be deleted.
+        foreign_filter = f"""
+            AND key_1 IN (SELECT key_1 FROM provider_entities
+                          WHERE provider_id IN ({placeholders}))
+        """
+        foreign_params = params + params
     _timed_delete_statement(
         connection,
         "populate-foreign-entities",
@@ -362,8 +373,9 @@ def _prepare_scoped_delete_sets(
               'raw_stops', 'trips', 'routes', 'calendar', 'calendar_dates',
               'transfers', 'pathways'
           )
+          {foreign_filter}
         """,
-        params,
+        foreign_params,
     )
 
     _timed_delete_statement(
@@ -528,6 +540,8 @@ def _prepare_scoped_delete_sets(
 def delete_provider_data(
     connection: sqlite3.Connection,
     provider_ids: Iterable[str],
+    *,
+    bounded_foreign: bool = False,
 ) -> None:
     """Remove only rows owned by providers, preserving shared keys if needed."""
     selected = sorted({provider_id.strip() for provider_id in provider_ids if provider_id.strip()})
@@ -542,7 +556,7 @@ def delete_provider_data(
     affected_city_ids = provider_city_ids(connection, selected)
     placeholders = _provider_placeholders(selected)
     params = tuple(selected)
-    _prepare_scoped_delete_sets(connection, selected)
+    _prepare_scoped_delete_sets(connection, selected, bounded_foreign=bounded_foreign)
 
     _timed_delete_statement(
         connection,
