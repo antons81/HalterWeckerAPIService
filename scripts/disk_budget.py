@@ -13,6 +13,8 @@ import shutil
 import sys
 import subprocess
 import time
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -65,6 +67,29 @@ def disposable_staging_peak_bytes(
 ) -> int:
     """Peak for one candidate with no disk journal and a pre-copy cleanup barrier."""
     return retained_artifacts + max(preparation, database + staging_workspace)
+
+
+@contextmanager
+def supervised_worker(supervisor_pid: int):
+    """Stop writes if SIGKILL or an outage removes the owner of the disk guard."""
+    if os.getppid() != supervisor_pid:
+        raise ValueError("SQLite worker has no live build supervisor")
+    stop = threading.Event()
+
+    def watch():
+        while not stop.wait(0.1):
+            if os.getppid() != supervisor_pid:
+                os._exit(125)
+
+    watchdog = threading.Thread(target=watch, daemon=True)
+    watchdog.start()
+    try:
+        yield
+        if os.getppid() != supervisor_pid:
+            raise ValueError("SQLite build supervisor disappeared")
+    finally:
+        stop.set()
+        watchdog.join()
 
 
 def run_guarded(

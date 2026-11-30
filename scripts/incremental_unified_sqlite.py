@@ -21,8 +21,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from scripts.austrian_sources import load_austrian_sources
-from scripts.build_german_departure_index import populate_active_services, populate_gtfs, update_terminal_stops
-from scripts.disk_budget import GIB, MINIMUM_FREE_GIB, free_bytes, run_guarded
+from scripts.build_german_departure_index import gtfs_rows, populate_active_services, populate_gtfs, update_terminal_stops
+from scripts.disk_budget import GIB, MINIMUM_FREE_GIB, free_bytes, run_guarded, supervised_worker
 from scripts.external_gtfs import load_external_cities, load_external_gtfs_sources
 from scripts.gtfs_agency import agency_scoped_archive
 from scripts.external_staging import NormalizedProviderContext
@@ -161,7 +161,7 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
     normalized = None
     pinned = [*archive, city_path]
     if "phase2Receipt" in raw:
-        if adapter["kind"] != "external" or adapter["agencyID"] or adapter["mergeGroup"]:
+        if adapter["kind"] != "external" or adapter["agencyID"] or adapter["mergeGroup"] or len(archive) != 1:
             raise BuildBlocked(f"{source_id}: Phase 2 normalization does not cover this adapter")
         receipt_path = verified_input(root, raw["phase2Receipt"])
         receipt = read_object(receipt_path)
@@ -242,14 +242,34 @@ def update_window(connection: sqlite3.Connection, provider: str, window: dict) -
         raise BuildBlocked(f"{provider}: no scheduled departures on every requested service day")
 
 
+
+class CanonicalTripsInput:
+    """Read native trip fields where the package normalizer may supply defaults."""
+
+    def __init__(self, normalized: NormalizedProviderContext, archive: zipfile.ZipFile) -> None:
+        self.normalized = normalized
+        self.archive = archive
+
+    def namelist(self):
+        return self.normalized.namelist()
+
+    def iter_table(self, filename):
+        if filename == "trips.txt":
+            yield from gtfs_rows(self.archive, filename)
+        else:
+            yield from self.normalized.iter_table(filename)
+
+
 def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict, workspace: Path) -> None:
     parameters = {"provider_id": provider, "identifier_prefix": adapter["identifierPrefix"],
                   "stop_id_prefix": adapter["stopPrefix"]}
     if adapter["normalized"]:
         path = Path(adapter["normalized"])
         assert_sealed(path)
-        with closing(NormalizedProviderContext.from_database(path)) as normalized:
-            populate_gtfs(connection, normalized, **parameters)
+        with closing(NormalizedProviderContext.from_database(path)) as normalized, zipfile.ZipFile(
+            adapter["archives"][0],
+        ) as raw:
+            populate_gtfs(connection, CanonicalTripsInput(normalized, raw), **parameters)
     else:
         archives = [Path(path) for path in adapter["archives"]]
         bundle = workspace / "bundle.zip"
@@ -280,9 +300,11 @@ def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict
             ).fetchone() is None:
                 raise BuildBlocked(f"{provider}: unknown stop in city membership")
         register_city_stops(connection, provider, ((city, stop) for stop in sorted(set(stops))))
-        register_city_mode(connection, provider, city, adapter["mode"], adapter["timezone"],
-                           adapter["stopPrefix"] if adapter["kind"] == "external" else "",
-                           adapter.get("publicIdentifierPrefix", ""))
+        # Canonical Germany releases use the implicit default for these cities.
+        if adapter["kind"] != "germany" or city in adapter.get("explicitModeCities", ()):
+            register_city_mode(connection, provider, city, adapter["mode"], adapter["timezone"],
+                               adapter["stopPrefix"] if adapter["kind"] == "external" else "",
+                               adapter.get("publicIdentifierPrefix", ""))
 
 
 def validate_candidate(connection: sqlite3.Connection, expected_schema: list[tuple]) -> None:
@@ -375,6 +397,12 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
         metrics["baseline_bytes"] = source.stat().st_size
         total = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0]
         original_touched = owned_count(connection, removed)
+        if "germany" in job["adapters"]:
+            job["adapters"]["germany"]["explicitModeCities"] = [
+                city for (city,) in connection.execute(
+                    "SELECT city_id FROM provider_city_modes WHERE provider_id='germany'"
+                )
+            ]
         cities = touched_ids(connection, removed)
         if any(not connection.execute("SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (key,)).fetchone()
                for key in removed):
@@ -566,7 +594,7 @@ def execute(args) -> dict:
         receipt_file = result / RECEIPT
         result_path = result / DATABASE
         job = directory / "job.json"
-        write_json(job, {"baseline": str(database), "baselineIdentity": baseline_identity,
+        write_json(job, {"supervisorPID": os.getpid(), "baseline": str(database), "baselineIdentity": baseline_identity,
                          "adapters": adapters, "windows": windows, "work": work,
                          "baselineManifestSHA256": manifest_record["sha256"], "baselineReleaseID": release_id,
                          "releaseID": identifier(output.name, "candidate ID"), "databaseVersion": str(uuid.uuid4())})
@@ -596,6 +624,7 @@ def execute(args) -> dict:
     return report | {"status": "DETACHED_READY", "disk": budget, "metrics": metrics, "peak_disk_usage": peak}
 
 
+
 def worker(job_file: Path) -> None:
     directory = job_file.parent
     if not directory.name.startswith(".phase3-sqlite-") or directory.resolve(strict=True) != directory:
@@ -609,15 +638,16 @@ def worker(job_file: Path) -> None:
     target = directory / "result"
     if target.is_symlink() or not target.is_dir() or any(target.iterdir()):
         raise BuildBlocked("SQLite worker requires a new result directory")
-    metrics = build_database(source, target / DATABASE, job)
-    if identity(source) != tuple(job["baselineIdentity"]):
-        raise BuildBlocked("baseline changed during build")
-    receipt = target / RECEIPT
-    write_json(receipt, metrics | {"baselineReleaseID": job["baselineReleaseID"],
-                                  "baselineManifestSHA256": job["baselineManifestSHA256"],
-                                  "candidateReleaseID": job["releaseID"]})
-    with receipt.open("rb") as stream:
-        os.fsync(stream.fileno())
+    with supervised_worker(job["supervisorPID"]):
+        metrics = build_database(source, target / DATABASE, job)
+        if identity(source) != tuple(job["baselineIdentity"]):
+            raise BuildBlocked("baseline changed during build")
+        receipt = target / RECEIPT
+        write_json(receipt, metrics | {"baselineReleaseID": job["baselineReleaseID"],
+                                      "baselineManifestSHA256": job["baselineManifestSHA256"],
+                                      "candidateReleaseID": job["releaseID"]})
+        with receipt.open("rb") as stream:
+            os.fsync(stream.fileno())
 
 
 def main() -> int:

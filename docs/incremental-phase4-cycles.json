@@ -1,0 +1,731 @@
+{
+  "cycles": [
+    {
+      "board_seconds": 0.005877583054825664,
+      "bytes": 135168,
+      "cycle": 1,
+      "freelist": 0,
+      "pages": 33,
+      "peak_disk_bytes": 0,
+      "peak_rss_bytes": 0,
+      "route_search_seconds": 0.006328291026875377,
+      "rows": {},
+      "scenario": "no-op",
+      "seconds": {},
+      "status": "NOOP"
+    },
+    {
+      "board_seconds": 0.006180041003972292,
+      "bytes": 135168,
+      "cycle": 2,
+      "freelist": 0,
+      "pages": 33,
+      "peak_disk_bytes": 147456,
+      "peak_rss_bytes": 50085888,
+      "route_search_seconds": 0.006227541947737336,
+      "rows": {
+        "deleted_stop_times": 0,
+        "inserted_stop_times": 0,
+        "reused_stop_times": 16
+      },
+      "scenario": "calendar",
+      "seconds": {
+        "calendar": 0.0004402080085128546,
+        "copy": 0.0008413749746978283,
+        "delete": 8.330680429935455e-07,
+        "derived": 3.748573362827301e-07,
+        "import": 5.41098415851593e-07,
+        "validate_reopened": 0.0005239159800112247
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.005712333833798766,
+      "bytes": 135168,
+      "cycle": 3,
+      "freelist": 0,
+      "pages": 33,
+      "peak_disk_bytes": 0,
+      "peak_rss_bytes": 0,
+      "route_search_seconds": 0.006165249971672893,
+      "rows": {},
+      "scenario": "preserved-stale",
+      "seconds": {},
+      "status": "NOOP"
+    },
+    {
+      "board_seconds": 0.005817000055685639,
+      "bytes": 552960,
+      "cycle": 4,
+      "freelist": 0,
+      "pages": 135,
+      "peak_disk_bytes": 565248,
+      "peak_rss_bytes": 51183616,
+      "route_search_seconds": 0.007066791877150536,
+      "rows": {
+        "deleted_stop_times": 4,
+        "inserted_stop_times": 1600,
+        "reused_stop_times": 12
+      },
+      "scenario": "source-recovered",
+      "seconds": {
+        "calendar": 0.0007361248135566711,
+        "copy": 0.0008275830186903477,
+        "delete": 0.0006660840008407831,
+        "derived": 0.0025219169910997152,
+        "import": 0.009712708881124854,
+        "validate_reopened": 0.002188500016927719
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.006163375219330192,
+      "bytes": 552960,
+      "cycle": 5,
+      "freelist": 102,
+      "pages": 135,
+      "peak_disk_bytes": 569344,
+      "peak_rss_bytes": 51544064,
+      "route_search_seconds": 0.006499624811112881,
+      "rows": {
+        "deleted_stop_times": 1600,
+        "inserted_stop_times": 10,
+        "reused_stop_times": 12
+      },
+      "scenario": "shrink",
+      "seconds": {
+        "calendar": 0.0004307499621063471,
+        "copy": 0.0012429170310497284,
+        "delete": 0.0021755839698016644,
+        "derived": 0.0003198329359292984,
+        "import": 0.0010771250817924738,
+        "validate_reopened": 0.0005219578742980957
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.006019541993737221,
+      "bytes": 552960,
+      "cycle": 6,
+      "freelist": 102,
+      "pages": 135,
+      "peak_disk_bytes": 565248,
+      "peak_rss_bytes": 51232768,
+      "route_search_seconds": 0.006313167046755552,
+      "rows": {
+        "deleted_stop_times": 4,
+        "inserted_stop_times": 0,
+        "reused_stop_times": 18
+      },
+      "scenario": "remove",
+      "seconds": {
+        "calendar": 3.7509016692638397e-07,
+        "copy": 0.001250959001481533,
+        "delete": 0.0006278750952333212,
+        "derived": 6.258301436901093e-05,
+        "import": 6.249174475669861e-07,
+        "validate_reopened": 0.0004819999448955059
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.005818207981064916,
+      "bytes": 552960,
+      "cycle": 7,
+      "freelist": 102,
+      "pages": 135,
+      "peak_disk_bytes": 561152,
+      "peak_rss_bytes": 51232768,
+      "route_search_seconds": 0.006184042198583484,
+      "rows": {
+        "deleted_stop_times": 0,
+        "inserted_stop_times": 4,
+        "reused_stop_times": 18
+      },
+      "scenario": "add",
+      "seconds": {
+        "calendar": 0.0004349160008132458,
+        "copy": 0.001279124990105629,
+        "delete": 7.080379873514175e-07,
+        "derived": 0.00035208300687372684,
+        "import": 0.0007835000287741423,
+        "validate_reopened": 0.0005112080834805965
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008934125071391463,
+      "bytes": 552960,
+      "cycle": 8,
+      "freelist": 76,
+      "pages": 135,
+      "peak_disk_bytes": 573440,
+      "peak_rss_bytes": 51707904,
+      "route_search_seconds": 0.007259249920025468,
+      "rows": {
+        "deleted_stop_times": 14,
+        "inserted_stop_times": 620,
+        "reused_stop_times": 8
+      },
+      "scenario": "multiple",
+      "seconds": {
+        "calendar": 0.0007022088393568993,
+        "copy": 0.0012377919629216194,
+        "delete": 0.0012775419745594263,
+        "derived": 0.0011798751074820757,
+        "import": 0.00466470792889595,
+        "validate_reopened": 0.0010971250012516975
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.00828558299690485,
+      "bytes": 552960,
+      "cycle": 9,
+      "freelist": 76,
+      "pages": 135,
+      "peak_disk_bytes": 0,
+      "peak_rss_bytes": 0,
+      "route_search_seconds": 0.007393290987238288,
+      "rows": {},
+      "scenario": "ownership-blocked",
+      "seconds": {},
+      "status": "BLOCKED"
+    },
+    {
+      "board_seconds": 0.00851316680200398,
+      "bytes": 552960,
+      "cycle": 10,
+      "freelist": 76,
+      "pages": 135,
+      "peak_disk_bytes": 0,
+      "peak_rss_bytes": 0,
+      "route_search_seconds": 0.006714709103107452,
+      "rows": {},
+      "scenario": "global-blocked",
+      "seconds": {},
+      "status": "BLOCKED"
+    },
+    {
+      "board_seconds": 0.009084417019039392,
+      "bytes": 552960,
+      "cycle": 11,
+      "freelist": 76,
+      "pages": 135,
+      "peak_disk_bytes": 0,
+      "peak_rss_bytes": 0,
+      "route_search_seconds": 0.007381499977782369,
+      "rows": {},
+      "scenario": "no-op",
+      "seconds": {},
+      "status": "NOOP"
+    },
+    {
+      "board_seconds": 0.008736917050555348,
+      "bytes": 552960,
+      "cycle": 12,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 561152,
+      "peak_rss_bytes": 51511296,
+      "route_search_seconds": 0.007548124995082617,
+      "rows": {
+        "deleted_stop_times": 140,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.0004099588841199875,
+        "copy": 0.0009712500032037497,
+        "delete": 0.0007985001429915428,
+        "derived": 0.0004461661446839571,
+        "import": 0.0014589577913284302,
+        "validate_reopened": 0.0009821660351008177
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008158250013366342,
+      "bytes": 552960,
+      "cycle": 13,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 569344,
+      "peak_rss_bytes": 51740672,
+      "route_search_seconds": 0.007630249951034784,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00046087498776614666,
+        "copy": 0.001269750064238906,
+        "delete": 0.0007397921290248632,
+        "derived": 0.00043345801532268524,
+        "import": 0.0013755839318037033,
+        "validate_reopened": 0.00102620804682374
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008762167068198323,
+      "bytes": 552960,
+      "cycle": 14,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 569344,
+      "peak_rss_bytes": 51642368,
+      "route_search_seconds": 0.007561666192486882,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.0004312500823289156,
+        "copy": 0.0013519171625375748,
+        "delete": 0.0007543750107288361,
+        "derived": 0.00043158303014934063,
+        "import": 0.0014998330734670162,
+        "validate_reopened": 0.0011759581975638866
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008362124906852841,
+      "bytes": 552960,
+      "cycle": 15,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 565248,
+      "peak_rss_bytes": 51609600,
+      "route_search_seconds": 0.007031583925709128,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00044545787386596203,
+        "copy": 0.0012415421660989523,
+        "delete": 0.000712833134457469,
+        "derived": 0.0004492499865591526,
+        "import": 0.0014422920066863298,
+        "validate_reopened": 0.0010382921900600195
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.00786333391442895,
+      "bytes": 552960,
+      "cycle": 16,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 561152,
+      "peak_rss_bytes": 51625984,
+      "route_search_seconds": 0.0070320419035851955,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00039708311669528484,
+        "copy": 0.0012365828733891249,
+        "delete": 0.0007102079689502716,
+        "derived": 0.0004015411250293255,
+        "import": 0.001333415973931551,
+        "validate_reopened": 0.0009975000284612179
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.00819383398629725,
+      "bytes": 552960,
+      "cycle": 17,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 565248,
+      "peak_rss_bytes": 51216384,
+      "route_search_seconds": 0.006940665887668729,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00040037487633526325,
+        "copy": 0.0012602920178323984,
+        "delete": 0.0006960839964449406,
+        "derived": 0.00041962508112192154,
+        "import": 0.0013477080501616001,
+        "validate_reopened": 0.0009902080055326223
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.007970459060743451,
+      "bytes": 552960,
+      "cycle": 18,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 569344,
+      "peak_rss_bytes": 51494912,
+      "route_search_seconds": 0.0067900000140070915,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00045562488958239555,
+        "copy": 0.0013358329888433218,
+        "delete": 0.0007027911487966776,
+        "derived": 0.0004369579255580902,
+        "import": 0.0014148750342428684,
+        "validate_reopened": 0.0010425830259919167
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008698916994035244,
+      "bytes": 552960,
+      "cycle": 19,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 569344,
+      "peak_rss_bytes": 51625984,
+      "route_search_seconds": 0.007821375038474798,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.0004308330826461315,
+        "copy": 0.0012417908292263746,
+        "delete": 0.0007397087756544352,
+        "derived": 0.00043587503023445606,
+        "import": 0.0014263750053942204,
+        "validate_reopened": 0.001014667097479105
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008139792131260037,
+      "bytes": 552960,
+      "cycle": 20,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 569344,
+      "peak_rss_bytes": 51478528,
+      "route_search_seconds": 0.006877999985590577,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00048637506552040577,
+        "copy": 0.0013181669637560844,
+        "delete": 0.0007179591339081526,
+        "derived": 0.0004527501296252012,
+        "import": 0.001558707794174552,
+        "validate_reopened": 0.0011301659978926182
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.007931208936497569,
+      "bytes": 552960,
+      "cycle": 21,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 565248,
+      "peak_rss_bytes": 51167232,
+      "route_search_seconds": 0.006807542173191905,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.0004435409791767597,
+        "copy": 0.0012381661217659712,
+        "delete": 0.0007084577810019255,
+        "derived": 0.0004420829936861992,
+        "import": 0.00148004200309515,
+        "validate_reopened": 0.001006250036880374
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008504207944497466,
+      "bytes": 552960,
+      "cycle": 22,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 569344,
+      "peak_rss_bytes": 51560448,
+      "route_search_seconds": 0.007247500121593475,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.0004187501035630703,
+        "copy": 0.0012869590427726507,
+        "delete": 0.0007506671827286482,
+        "derived": 0.0003910830710083246,
+        "import": 0.0013915409799665213,
+        "validate_reopened": 0.0010062078945338726
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008126583881676197,
+      "bytes": 552960,
+      "cycle": 23,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 565248,
+      "peak_rss_bytes": 51740672,
+      "route_search_seconds": 0.006978707853704691,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00044783297926187515,
+        "copy": 0.0012452909722924232,
+        "delete": 0.0006915000267326832,
+        "derived": 0.00046104099601507187,
+        "import": 0.0013642078265547752,
+        "validate_reopened": 0.00100883306004107
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008038583910092711,
+      "bytes": 552960,
+      "cycle": 24,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 1617920,
+      "peak_rss_bytes": 51412992,
+      "route_search_seconds": 0.007019999902695417,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00048683304339647293,
+        "copy": 0.0012614999432116747,
+        "delete": 0.000701958080753684,
+        "derived": 0.00038520805537700653,
+        "import": 0.001381375128403306,
+        "validate_reopened": 0.001077875029295683
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008568708086386323,
+      "bytes": 552960,
+      "cycle": 25,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 561152,
+      "peak_rss_bytes": 51707904,
+      "route_search_seconds": 0.007380499970167875,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.0004380829632282257,
+        "copy": 0.001198125071823597,
+        "delete": 0.000708624953404069,
+        "derived": 0.0004141668323427439,
+        "import": 0.0013781660236418247,
+        "validate_reopened": 0.0010070828720927238
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008407582994550467,
+      "bytes": 552960,
+      "cycle": 26,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 651264,
+      "peak_rss_bytes": 51691520,
+      "route_search_seconds": 0.00686604087240994,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00044041709043085575,
+        "copy": 0.0010302080772817135,
+        "delete": 0.0007462091743946075,
+        "derived": 0.0003992910496890545,
+        "import": 0.0015016249381005764,
+        "validate_reopened": 0.0010659999679774046
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008057209197431803,
+      "bytes": 552960,
+      "cycle": 27,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 569344,
+      "peak_rss_bytes": 51593216,
+      "route_search_seconds": 0.0069786671083420515,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00045808288268744946,
+        "copy": 0.0012662499211728573,
+        "delete": 0.0007173339836299419,
+        "derived": 0.00040929089300334454,
+        "import": 0.0013772500678896904,
+        "validate_reopened": 0.0009922909084707499
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008157124975696206,
+      "bytes": 552960,
+      "cycle": 28,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 573440,
+      "peak_rss_bytes": 51527680,
+      "route_search_seconds": 0.007060040952637792,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.0004227920435369015,
+        "copy": 0.0012658750638365746,
+        "delete": 0.0007283338345587254,
+        "derived": 0.0004284160677343607,
+        "import": 0.0013326660264283419,
+        "validate_reopened": 0.0010276250541210175
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008017790969461203,
+      "bytes": 552960,
+      "cycle": 29,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 565248,
+      "peak_rss_bytes": 51707904,
+      "route_search_seconds": 0.006831292062997818,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.00044779200106859207,
+        "copy": 0.0012539590243250132,
+        "delete": 0.0007164580747485161,
+        "derived": 0.0004122920800000429,
+        "import": 0.0013571248855441809,
+        "validate_reopened": 0.0010045829694718122
+      },
+      "status": "DETACHED_READY"
+    },
+    {
+      "board_seconds": 0.008190124994143844,
+      "bytes": 552960,
+      "cycle": 30,
+      "freelist": 82,
+      "pages": 135,
+      "peak_disk_bytes": 561152,
+      "peak_rss_bytes": 51806208,
+      "route_search_seconds": 0.00724937510676682,
+      "rows": {
+        "deleted_stop_times": 60,
+        "inserted_stop_times": 60,
+        "reused_stop_times": 488
+      },
+      "scenario": "repeat",
+      "seconds": {
+        "calendar": 0.0004460408817976713,
+        "copy": 0.0012414578814059496,
+        "delete": 0.0007094170432537794,
+        "derived": 0.00046449992805719376,
+        "import": 0.0013680420815944672,
+        "validate_reopened": 0.0010714998934417963
+      },
+      "status": "DETACHED_READY"
+    }
+  ],
+  "fixture": "synthetic-berlin-vor-cta-montreal",
+  "metrics": {
+    "board_seconds": {
+      "max": 0.009084417019039392,
+      "median": 0.008148458553478122
+    },
+    "peak_disk_bytes": {
+      "max": 1617920,
+      "median": 565248.0
+    },
+    "peak_rss_bytes": {
+      "max": 51806208,
+      "median": 51519488.0
+    },
+    "route_search_seconds": {
+      "max": 0.007821375038474798,
+      "median": 0.006999353878200054
+    },
+    "stage_seconds_max": {
+      "calendar": 0.0007361248135566711,
+      "copy": 0.0013519171625375748,
+      "delete": 0.0021755839698016644,
+      "derived": 0.0025219169910997152,
+      "import": 0.009712708881124854,
+      "validate_reopened": 0.002188500016927719
+    },
+    "status_counts": {
+      "BLOCKED": 2,
+      "DETACHED_READY": 25,
+      "NOOP": 3
+    }
+  }
+}

@@ -22,7 +22,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from scripts.artifact_provenance import canonical_content_provenance, file_artifact_provenance
-from scripts.disk_budget import MINIMUM_FREE_GIB, free_bytes, run_guarded
+from scripts.disk_budget import MINIMUM_FREE_GIB, free_bytes, run_guarded, supervised_worker
 from scripts.external_gtfs import (
     _service_active,
     _service_calendar,
@@ -271,7 +271,8 @@ def prepare_source(
             copy_artifact(path, destination / name, old["files"][name], check_disk, metrics)
     if groups:
         archive = feeds[0][0]
-        worker = [sys.executable, "-B", "-m", "scripts.incremental_artifacts"]
+        worker = [sys.executable, "-B", "-m", "scripts.incremental_artifacts",
+                  "--supervisor-pid", str(os.getpid())]
         try:
             if len(feeds) > 1:
                 archive = destination / ".bundle.zip"
@@ -478,6 +479,7 @@ def main() -> int:
     parser.add_argument("--minimum-free-gib", type=int, default=MINIMUM_FREE_GIB)
     parser.add_argument("--render", nargs=3, type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--merge", nargs="+", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--supervisor-pid", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.render:
         archive, output, config = args.render
@@ -491,7 +493,8 @@ def main() -> int:
                 raise BuildBlocked("artifact worker cannot overwrite an existing family")
         os.environ["SQLITE_TMPDIR"] = str(output.parent)
         os.environ["TMPDIR"] = str(output.parent)
-        build_structural(archive, output, recipe)
+        with supervised_worker(args.supervisor_pid):
+            build_structural(archive, output, recipe)
         return 0
     if args.merge:
         # The existing bundle builder is also used as a standalone script.
@@ -502,7 +505,8 @@ def main() -> int:
         assert_owned_worker_path(output)
         if output.name != ".bundle.zip" or output.exists():
             raise BuildBlocked("bundle worker requires a fresh output")
-        merge_gtfs_feed_bundle(feeds, output)
+        with supervised_worker(args.supervisor_pid):
+            merge_gtfs_feed_bundle(feeds, output)
         return 0
     if not all((args.data_root, args.inputs, args.output)):
         parser.error("--data-root, --inputs and --output are required")
