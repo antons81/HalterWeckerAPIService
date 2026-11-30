@@ -46,6 +46,10 @@ class AssemblyTests(unittest.TestCase):
         with self.assertRaisesRegex(BuildBlocked, "checksum"):
             assembly.assemble(f.data, f.input, package, bad, f.output)
         self.assertFalse(f.output.exists())
+        with self.assertRaisesRegex(BuildBlocked, "consumer preflight"):
+            assembly.assemble(f.data, f.input, package, inventory, f.output,
+                              consumer_preflight=lambda *_: {"status": "FAIL"})
+        self.assertFalse(f.output.exists())
         report = assembly.assemble(f.data, f.input, package, inventory, f.output)
         self.assertEqual(report["status"], "ASSEMBLED_CONSISTENCY_CHECKED")
         self.assertEqual(fixtures.content(f.db), f.baseline_sha)

@@ -8,7 +8,6 @@ import argparse
 import json
 import os
 import shutil
-import tempfile
 from argparse import Namespace
 from pathlib import Path
 
@@ -16,6 +15,7 @@ from scripts import incremental_unified_sqlite as stage
 from scripts.disk_budget import GIB, free_bytes, guard_threshold_bytes
 from scripts.incremental_artifacts import BuildBlocked, record, regular_file, write_json
 from scripts.incremental_build_planner import Manifest, disk_plan, identifier, read_object
+from scripts.incremental_workspace import workspace
 from scripts.validate_release_consistency import validate_release
 
 REQUIRED = {
@@ -71,7 +71,7 @@ def verify_packages(package_root: Path, inventory: dict, payload: dict, release_
 
 
 def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
-             output: Path, minimum: int = 20) -> dict:
+             output: Path, minimum: int = 20, *, consumer_preflight=None) -> dict:
     root = data_root.resolve(strict=True)
     packages = packages.resolve(strict=True)
     output = output.parent.resolve(strict=True) / output.name
@@ -101,7 +101,7 @@ def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
         if available < guard_threshold_bytes(minimum) or peak > budget["additionalBytes"]:
             raise BuildBlocked("combined candidate exceeded the disk forecast or reserve")
 
-    with tempfile.TemporaryDirectory(prefix=".phase41-release-", dir=output.parent) as private:
+    with workspace(output.parent, ".phase41-release-") as (private, _lease):
         target = Path(private) / release_id
         report = stage.execute(Namespace(data_root=root, inputs=payload_path, output=target,
                                         minimum_free_gib=minimum, release_manifest=manifest))
@@ -119,8 +119,13 @@ def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
             if record(destination) != expected:
                 raise BuildBlocked("package changed while copying")
         validate_release(target)
+        consumer_report = consumer_preflight(target, baseline_db.parent) if consumer_preflight else None
+        if consumer_report is not None and consumer_report.get("status") != "PASS":
+            raise BuildBlocked("existing consumer preflight did not pass")
         check_disk()
-        write_json(target / "phase41-assembly.json", {"validation": "release-consistency", "activation": False})
+        write_json(target / "phase41-assembly.json", {
+            "validation": "release-consistency", "consumerPreflight": consumer_report, "activation": False,
+        })
         output.mkdir()
         try:
             os.replace(target, output)
@@ -135,9 +140,19 @@ def main() -> None:
     for flag in ("data-root", "inputs", "packages", "inventory", "output"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--minimum-free-gib", type=int, default=20)
+    parser.add_argument("--consumer-preflight", action="store_true",
+                        help="run existing Docker consumer validation in the local environment")
     args = parser.parse_args()
+    preflight = None
+    if args.consumer_preflight:
+        from scripts.validate_shared_release_consumers import validate_release_pair
+
+        def preflight(candidate, baseline):
+            return validate_release_pair(candidate, baseline, (), (), "static-departures-api", "routerecall-api")
+
     print(json.dumps(assemble(args.data_root, args.inputs, args.packages,
-                             read_object(args.inventory), args.output, args.minimum_free_gib)))
+                             read_object(args.inventory), args.output, args.minimum_free_gib,
+                             consumer_preflight=preflight)))
 
 
 if __name__ == "__main__":

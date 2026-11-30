@@ -12,7 +12,6 @@ import resource
 import signal
 import sqlite3
 import sys
-import tempfile
 import time
 import uuid
 import zipfile
@@ -40,6 +39,8 @@ from scripts.static_departures_ownership import (
     register_city_mode,
     register_city_stops,
 )
+
+from scripts.incremental_workspace import workspace
 
 REPO = Path(__file__).resolve().parents[1]
 DATABASE = "departures.sqlite"
@@ -597,8 +598,7 @@ def execute(args) -> dict:
         nonlocal peak
         peak = max(peak, started_free - available)
 
-    with tempfile.TemporaryDirectory(prefix=".phase3-sqlite-", dir=parent) as workspace:
-        directory = Path(workspace)
+    with workspace(parent, ".phase3-sqlite-") as (directory, lease):
         result = directory / "result"
         result.mkdir()
         receipt_file = result / RECEIPT
@@ -612,7 +612,7 @@ def execute(args) -> dict:
                          "releaseID": identifier(output.name, "candidate ID"), "databaseVersion": str(uuid.uuid4())})
         command = [sys.executable, "-B", "-m", "scripts.incremental_unified_sqlite", "--worker", str(job)]
         status = run_guarded(command, directory, args.minimum_free_gib,
-                             minimum_available_bytes=started_free - budget["additionalBytes"], observe_free=observe)
+                             minimum_available_bytes=started_free - budget["additionalBytes"], observe_free=observe, pass_fds=(lease,))
         if status:
             raise BuildBlocked(f"SQLite worker failed ({status}); detached candidate discarded")
         metrics = read_object(regular_file(result, RECEIPT))

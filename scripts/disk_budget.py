@@ -94,7 +94,7 @@ def supervised_worker(supervisor_pid: int):
 
 def run_guarded(
     command: list[str], root: Path, minimum_gib: int = 20, *, interval: float = 0.25,
-    minimum_available_bytes: int = 0, observe_free: Callable[[int], object] | None = None,
+    minimum_available_bytes: int = 0, observe_free: Callable[[int], object] | None = None, pass_fds: tuple[int, ...] = (),
 ) -> int:
     threshold = max(guard_threshold_bytes(minimum_gib), minimum_available_bytes)
 
@@ -108,7 +108,7 @@ def run_guarded(
     if minimum_observed < threshold:
         print("[DiskBudget] FAIL: insufficient free space before build", flush=True)
         return 75
-    process = subprocess.Popen(background_command(command), start_new_session=True)
+    process = subprocess.Popen(background_command(command), start_new_session=True, **({'pass_fds': pass_fds} if pass_fds else {}))
     previous_handlers = {}
 
     def interrupted(signum, _frame):
