@@ -201,7 +201,10 @@ def bootstrap(release, repository):
     validate_release(release)
     path = release / "release-metadata.json"
     metadata = read_object(path)
-    metadata["incrementalBuild"] = make_evidence(release, repository, metadata)
+    if "incrementalBuild" in metadata:
+        raise ValueError("incremental baseline already exists")
+    evidence = make_evidence(release, repository, metadata)
+    metadata["incrementalBuild"] = evidence
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".incremental-baseline-",
                                      dir=release, delete=False) as stream:
         temporary = Path(stream.name)
@@ -215,6 +218,7 @@ def bootstrap(release, repository):
         finally:
             temporary.unlink(missing_ok=True)
     validate_release(release)
+    return evidence
 
 
 def main():

@@ -340,6 +340,12 @@ if [[ -n "$TRUSTED_COMMON_STOP_DATA" ]]; then
   BUILD_DIR="$TRUSTED_COMMON_STOP_DATA"
 fi
 
+if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" && "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" &&
+      ( "$REUSE_STOP_DATA" == "1" || "$FROZEN_COMMON_STOP_DATA" == "1" ) ]]; then
+  echo "[StopData] ERROR: baseline bootstrap requires a candidate with its own release state" >&2
+  exit 64
+fi
+
 # The selected providers use incremental artifacts only as build caches. Every
 # provider is still imported into the single full SQLite database.
 if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
@@ -728,11 +734,22 @@ PY
 
 persist_release_stage() {
   local completed_stage="$1"
-  python3 "$RELEASE_STATE_SCRIPT" write-state \
-    --release-dir "$RELEASE_DIR" \
-    --release-id "$RELEASE_ID" \
-    --completed-stage "$completed_stage" \
-    --build-fingerprint "$BUILD_FINGERPRINT"
+  local -a command=(python3 "$RELEASE_STATE_SCRIPT" write-state
+    --release-dir "$RELEASE_DIR"
+    --release-id "$RELEASE_ID"
+    --completed-stage "$completed_stage"
+    --build-fingerprint "$BUILD_FINGERPRINT")
+  if [[ "$completed_stage" == "static-departures" && "$UNIFIED_SQLITE_PIPELINE" == "1" &&
+        "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" ]]; then
+    local reserve="${HALTEWECKER_BUILD_MIN_FREE_GIB:-25}"
+    if [[ "$reserve" =~ ^[0-9]+$ ]] && (( 10#$reserve < 25 )); then
+      reserve=25
+    fi
+    PYTHONDONTWRITEBYTECODE=1 HALTEWECKER_BUILD_MIN_FREE_GIB="$reserve" run_disk_guarded "${command[@]}" \
+      --bootstrap-repository "$REPO" || return $?
+  else
+    "${command[@]}" || return $?
+  fi
   echo "[StopData] release=$RELEASE_ID state completedStage=$completed_stage persisted"
 }
 
@@ -2259,11 +2276,6 @@ if destination.exists() or destination.is_symlink():
 os.replace(source, destination)
 PY
 
-  if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" && "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" ]]; then
-    (cd "$REPO" && run_disk_guarded python3 -B -m scripts.bootstrap_incremental_baseline \
-      --release "$RELEASE_DIR" --repository "$REPO")
-  fi
-
   echo "[StaticDepartures] release=$RELEASE_ID stage=import duration=$(elapsed_seconds "$STATIC_STARTED")"
 
 if [ -n "${SWEDEN_GTFS_URL:-}" ]; then
@@ -2454,7 +2466,8 @@ else
 fi
 
 if [[ "$RUN_MODE" == "resume" && "$UNIFIED_SQLITE_PIPELINE" == "1" &&
-      ( "$RESUME_COMPLETED_STAGE" == "static-departures" || "$RESUME_COMPLETED_STAGE" == "handoff-readiness" ) ]]; then
+      ( "$RESUME_COMPLETED_STAGE" == "static-departures" || "$RESUME_COMPLETED_STAGE" == "handoff-readiness" ||
+        "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" ) ]]; then
   echo "[StopData] release=$RELEASE_ID resume=true revalidating full SQLite candidate and consumer images"
   validate_full_sqlite_candidate || exit 1
 fi

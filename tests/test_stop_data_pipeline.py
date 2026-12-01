@@ -950,6 +950,46 @@ assert callable(validate_validation_receipt)
         self.assertEqual(settings, [f"{release_dir}/departures-next.sqlite|"])
         self.assertTrue((release_dir / "departures.sqlite").is_file())
         self.assertFalse((release_dir / "departures-next.sqlite").exists())
+        self.assertNotIn("incrementalBuild", json.loads((release_dir / "release-metadata.json").read_text()))
+
+    def test_full_sqlite_bootstrap_reaches_activation_dry_run(self) -> None:
+        self.configure_resume_pointer_layout()
+        result = self.run_pipeline(
+            USE_DEFAULT_PRODUCTION="1",
+            HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP="1",
+            HALTEWECKER_ACTIVATION_DRY_RUN="1",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        release = self.data_root / "releases" / self.candidate_release_id()
+        metadata = json.loads((release / "release-metadata.json").read_text())
+        self.assertIn("departures.sqlite", metadata["incrementalBuild"]["artifactDigests"])
+        state = json.loads((release / "release-state.json").read_text())
+        self.assertEqual(state["completedStage"], "handoff-readiness")
+        self.assertIn("stage=incremental-candidate-validation status=PASS", result.stdout)
+        self.assertIn("stage=activation status=PASS mode=DRY_RUN", result.stdout)
+        self.assertEqual(os.readlink(self.data_root / "current-release"), "releases/old")
+
+    def test_full_sqlite_bootstrap_failure_blocks_preflight_and_activation(self) -> None:
+        self.configure_resume_pointer_layout()
+        mock = self.bin_directory / "python3"
+        source = mock.read_text()
+        marker = '  *release_state.py)'
+        mock.write_text(source.replace(marker, marker + """
+    if [[ "$*" == *--bootstrap-repository* ]]; then
+      exit 47
+    fi""", 1))
+        result = self.run_pipeline(
+            USE_DEFAULT_PRODUCTION="1",
+            HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP="1",
+            HALTEWECKER_ACTIVATION_DRY_RUN="1",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stage=legacy-import status=PASS", result.stdout)
+        self.assertNotIn("stage=activation", result.stdout)
+        self.assertFalse((self.root / "consumer-preflight-calls.log").exists())
+        self.assertEqual(os.readlink(self.data_root / "current-release"), "releases/old")
 
     def test_consumer_preflight_failure_does_not_switch_published_pointers(self) -> None:
         self.configure_resume_pointer_layout()

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -129,6 +130,87 @@ class ReleaseStateTests(unittest.TestCase):
             completed_stage=stage,
             build_fingerprint=self.build_fingerprint,
         )
+
+    def _write_bootstrap_state(self):
+        write_state(
+            self.candidate,
+            release_id=self.release_id,
+            completed_stage="static-departures",
+            build_fingerprint=self.build_fingerprint,
+            bootstrap_repository=REPOSITORY_ROOT,
+        )
+
+    def test_bootstrap_refuses_preexisting_metadata_tampering(self):
+        self._write_state("candidate-validation")
+        path = self.candidate / "release-metadata.json"
+        original = path.read_text()
+        state = (self.candidate / "release-state.json").read_bytes()
+        for change in ({"unrelated": True}, {"releaseID": "different"}, {"incrementalBuild": {}}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(json.loads(original) | change))
+                with patch("scripts.bootstrap_incremental_baseline.bootstrap") as bootstrap:
+                    with self.assertRaisesRegex(ResumeError, "integrity evidence mismatch"):
+                        self._write_bootstrap_state()
+                    bootstrap.assert_not_called()
+                self.assertEqual((self.candidate / "release-state.json").read_bytes(), state)
+
+    def test_bootstrap_rejects_unexpected_changes_during_transition(self):
+        from scripts.bootstrap_incremental_baseline import bootstrap
+
+        self._write_state("candidate-validation")
+        metadata = self.candidate / "release-metadata.json"
+        other = self.candidate / "custom-gtfs-artifacts.json"
+        original_metadata = metadata.read_bytes()
+        original_other = other.read_bytes()
+        original_state = (self.candidate / "release-state.json").read_bytes()
+
+        def run_then_mutate(release, repository):
+            evidence = bootstrap(release, repository)
+            document = json.loads(metadata.read_text())
+            if mutation == "change":
+                document["buildFingerprint"] = "modified"
+            elif mutation == "delete":
+                document.pop("buildFingerprint")
+            elif mutation == "addition":
+                document["unrelated"] = True
+            elif mutation == "baseline":
+                document["incrementalBuild"]["ownershipVerified"] = True
+            else:
+                other.write_text("{}")
+            metadata.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n")
+            return evidence
+
+        for mutation in ("change", "delete", "addition", "baseline", "other-artifact"):
+            with self.subTest(mutation=mutation):
+                metadata.write_bytes(original_metadata)
+                other.write_bytes(original_other)
+                with patch("scripts.bootstrap_incremental_baseline.bootstrap", side_effect=run_then_mutate):
+                    with self.assertRaisesRegex(ResumeError, "bootstrap changed metadata|integrity evidence mismatch"):
+                        self._write_bootstrap_state()
+                self.assertEqual((self.candidate / "release-state.json").read_bytes(), original_state)
+
+    def test_bootstrap_evidence_is_retained_through_commit(self):
+        self._write_state("candidate-validation")
+        self._write_bootstrap_state()
+        state_path = self.candidate / "release-state.json"
+        evidence = json.loads(state_path.read_text())["candidateIntegrity"]
+        for stage in ("handoff-readiness", "commit"):
+            self._write_state(stage)
+            state = json.loads(state_path.read_text())
+            self.assertEqual(state["completedStage"], stage)
+            self.assertEqual(state["candidateIntegrity"], evidence)
+
+    def test_bootstrap_cannot_run_again_or_change_evidence_after_import(self):
+        self._write_state("candidate-validation")
+        self._write_bootstrap_state()
+        with self.assertRaisesRegex(ResumeError, "requires the candidate-validation"):
+            self._write_bootstrap_state()
+        path = self.candidate / "release-metadata.json"
+        metadata = json.loads(path.read_text())
+        metadata["incrementalBuild"]["ownershipVerified"] = True
+        path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ResumeError, "integrity evidence mismatch: release-metadata.json"):
+            self._write_state("handoff-readiness")
 
     def _inspect(self, *, current_fingerprint: str | None = None):
         return inspect_resume(

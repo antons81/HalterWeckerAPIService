@@ -314,12 +314,53 @@ def _verify_candidate_integrity(
         raise ResumeError("candidate integrity evidence mismatch")
 
 
+def _bootstrap_transition(
+    release_dir: Path,
+    repository: Path,
+    previous: dict[str, object],
+) -> dict[str, object]:
+    from scripts.bootstrap_incremental_baseline import bootstrap
+    from scripts.incremental_build_planner import Manifest
+
+    stage = "candidate-validation"
+    stored = _validated_integrity_payload(previous.get("candidateIntegrity"), stage)
+    _verify_candidate_integrity(release_dir, stage, previous)
+    relative = "release-metadata.json"
+    path = release_dir / relative
+    original = path.read_bytes()
+    if stored["files"][relative] != {
+        "sha256": hashlib.sha256(original).hexdigest(),
+        "size": len(original),
+    }:
+        raise ResumeError(f"candidate integrity evidence mismatch: {relative}")
+    metadata = json.loads(original)
+    if not isinstance(metadata, dict) or "incrementalBuild" in metadata:
+        raise ResumeError("bootstrap requires original metadata without incrementalBuild")
+
+    evidence = bootstrap(release_dir, repository)
+    Manifest.parse(evidence, baseline=True)
+    metadata["incrementalBuild"] = evidence
+    expected = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    current = _candidate_integrity_evidence(release_dir, "static-departures")
+    if current["files"]["departures.sqlite"] != evidence["artifactDigests"]["departures.sqlite"]:
+        raise ResumeError("bootstrap SQLite evidence does not match the candidate database")
+    expected_entry = {"sha256": hashlib.sha256(expected).hexdigest(), "size": len(expected)}
+    if current["files"][relative] != expected_entry:
+        raise ResumeError("bootstrap changed metadata outside the expected incrementalBuild addition")
+
+    previous_files = dict(stored["files"])
+    previous_files[relative] = expected_entry
+    _ensure_integrity_compatible({**stored, "files": previous_files}, current)
+    return current
+
+
 def write_state(
     release_dir: Path,
     *,
     release_id: str,
     completed_stage: str,
     build_fingerprint: str,
+    bootstrap_repository: Path | None = None,
 ) -> None:
     _validate_release_id(release_id)
     if completed_stage not in STAGE_ORDER:
@@ -338,7 +379,12 @@ def write_state(
             raise ResumeError("release state cannot move backwards")
 
     candidate_integrity = None
-    if STAGE_ORDER[completed_stage] >= STAGE_ORDER["candidate-validation"]:
+    if bootstrap_repository is not None:
+        if (completed_stage != "static-departures" or previous is None
+                or previous["completedStage"] != "candidate-validation"):
+            raise ResumeError("bootstrap requires the candidate-validation to static-departures transition")
+        candidate_integrity = _bootstrap_transition(release_dir, bootstrap_repository, previous)
+    elif STAGE_ORDER[completed_stage] >= STAGE_ORDER["candidate-validation"]:
         candidate_integrity = _candidate_integrity_evidence(release_dir, completed_stage)
         if previous is not None:
             previous_stage = str(previous["completedStage"])
@@ -787,6 +833,8 @@ def _build_parser() -> argparse.ArgumentParser:
     write_parser.add_argument("--completed-stage", choices=STAGES, required=True)
     write_parser.add_argument("--build-fingerprint", required=True)
 
+    write_parser.add_argument("--bootstrap-repository", type=Path)
+
     inspect_parser = subparsers.add_parser("inspect-resume")
     inspect_parser.add_argument("--releases-root", type=Path, required=True)
     inspect_parser.add_argument("--release-id", required=True)
@@ -805,11 +853,14 @@ def main() -> int:
     args = _build_parser().parse_args()
     try:
         if args.command == "write-state":
+            if args.bootstrap_repository is not None:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             write_state(
                 args.release_dir,
                 release_id=args.release_id,
                 completed_stage=args.completed_stage,
                 build_fingerprint=args.build_fingerprint,
+                bootstrap_repository=args.bootstrap_repository,
             )
             return 0
 
