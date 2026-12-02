@@ -22,7 +22,7 @@ from pathlib import Path
 
 from austrian_sources import DEFAULT_REGISTRY, load_austrian_sources
 from gtfs_early_validation import UnusableGTFS, make_validator, validation_enabled
-from gtfs_source_cache import DEFAULT_CACHE_ROOT, ArtifactResult, GTFSArtifactCache, validate_gtfs_archive
+from gtfs_source_cache import DEFAULT_CACHE_ROOT, ArtifactResult, GTFSArchiveError, GTFSArtifactCache, validate_gtfs_archive
 from artifact_provenance import artifact_provenance, immutable_file_path
 from prepare_gtfs_artifacts import gtfs_calendar_horizon, source_calendar_local_date
 
@@ -203,7 +203,7 @@ def version_metadata(source: dict[str, object], year: int, version: dict[str, ob
     }
 
 
-def download_vor_source(
+def download_calendar_valid_source(
     source: dict[str, object], dataset: dict[str, object], token_value: str,
     target_dir: Path, env: dict[str, str], cache: GTFSArtifactCache,
 ) -> dict[str, object]:
@@ -228,8 +228,9 @@ def download_vor_source(
     # MVO can omit the still-valid timetable year from both catalog lists.
     years = list(dict.fromkeys([today.year, today.year + 1, today.year - 1, *sorted(versions, reverse=True)]))
     unavailable = None
+    strict = validation_enabled()
     validator = (timetable_validator(source, days=1)
-                 if validation_enabled() else lambda path: require_vor_service(path, today))
+                 if strict else lambda path: require_vor_service(path, today))
     for year in years:
         metadata = version_metadata(source, year, versions.get(year, {}))
         previous = (cache.state(str(source["id"])) or {}).get("sourceVersion")
@@ -241,16 +242,18 @@ def download_vor_source(
             result = cache.resolve(
                 str(source["id"]), url,
                 headers={"Authorization": f"Bearer {token_value}", "Accept": "application/zip"},
-                source_version=metadata, allow_stale=True, force_download=force_download,
+                source_version=metadata, allow_stale=not strict, force_download=force_download,
                 minimum_size=int(metadata["size"]) if metadata["size"] is not None else None,
                 validator=validator,
             )
-        except (NoCurrentVORService, UnusableGTFS):
+        except (NoCurrentVORService, UnusableGTFS, GTFSArchiveError, zipfile.BadZipFile):
             continue
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
             if isinstance(error, urllib.error.HTTPError) and error.code == 404:
                 continue
             if not mvo_source_unavailable(error):
+                raise
+            if strict:
                 raise
             unavailable = error
             continue
@@ -264,6 +267,8 @@ def download_vor_source(
                                        str(actual["originalName"]), gtfs_calendar_horizon(result.path))
     if unavailable is not None:
         raise unavailable
+    if strict:
+        raise UnusableGTFS(f"No available MVO archive for {source['id']} covers {today.isoformat()}")
     raise NoCurrentVORService(f"No available VOR archive covers {today.isoformat()}")
 
 
@@ -276,8 +281,8 @@ def download_source(
     cache: GTFSArtifactCache,
 ) -> dict[str, object]:
     dataset = next((item for item in catalog if int(item.get("id", -1)) == int(source["datasetId"])), None)
-    if source["id"] == "vor":
-        return download_vor_source(source, dataset or {}, token_value, target_dir, env, cache)
+    if validation_enabled() or source["id"] == "vor":
+        return download_calendar_valid_source(source, dataset or {}, token_value, target_dir, env, cache)
     if dataset is None:
         raise RuntimeError(f"MVO dataset {source['datasetId']} is absent from catalog")
     year, version = active_version(dataset)
@@ -294,8 +299,6 @@ def download_source(
         seed_path=target,
         minimum_size=int(expected_size) if expected_size is not None else None,
     )
-    if validation_enabled():
-        cache_arguments["validator"] = timetable_validator(source)
     result = cache.resolve(
         str(source["id"]),
         url,
@@ -315,12 +318,6 @@ def download_source(
             horizon_text = horizon.isoformat() if horizon else "no active service dates"
             print(f"[GTFSCache] source=austria:{source['id']} stage=calendar status=WARN "
                   f"serviceThrough={horizon_text} today={today}", flush=True)
-    if validation_enabled() and result.status == "preserved-stale":
-        actual_version = (result.state or {}).get("sourceVersion")
-        if not isinstance(actual_version, dict) or actual_version.get("datasetId") != source["datasetId"]:
-            raise ValueError(f"Austrian fallback has no matching dataset provenance for {source['id']}")
-        year = int(actual_version["year"])
-        original_name = str(actual_version["originalName"])
     return publish_source_artifact(source, result, target_dir, year, original_name, horizon)
 
 
@@ -367,7 +364,9 @@ def preserve_cached_sources(
     """Validate every required cached feed before publishing any fallback links."""
     prepared = []
     errors = []
-    reason = "MVO refresh unavailable: " + mvo_error_reason(failure)
+    reason = "MVO refresh unavailable: " + (
+        str(failure) if isinstance(failure, UnusableGTFS) else mvo_error_reason(failure)
+    )
     for source in sources:
         source_id = str(source["id"])
         try:
@@ -380,7 +379,7 @@ def preserve_cached_sources(
             if year <= 0:
                 raise ValueError("invalid cached dataset year")
             path = cache.root / source_id / "current.zip"
-            validator = (timetable_validator(source, days=1 if source_id == "vor" else 7)
+            validator = (timetable_validator(source, days=1)
                          if validation_enabled() else None)
             digest, size = validate_gtfs_archive(path, validator=validator)
             if digest != state.get("sha256") or size != state.get("size"):
@@ -426,13 +425,21 @@ def refresh_sources(
             raise
         return preserve_cached_sources(sources, cache, target_dir, error)
     results = []
+    datasets = [item for item in catalog if isinstance(item, dict)]
     for source in sources:
         started = time.monotonic()
         try:
-            result = download_source(source, [item for item in catalog if isinstance(item, dict)],
-                                     access_token, target_dir, env, cache)
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-            if not mvo_source_unavailable(error):
+            try:
+                result = download_source(source, datasets, access_token, target_dir, env, cache)
+            except urllib.error.HTTPError as error:
+                if error.code != 401:
+                    raise
+                print(f"[GTFSCache] source=austria:{source['id']} stage=authorization status=retry", flush=True)
+                access_token = token(env)
+                result = download_source(source, datasets, access_token, target_dir, env, cache)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, UnusableGTFS) as error:
+            unauthorized = isinstance(error, urllib.error.HTTPError) and error.code == 401
+            if not (unauthorized or isinstance(error, UnusableGTFS) or mvo_source_unavailable(error)):
                 raise
             result = preserve_cached_sources([source], cache, target_dir, error)[0]
         results.append(result)

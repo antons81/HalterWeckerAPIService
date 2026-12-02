@@ -134,6 +134,8 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
     if not routes:
         raise UnusableGTFS("no routes in scope")
     service = _calendar(archive, days)
+    if not any(service.values()):
+        raise UnusableGTFS(f"no linked scheduled stop_times: no active calendar dates for {days[0]} through {days[-1]}")
 
     with tempfile.TemporaryDirectory(prefix=".gtfs-check-", dir=workspace) as temp:
         index = Path(temp) / "links.sqlite"

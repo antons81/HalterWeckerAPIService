@@ -254,6 +254,54 @@ class AustrianOutageFallbackTests(unittest.TestCase):
         self.assertEqual(results[0]["status"], "preserved-stale")
         self.assertTrue(all(row["status"] == "updated" for row in results[1:]))
 
+    def test_feed_401_refreshes_token_and_reuses_it_for_following_sources(self):
+        unauthorized = urllib.error.HTTPError("https://fixture.test/feed", 401, "fixture", {}, None)
+        calls = []
+
+        def download(source, catalog, access_token, *args):
+            calls.append((source["id"], access_token))
+            if access_token == "old-token":
+                raise unauthorized
+            return {"source": source["id"], "status": "updated", "reason": "fixture"}
+
+        with mock.patch.object(downloader, "request_json", return_value=[]), \
+                mock.patch.object(downloader, "token", side_effect=["old-token", "new-token"]) as issue, \
+                mock.patch.object(downloader, "download_source", side_effect=download), \
+                mock.patch("builtins.print"):
+            results = self.refresh()
+
+        self.assertEqual(len(results), len(self.sources))
+        self.assertEqual(issue.call_count, 2)
+        self.assertEqual(calls, [(self.sources[0]["id"], "old-token")] +
+                         [(source["id"], "new-token") for source in self.sources])
+
+    def test_second_feed_401_uses_only_validated_fallback_and_stops_without_it(self):
+        unauthorized = urllib.error.HTTPError("https://fixture.test/feed", 401, "fixture", {}, None)
+        with mock.patch.object(downloader, "request_json", return_value=[]), \
+                mock.patch.object(downloader, "token", side_effect=["old-token", "new-token"]) as issue, \
+                mock.patch.object(downloader, "download_source", side_effect=unauthorized) as download, \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401.*required Austrian cache is unusable"):
+                self.refresh()
+
+        self.assertEqual(issue.call_count, 2)
+        self.assertEqual(download.call_count, 2)
+        self.assertFalse(self.output.exists())
+
+    def test_repeated_feed_401_can_preserve_a_verified_cached_archive(self):
+        self.seed()
+        source = self.sources[0]
+        unauthorized = urllib.error.HTTPError("https://fixture.test/feed", 401, "fixture", {}, None)
+        with mock.patch.object(downloader, "request_json", return_value=[]), \
+                mock.patch.object(downloader, "token", side_effect=["old-token", "new-token"]), \
+                mock.patch.object(downloader, "download_source", side_effect=unauthorized), \
+                mock.patch("builtins.print"):
+            results = downloader.refresh_sources([source], self.environment, self.output, self.cache)
+
+        self.assertEqual(results[0]["status"], "preserved-stale")
+        self.assertIn("HTTP 401", results[0]["reason"])
+        self.assertEqual(results[0]["sha256"], self.cache.state(source["id"])["sha256"])
+
     def test_authentication_and_catalog_integrity_errors_are_not_swallowed(self) -> None:
         self.seed()
         for status in (401, 403, 404):
@@ -349,6 +397,33 @@ class VORSelectionTests(unittest.TestCase):
         path = self.root / "fixture.zip"
         path.write_bytes(data)
         return path
+
+    def test_other_austrian_region_searches_unlisted_year_and_crosses_timetable_boundary(self):
+        from gtfs_early_validation import validate_timetable
+
+        self.source = {"id": "steiermark", "datasetId": 53}
+        catalog = self.catalog()
+        catalog[0]["id"] = "53"
+
+        def regional_zip(start, end):
+            original = io.BytesIO(self.archive(start, end))
+            with zipfile.ZipFile(original, "a") as archive:
+                archive.writestr("agency.txt", "agency_name\nFixture transit\n")
+            return original.getvalue()
+
+        self.feeds[2026] = regional_zip("20251214", "20261212")
+        self.feeds[2027] = regional_zip("20261213", "20271211")
+        with mock.patch.object(downloader, "validation_enabled", return_value=True), \
+                mock.patch.object(downloader, "timetable_validator", side_effect=lambda source, days: (
+                    lambda path: validate_timetable(path, timezone_name="Europe/Vienna", today=self.today, days=days)
+                )) as validator:
+            self.today = date(2026, 12, 12)
+            self.assertEqual(self.download(catalog)["year"], 2026)
+            self.today = date(2026, 12, 13)
+            self.assertEqual(self.download(catalog)["year"], 2027)
+
+        self.assertTrue(all(call.kwargs == {"days": 1} for call in validator.call_args_list))
+        self.assertEqual(self.cache.state("steiermark")["sourceVersion"]["year"], 2027)
 
     def test_current_year_missing_from_catalog_is_requested_and_validated(self):
         self.feeds[2026] = self.archive()
