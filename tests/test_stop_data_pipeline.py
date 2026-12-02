@@ -354,6 +354,10 @@ external = {
     for source_id in source_ids
     if source_id != os.environ.get("OMIT_EXTERNAL_SOURCE")
 }
+if os.environ.get("EARLY_GTFS_SKIP") == "1":
+    external["poland-pila"] = {
+        "status": "skipped-unavailable", "classification": "optional", "reason": "empty stops.txt",
+    }
 output.write_text(json.dumps({\"sources\": sources, \"external\": external, \"nlFailure\": None}), encoding=\"utf-8\")
 PY
     exit 0
@@ -380,7 +384,11 @@ PY
     mkdir -p \"$output/swiss-static\"
     mkdir -p \"$output/stops\" \"$output/routes\" \"$output/departures\" \"$output/trips\" \"$output/transit\" \"$output/radar\"
     mkdir -p "$output/provenance"
-    printf '{"sources":{}}' > "$output/provenance/input-artifacts.json"
+    if [[ "${EARLY_GTFS_SKIP:-0}" == "1" ]]; then
+      printf '%s\n' '{"sources":{},"skipped":{"poland-pila":{"status":"skipped-unavailable","classification":"optional","reason":"empty stops.txt"}}}' > "$output/provenance/input-artifacts.json"
+    else
+      printf '{"sources":{}}' > "$output/provenance/input-artifacts.json"
+    fi
     \"$REAL_PYTHON\" - \"$output\" \"${BUILD_INVALID:-0}\" <<'PY'
 import json
 import sys
@@ -974,6 +982,22 @@ assert callable(validate_validation_receipt)
         self.assertEqual(payload["lastGTFSRejection"]["providerID"], "poland-pila")
         self.assertIsNone(payload["lastPersistedCheckpoint"])
         self.assertFalse((self.data_root / "releases" / payload["releaseID"]).exists())
+
+    def test_optional_outage_preserves_manifest_provenance_and_bootstrap(self):
+        self.configure_resume_pointer_layout()
+        old = self.data_root / "releases" / "old" / "gtfs-artifacts.json"
+        old.write_text(json.dumps({"external": {"poland-pila": {"path": "previous.zip"}}}))
+        result = self.run_pipeline(
+            USE_DEFAULT_PRODUCTION="1", EARLY_GTFS_SKIP="1",
+            HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP="1", HALTEWECKER_ACTIVATION_DRY_RUN="1",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        release = self.data_root / "releases" / self.candidate_release_id()
+        metadata = json.loads((release / "release-metadata.json").read_text())
+        self.assertNotIn("poland-pila", metadata["sourceArtifacts"])
+        self.assertEqual(metadata["skippedSources"]["poland-pila"]["status"], "skipped-unavailable")
+        self.assertEqual(metadata["incrementalBuild"]["skippedSources"], metadata["skippedSources"])
+        self.assertIn("stage=activation status=PASS mode=DRY_RUN", result.stdout)
 
     def test_full_sqlite_bootstrap_reaches_activation_dry_run(self) -> None:
         self.configure_resume_pointer_layout()

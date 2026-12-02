@@ -346,6 +346,23 @@ class ExternalGTFSProvenanceTests(unittest.TestCase):
             )
             self.assertEqual(provenance["skipped"]["fixture"]["status"], "skipped")
 
+            unavailable = root / "gtfs-artifacts.json"
+            outage = {"status": "skipped-unavailable", "classification": "optional", "reason": "empty stops.txt"}
+            unavailable.write_text(json.dumps({"external": {"fixture": outage}}))
+            environ = {"HALTEWECKER_PREPARED_GTFS_MANIFEST": str(unavailable)}
+            process_external_gtfs_sources(
+                repository_root=root, sources_path=write_source("optional"), url_by_provider={},
+                output=root / "unavailable-output", load_gtfs_archive=no_archive, environ=environ,
+            )
+            output = json.loads((root / "unavailable-output/provenance/input-artifacts.json").read_text())
+            self.assertEqual(output["skipped"]["fixture"], {"sourceID": "fixture", **outage})
+            with self.assertRaisesRegex(ValueError, "Invalid unavailable-source evidence"):
+                process_external_gtfs_sources(
+                    repository_root=root, sources_path=write_source("required"), url_by_provider={},
+                    output=root / "invalid-outage", load_gtfs_archive=no_archive, environ=environ,
+                )
+
+
     def test_required_local_path_is_used_by_runtime_resolver(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -215,6 +215,68 @@ class ProductionPreparationTests(unittest.TestCase):
             self.assertFalse((release / "gtfs-artifacts.json").exists())
             self.assertFalse(list(release.glob(".gtfs-check-*")))
 
+    def test_optional_source_skips_preserves_and_recovers_without_registry_changes(self):
+        with tempfile.TemporaryDirectory() as context:
+            root = Path(context)
+            config = root / "config"
+            config.mkdir()
+            release = root / "release"
+            release.mkdir()
+            primary = make_archive(root / "primary.zip", {
+                "calendar_dates.txt": TABLES["calendar_dates.txt"] + "SVC,20261203,1\n",
+            })
+            upstream = root / "provider.zip"
+            sources = config / "external-gtfs-sources.json"
+            provider = {
+                "id": "test-provider", "cities": "config/cities.json", "timezone": "Europe/Warsaw",
+                "url": str(upstream), "classification": "optional", "importIntoStaticDepartures": True,
+            }
+            sources.write_text(json.dumps([provider]))
+            (config / "cities.json").write_text(json.dumps([{
+                "id": "test-city", "name": "Test City", "packageMode": "external",
+                "latitude": 53.1515, "longitude": 16.7382, "radiusMeters": 26000,
+            }]))
+            manifest = release / "gtfs-artifacts.json"
+
+            def prepare(day):
+                timestamp = datetime(2026, 12, day, 10, tzinfo=timezone.utc).timestamp()
+                return subprocess.run(
+                    [sys.executable, "-B", "scripts/prepare_gtfs_artifacts.py",
+                     "--gtfs-url", str(primary), "--swiss-gtfs-url", str(primary),
+                     "--cache-root", str(root / "cache"), "--external-sources", str(sources),
+                     "--output", str(manifest), "--release-root", str(release)],
+                    env=os.environ | {
+                        "HALTEWECKER_GTFS_EARLY_VALIDATION": "1",
+                        "HALTEWECKER_GTFS_VALIDATION_STARTED": str(int(timestamp)),
+                        "HALTEWECKER_GTFS_VALIDATION_WORKSPACE": str(release),
+                    },
+                    text=True, capture_output=True,
+                )
+
+            def result(day, status):
+                process = prepare(day)
+                self.assertEqual(process.returncode, 0, process.stderr)
+                output = json.loads(manifest.read_text())
+                self.assertEqual(set(output["sources"]), {"germany", "swiss"})
+                report = output["external"]["test-provider"]
+                self.assertEqual(report["status"], status)
+                return report
+
+            self.assertNotIn("path", result(2, "skipped-unavailable"))
+            make_archive(upstream)
+            accepted = result(2, "updated")
+            upstream.write_bytes(b"corrupt")
+            self.assertEqual(result(2, "preserved-stale")["sha256"], accepted["sha256"])
+            self.assertNotIn("path", result(3, "skipped-unavailable"))
+            make_archive(upstream, {
+                "calendar_dates.txt": "service_id,date,exception_type\nSVC,20261203,1\n",
+            })
+            self.assertNotEqual(result(3, "updated")["sha256"], accepted["sha256"])
+            self.assertEqual(json.loads(sources.read_text()), [provider])
+            upstream.write_bytes(b"corrupt")
+            sources.write_text(json.dumps([provider | {"id": "required-source", "classification": "required"}]))
+            self.assertNotEqual(prepare(2).returncode, 0)
+
     def test_resume_rejects_stale_window_and_mismatched_sha(self):
         with tempfile.TemporaryDirectory() as context:
             release = Path(context)
@@ -252,3 +314,11 @@ class FailureReportTests(unittest.TestCase):
             for index in range(MAX_REPORTS + 2):
                 write_report(destination, root / f"retention-{index}", root, Path.cwd(), "build", 1, "")
             self.assertEqual(len(list(destination.glob("*.failure.json"))), MAX_REPORTS)
+            candidate.mkdir()
+            (candidate / ".gtfs-unavailable.json").write_text(json.dumps({
+                "total": 1, "sources": {"test-provider": {"reason": "empty stops.txt"}},
+            }))
+            write_report(destination, candidate, root, Path.cwd(), "commit", 0, "commit=2")
+            report = json.loads((destination / "release-1.outage.json").read_text())
+            self.assertEqual(report["skippedSources"]["sources"]["test-provider"]["reason"], "empty stops.txt")
+            self.assertEqual(len(list(destination.glob("*.json"))), MAX_REPORTS)

@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
 from pathlib import Path
@@ -33,6 +33,7 @@ class Operation(str, Enum):
     ADD_SOURCE = "ADD_SOURCE"
     REMOVE_SOURCE = "REMOVE_SOURCE"
     PRESERVED_STALE = "PRESERVED_STALE"
+    SKIPPED_UNAVAILABLE = "SKIPPED_UNAVAILABLE"
     FULL_REBUILD = "FULL_REBUILD"
 
 
@@ -169,6 +170,7 @@ class Manifest:
     shared_inputs: str
     ownership_verified: bool
     sources: dict[str, Source]
+    skipped_sources: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, payload: dict, *, baseline: bool) -> Manifest:
@@ -183,12 +185,24 @@ class Manifest:
         }
         if not sources:
             raise ValueError("source inventory is empty")
+        skipped = {}
+        for key, entry in object_value(payload.get("skippedSources", {}), "skipped sources").items():
+            source_id = identifier(key, "skipped source ID")
+            evidence = object_value(entry, "source outage evidence")
+            reason = evidence.get("reason")
+            if (source_id in sources or evidence.get("status") != "skipped-unavailable"
+                    or evidence.get("classification") != "optional" or not isinstance(reason, str)
+                    or not reason.strip() or len(reason) > 400
+                    or any(field in evidence for field in ("path", "sha256", "size"))):
+                raise ValueError(f"invalid source outage evidence for {source_id}")
+            skipped[source_id] = reason
         return cls(
             digest(payload.get("importerFingerprint"), "importer fingerprint"),
             digest(payload.get("databaseSchemaFingerprint"), "database schema fingerprint"),
             digest(payload.get("sharedInputsFingerprint"), "shared inputs fingerprint"),
             ownership,
             sources,
+            skipped,
         )
 
 
@@ -222,6 +236,8 @@ def load_baseline(release: Path) -> tuple[str, set[str], Manifest | None]:
     if evidence is None:
         return release_id, set(provenance), None
     baseline = Manifest.parse(object_value(evidence, "baseline evidence"), baseline=True)
+    if metadata.get("skippedSources", {}) != evidence.get("skippedSources", {}):
+        raise ValueError("incremental baseline differs from release source availability")
     if {key: source.archive.sha256 for key, source in baseline.sources.items()} != provenance:
         raise ValueError("incremental baseline differs from active release provenance")
     return release_id, set(provenance), baseline
@@ -276,7 +292,8 @@ def source_decision(source: Source, previous: Source | None, *, already_present:
 
 
 def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[str], removals: set[str]) -> dict:
-    absent = inventory - candidate.sources.keys()
+    previous_skipped = set(baseline.skipped_sources) if baseline else set()
+    absent = (inventory | previous_skipped) - candidate.sources.keys() - candidate.skipped_sources.keys()
     if removals - absent:
         raise ValueError("explicit removals must name sources present only in the active release")
     blockers = [f"source-missing-without-explicit-removal:{key}" for key in sorted(absent - removals)]
@@ -290,14 +307,22 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
     if baseline is None or not baseline.ownership_verified or not candidate.ownership_verified:
         rebuild.append("scoped-ownership-unverified")
 
+    skipped = {
+        key: {"operation": Operation.SKIPPED_UNAVAILABLE, "reason": reason}
+        for key, reason in sorted(candidate.skipped_sources.items())
+    }
+    # Removing unavailable data transactionally is not yet a scoped build operation.
+    rebuild.extend(f"{key}:optional-source-became-unavailable" for key in sorted(inventory & skipped.keys()))
     decisions = {}
     for key, source in sorted(candidate.sources.items()):
         previous = baseline.sources.get(key) if baseline else None
         decision = source_decision(source, previous, already_present=key in inventory)
+        if key in previous_skipped:
+            decision["reason"] = "previously-unavailable-source-recovered"
         decisions[key] = decision
         blockers.extend(f"{key}:{reason}" for reason in decision["blockers"])
         rebuild.extend(f"{key}:{reason}" for reason in decision["fullRebuildReasons"])
-    for key in sorted(removals):
+    for key in sorted(removals - previous_skipped):
         if baseline and baseline.sources[key].operations is not None and Operation.REMOVE_SOURCE not in baseline.sources[key].operations:
             rebuild.append(f"{key}:removal-not-proven-by-bootstrap")
         decisions[key] = {"operation": Operation.REMOVE_SOURCE, "work": Operation.REMOVE_SOURCE,
@@ -318,7 +343,8 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             if operation == Operation.FULL_REBUILD and decision["work"] != Operation.REMOVE_SOURCE
             else decision["work"]
         )
-    return {"operation": operation, "sources": decisions, "blockers": blockers, "fullRebuildReasons": rebuild}
+    return {"operation": operation, "sources": decisions, "skippedSources": skipped,
+            "blockers": blockers, "fullRebuildReasons": rebuild}
 
 
 def disk_plan(plan: dict, estimates: dict, active_database: int, available: int, minimum_gib: int) -> dict:

@@ -30,6 +30,11 @@ def validate_release(release_dir: Path, database_path: Path | None = None) -> No
         problems.append("stopManifestVersion does not match manifest.version")
     if metadata.get("sourceArtifacts") != manifest.get("sourceArtifacts"):
         problems.append("sourceArtifacts do not match between release metadata and manifest")
+    skipped = metadata.get("skippedSources", {})
+    if not isinstance(skipped, dict) or skipped != manifest.get("skippedSources", {}):
+        problems.append("skippedSources do not match between release metadata and manifest")
+    elif set(skipped) & (set(metadata.get("sourceArtifacts") or {}) | set(metadata.get("inputProvenance") or {})):
+        problems.append("an unavailable source also has imported provenance")
     if metadata.get("inputProvenance") != manifest.get("inputProvenance"):
         problems.append("inputProvenance does not match between release metadata and manifest")
 

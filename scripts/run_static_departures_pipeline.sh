@@ -290,7 +290,10 @@ if artifact_path:
     payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
     external = payload.get("external", {})
     sys.path.insert(0, str(repository_root / "scripts"))
-    for source_id in sorted(enabled):
+    from release_integrity import unavailable_sources
+
+    skipped = unavailable_sources(sources, external)
+    for source_id in sorted(enabled - skipped.keys()):
         entry = external.get(source_id)
         if not isinstance(entry, dict) or not entry.get("path"):
             raise SystemExit(

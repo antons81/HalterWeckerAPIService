@@ -3180,6 +3180,17 @@ def process_external_gtfs_sources(
     if not sources:
         return [], [], {}, {}
 
+    try:
+        from .release_integrity import unavailable_sources
+    except ImportError:
+        from release_integrity import unavailable_sources
+    environment = environ if environ is not None else os.environ
+    prepared_path = environment.get("HALTEWECKER_PREPARED_GTFS_MANIFEST")
+    unavailable = {}
+    if prepared_path:
+        prepared = json.loads(Path(prepared_path).read_text(encoding="utf-8"))
+        unavailable = unavailable_sources(sources, prepared.get("external", {}))
+
     known_source_ids: set[str] = set()
     known_prefixes: set[str] = set()
     known_namespaces: set[str] = set()
@@ -3239,6 +3250,11 @@ def process_external_gtfs_sources(
             configured_url,
         ).strip()
         classification = source_classification(source)
+        if source_id in unavailable:
+            if source_id in url_by_provider:
+                raise ValueError(f"Unavailable source unexpectedly has an input mapping: {source_id}")
+            skipped_sources[source_id] = {"sourceID": source_id, **unavailable[source_id]}
+            continue
         if not url:
             reason = f"no URL configured for {source_id}"
             if classification == "required":

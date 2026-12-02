@@ -181,7 +181,9 @@ def make_evidence(release, repository, metadata):
             }
 
     result = {
-        "schemaVersion": 1, "importerFingerprint": digest(importer_hashes, "importer"),
+        "schemaVersion": 1,
+        "skippedSources": metadata.get("skippedSources", {}),
+        "importerFingerprint": digest(importer_hashes, "importer"),
         "databaseSchemaFingerprint": schema_hash,
         "sharedInputsFingerprint": digest({
             "generators": generator_hashes,

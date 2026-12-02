@@ -160,6 +160,27 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "explicit removals"):
             self.plan({"vienna": source()}, removed={"vienna"})
 
+    def test_optional_outage_is_distinct_from_removal_and_can_recover(self):
+        skipped = {
+            "optional-source": {"status": "skipped-unavailable", "classification": "optional",
+                                "reason": "upstream unavailable"},
+        }
+        baseline = Manifest.parse(evidence({
+            "core": source(baseline=True), "optional-source": source(baseline=True),
+        }), baseline=True)
+        unavailable = Manifest.parse(evidence({"core": source()}, skippedSources=skipped), baseline=False)
+        plan = build_plan(unavailable, baseline, set(baseline.sources), set())
+        self.assertEqual(plan["operation"], Operation.FULL_REBUILD)
+        self.assertFalse(plan["blockers"])
+        self.assertEqual(plan["skippedSources"]["optional-source"]["operation"], Operation.SKIPPED_UNAVAILABLE)
+
+        baseline = Manifest.parse(evidence({"core": source(baseline=True)}, skippedSources=skipped), baseline=True)
+        self.assertEqual(build_plan(unavailable, baseline, set(baseline.sources), set())["operation"], Operation.NOOP)
+        recovered = Manifest.parse(evidence({"core": source(), "optional-source": source()}), baseline=False)
+        plan = build_plan(recovered, baseline, set(baseline.sources), set())
+        self.assertEqual(plan["sources"]["optional-source"]["operation"], Operation.ADD_SOURCE)
+        self.assertEqual(plan["sources"]["optional-source"]["reason"], "previously-unavailable-source-recovered")
+
     def test_multiple_sources_preserve_independent_decisions(self):
         result = self.plan({
             "vienna": source("changed"),

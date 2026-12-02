@@ -89,14 +89,17 @@ def write_report(destination, release, data_root, repository, stage, status, sta
                                 for name, seconds in re.findall(r"([a-z0-9-]+)=(\d+)", stage_times)},
         "freeBytes": shutil.disk_usage(data_root).free,
         "lastGTFSRejection": event or None,
+        "skippedSources": read_object(release / ".gtfs-unavailable.json"),
     }
     destination.mkdir(parents=True, exist_ok=True)
     with (destination / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        atomic_json(destination / f"{release.name}.failure.json", payload)
+        kind = "outage" if int(status) == 0 else "failure"
+        atomic_json(destination / f"{release.name}.{kind}.json", payload)
         reports = sorted(
-            (entry for entry in destination.glob("*.failure.json")
-             if RELEASE_ID.fullmatch(entry.name.removesuffix(".failure.json"))
+            (entry for entry in destination.glob("*.json")
+             if entry.name.endswith((".failure.json", ".outage.json"))
+             and RELEASE_ID.fullmatch(entry.name.rsplit(".", 2)[0])
              and stat.S_ISREG(entry.lstat().st_mode)),
             key=lambda entry: (entry.stat().st_mtime_ns, entry.name),
             reverse=True,

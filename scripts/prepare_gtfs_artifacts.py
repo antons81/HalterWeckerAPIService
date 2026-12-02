@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 from functools import partial
+from http.client import HTTPException
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ import time
 import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -31,20 +33,22 @@ from external_gtfs import (
     source_classification,
     validate_kyiv_gtfs_archive,
 )
-from dynamic_resource_resolver import resolve_gtfs_resource
+from dynamic_resource_resolver import DynamicResourceError, resolve_gtfs_resource
 from gtfs_source_cache import (
     DEFAULT_CACHE_ROOT,
     ArtifactResult,
     GTFSArtifactCache,
+    GTFSArchiveError,
     validate_gtfs_archive,
 )
 from ireland_artifact_snapshot import (
     capture_ireland_archive_snapshot,
     capture_ireland_snapshot,
 )
-from gtfs_early_validation import make_validator, validation_enabled
-from gtfs_failure_report import record_source_failure
+from gtfs_early_validation import UnusableGTFS, make_validator, validation_enabled
+from gtfs_failure_report import atomic_json, record_source_failure
 from kyiv_open_data import KyivResourceCache
+from release_integrity import SKIPPED_UNAVAILABLE
 from raw_snapshot import load_raw_snapshot_manifest, validate_raw_snapshot_entry
 
 
@@ -622,7 +626,7 @@ def main() -> None:
         if args.raw_snapshot_manifest is not None
         else {}
     )
-    for source in load_external_gtfs_sources(Path(args.external_sources)):
+    def prepare_external_source(source):
         source_id = str(source["id"])
         classification = source_classification(source)
         timezone_name = str(source.get("timezone") or "Europe/Berlin")
@@ -715,7 +719,7 @@ def main() -> None:
                 f"[GTFSCache] source={source_id} stage=resolve "
                 f"status=pinned-snapshot path={pinned_path}"
             )
-            continue
+            return
         local_path = str(source.get("localPath") or "").strip()
         configured_url = configured_external_url(source)
         dynamic_configuration = source.get("dynamicResource")
@@ -756,7 +760,12 @@ def main() -> None:
                                           if gtfs_calendar_horizon(artifact.path) else None)}
                 )
             bundle_path = args.release_root / "source-bundles" / f"{source_id}.zip"
-            merge_gtfs_feed_bundle([item.path for item in component_results], bundle_path)
+            try:
+                merge_gtfs_feed_bundle([item.path for item in component_results], bundle_path)
+            except ValueError as error:
+                if not validation_enabled():
+                    raise
+                raise UnusableGTFS("GTFS bundle has inconsistent component tables") from error
             if validation_enabled():
                 validator(bundle_path)
             status = "preserved-stale" if any(item.status == "preserved-stale" for item in component_results) else "updated"
@@ -778,10 +787,19 @@ def main() -> None:
                 f"[GTFSCache] source={source_id} stage=feed-bundle status=updated "
                 f"components={len(component_results)}"
             )
-            continue
+            return
         if local_path and source_id not in external_urls and not url:
             path = Path(local_path)
-            local_kind = validate_local_gtfs_path(source_id, path)
+            try:
+                local_kind = validate_local_gtfs_path(source_id, path)
+            except ValueError as error:
+                if not validation_enabled() or classification != "optional":
+                    raise
+                artifact = cache.last_known_good(
+                    source_id, validator=validator, reason="local GTFS unavailable or invalid",
+                )
+                result["external"][source_id] = artifact_payload(artifact, release_root=args.release_root)
+                return
             refresh_status = None
             if not validation_enabled() and source.get("buildDepartures") is True and local_kind == "file":
                 horizon = gtfs_calendar_horizon(path)
@@ -811,18 +829,33 @@ def main() -> None:
                         f"status=warning serviceThrough={horizon.isoformat()} "
                         "reason=no-refresh-url"
                     )
-            payload = artifact_payload(
-                ArtifactResult(source_id, path, "local", f"local path ({local_kind})"),
-                release_root=args.release_root,
-            )
-            if validation_enabled():
-                validator(Path(payload["path"]))
+            if validation_enabled() and local_kind == "file":
+                resolved = resolve_one(
+                    cache, source_id, str(path), allow_stale=classification == "optional",
+                    validator=validator,
+                )
+                payload = artifact_payload(resolved, release_root=args.release_root)
+            else:
+                payload = artifact_payload(
+                    ArtifactResult(source_id, path, "local", f"local path ({local_kind})"),
+                    release_root=args.release_root,
+                )
+                if validation_enabled():
+                    try:
+                        validator(Path(payload["path"]))
+                    except UnusableGTFS:
+                        if classification != "optional":
+                            raise
+                        resolved = cache.last_known_good(
+                            source_id, validator=validator, reason="local GTFS directory is unusable",
+                        )
+                        payload = artifact_payload(resolved, release_root=args.release_root)
             result["external"][source_id] = _with_source_refresh_status(payload, refresh_status)
             print(
                 f"[GTFSCache] source={source_id} stage=resolve "
                 f"status=local path={local_kind}"
             )
-            continue
+            return
         if not url:
             reason = f"no URL or localPath configured for {source_id}"
             if classification == "required":
@@ -837,22 +870,27 @@ def main() -> None:
                 f"[GTFSCache] source={source_id} stage=resolve status=skipped "
                 f"classification={classification} reason={reason}"
             )
-            continue
+            return
         dynamic_resource = None
         allow_stale = (bool(resilience_policy["allowStale"]) if resilience_policy is not None
                        else bool(source.get("allowStale", True)))
+        if validation_enabled() and classification == "optional":
+            allow_stale = True
         if source_id not in external_urls and isinstance(dynamic_configuration, dict):
             try:
                 dynamic_resource = resolve_gtfs_resource(source)
-            except Exception as error:
+            except DynamicResourceError as error:
                 if not validation_enabled() or not allow_stale:
                     raise
-                artifact = cache.last_known_good(
-                    source_id, validator=validator, reason=f"metadata unavailable ({safe_error_reason(error)})",
-                )
+                try:
+                    artifact = cache.last_known_good(
+                        source_id, validator=validator, reason=f"metadata unavailable ({safe_error_reason(error)})",
+                    )
+                except UnusableGTFS as cache_error:
+                    raise UnusableGTFS("upstream metadata unavailable and no usable cached GTFS") from cache_error
                 result["external"][source_id] = artifact_payload(artifact, release_root=args.release_root)
                 print(f"[GTFSCache] source={source_id} stage=resolve status=preserved-stale reason=metadata unavailable")
-                continue
+                return
         request_url = dynamic_resource.url if dynamic_resource is not None else url
         try:
             request_url, headers = authenticated_external_request(
@@ -860,12 +898,15 @@ def main() -> None:
             )
         except ValueError:
             if validation_enabled() and allow_stale:
-                artifact = cache.last_known_good(
-                    source_id, validator=validator, reason="authentication unavailable",
-                )
+                try:
+                    artifact = cache.last_known_good(
+                        source_id, validator=validator, reason="authentication unavailable",
+                    )
+                except UnusableGTFS as cache_error:
+                    raise UnusableGTFS("upstream authentication unavailable and no usable cached GTFS") from cache_error
                 result["external"][source_id] = artifact_payload(artifact, release_root=args.release_root)
                 print(f"[GTFSCache] source={source_id} stage=resolve status=preserved-stale reason=authentication unavailable")
-                continue
+                return
             if classification == "required" or not bool(source.get("allowStale", True)):
                 raise
             cached_path = Path(args.cache_root) / source_id / "current.zip"
@@ -895,7 +936,7 @@ def main() -> None:
                 ) | {"reason": "authentication unavailable"},
                 refresh_status,
             )
-            continue
+            return
         preflight = str(source.get("preflight", "head"))
         seed_path = None
         seed_state = None
@@ -951,6 +992,31 @@ def main() -> None:
             ),
             refresh_status,
         )
+
+    for source in load_external_gtfs_sources(Path(args.external_sources)):
+        try:
+            prepare_external_source(source)
+        except (UnusableGTFS, GTFSArchiveError, zipfile.BadZipFile, URLError,
+                HTTPException, TimeoutError, ConnectionError, FileNotFoundError, UnicodeDecodeError) as error:
+            if not validation_enabled() or source_classification(source) != "optional":
+                raise
+            source_id = str(source["id"])
+            reason = str(error) if isinstance(error, (UnusableGTFS, GTFSArchiveError)) else safe_error_reason(error)
+            result["external"][source_id] = {
+                "status": SKIPPED_UNAVAILABLE, "classification": "optional", "reason": reason[:400],
+            }
+            if args.release_root:
+                # The persistent failure report reads this record before candidate cleanup.
+                outages = {key: entry for key, entry in result["external"].items()
+                           if entry.get("status") == SKIPPED_UNAVAILABLE}
+                # Every outage is also logged and retained in the complete artifact manifest.
+                report_limit = 12
+                atomic_json(args.release_root / ".gtfs-unavailable.json", {
+                    "total": len(outages),
+                    "sources": {key: entry | {"reason": entry["reason"][:160]}
+                                for key, entry in list(outages.items())[-report_limit:]},
+                })
+            print(f"[GTFSCache] source={source_id} status={SKIPPED_UNAVAILABLE} reason={reason[:400]}", flush=True)
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

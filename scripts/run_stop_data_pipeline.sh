@@ -51,12 +51,7 @@ REUSED_STOP_DATA_METADATA_SHA256=""
 cleanup_failed_no_activate() {
   local status="$?"
   if [[ "$status" -ne 0 && -n "${DIAGNOSTICS_ROOT:-}" && -n "${RELEASE_DIR:-}" ]]; then
-    diagnostics_set_stage "$DIAGNOSTICS_CURRENT_STAGE"
-    if ! python3 -B "$REPO/scripts/gtfs_failure_report.py" \
-      "$DIAGNOSTICS_ROOT/failures" "$RELEASE_DIR" "$DATA_ROOT" "$REPO" \
-      "$DIAGNOSTICS_CURRENT_STAGE" "$status" "$DIAGNOSTICS_STAGE_TIMES"; then
-      echo "[Nightly] stage=failure-report status=FAIL" >&2
-    fi
+    write_pipeline_gtfs_report "$status"
   fi
   if [[ "$status" -ne 0 && "$RUN_MODE" == "normal" && "${RELEASE_DIR_PREEXISTED:-1}" == "0" && "${INCREMENTAL_RELEASE_DIR_PREEXISTED:-1}" == "0" && -n "${RELEASE_DIR:-}" ]]; then
     if [[ ( -n "${INCREMENTAL_RELEASE_DIR:-}" && -f "$INCREMENTAL_RELEASE_DIR/release.json" ) || ( "$NO_ACTIVATE" != "1" && -f "$RELEASE_DIR/release-state.json" ) ]]; then
@@ -449,6 +444,16 @@ diagnostics_set_stage() {
   DIAGNOSTICS_STAGE_TIMES+=" $DIAGNOSTICS_CURRENT_STAGE=$((SECONDS - DIAGNOSTICS_STAGE_STARTED))"
   DIAGNOSTICS_STAGE_STARTED=$SECONDS
   DIAGNOSTICS_CURRENT_STAGE="$1"
+}
+
+write_pipeline_gtfs_report() {
+  local status="$1"
+  diagnostics_set_stage "$DIAGNOSTICS_CURRENT_STAGE"
+  if ! python3 -B "$REPO/scripts/gtfs_failure_report.py" \
+    "$DIAGNOSTICS_ROOT/failures" "$RELEASE_DIR" "$DATA_ROOT" "$REPO" \
+    "$DIAGNOSTICS_CURRENT_STAGE" "$status" "$DIAGNOSTICS_STAGE_TIMES"; then
+    echo "[Nightly] stage=gtfs-report status=FAIL" >&2
+  fi
 }
 
 diagnostics_refresh_fingerprint() {
@@ -1809,6 +1814,7 @@ PREPARE_ARGS+=(--output "$ARTIFACTS_JSON")
 PREPARE_ARGS+=(--release-root "$RELEASE_DIR")
 log_disk_state "raw-download"
 run_disk_guarded python3 "$REPO/scripts/prepare_gtfs_artifacts.py" "${PREPARE_ARGS[@]}"
+export HALTEWECKER_PREPARED_GTFS_MANIFEST="$ARTIFACTS_JSON"
 VBB_INPUT_URL="${VBB_GTFS_URL:-https://unternehmen.vbb.de/fileadmin/user_upload/VBB/Dokumente/API-Datensaetze/gtfs-mastscharf/GTFS.zip}"
 RNV_INPUT_URL="${RNV_GTFS_URL:-https://gtfs-sandbox-dds.rnv-online.de/latest/gtfs.zip}"
 log_disk_state "raw-extract"
@@ -2026,7 +2032,7 @@ manifest_city_ids = {
     if isinstance(city, dict) and city.get("id")
 }
 sys.path.insert(0, str(repository_root / "scripts"))
-from release_integrity import validate_candidate_sources
+from release_integrity import unavailable_sources, validate_candidate_sources
 from release_integrity import (
     validate_previous_release_sources,
 )
@@ -2037,32 +2043,7 @@ try:
     )
 except ValueError as error:
     raise SystemExit(str(error)) from error
-for source in registry:
-    source_id = str(source["id"])
-    classification = str(source.get("classification", "required"))
-    active = classification == "required"
-    if classification == "conditional":
-        activation_env = str(source.get("activationEnv", ""))
-        active = bool(
-            activation_env and __import__("os").environ.get(activation_env, "").strip()
-        )
-    entry = candidate_external.get(source_id)
-    if active and (not isinstance(entry, dict) or not entry.get("path")):
-        raise SystemExit(f"Expected external source is missing from candidate: {source_id}")
-    if source.get("importIntoStaticDepartures") is True:
-        if not isinstance(entry, dict) or not entry.get("path"):
-            raise SystemExit(f"Static-enabled source is missing from import plan: {source_id}")
-    if source_id == "511-bay-area":
-        city_file = repository_root / str(source["cities"])
-        expected_cities = {
-            str(city["id"])
-            for city in json.loads(city_file.read_text(encoding="utf-8"))
-        }
-        missing = sorted(expected_cities - manifest_city_ids)
-        if missing:
-            raise SystemExit(
-                "511 candidate city coverage is incomplete: " + ", ".join(missing)
-            )
+skipped_sources = unavailable_sources(registry, candidate_external)
 
 supplemental = {}
 custom_path = candidate_root / "custom-gtfs-artifacts.json"
@@ -2106,6 +2087,8 @@ if austria_path.is_file():
 input_path = candidate_root / "stop-data" / "provenance" / "input-artifacts.json"
 if input_path.is_file():
     inputs = json.loads(input_path.read_text(encoding="utf-8"))
+    if unavailable_sources(registry, inputs.get("skipped", {})) != skipped_sources:
+        raise SystemExit("stop-data outage provenance differs from candidate artifacts")
     for source_id, entry in (inputs.get("sources") or {}).items():
         if (
             not isinstance(entry, dict)
@@ -2158,7 +2141,7 @@ if old_artifacts_path.is_file():
         validate_previous_release_sources(
             old_primary_ids | old_external_ids,
             set(source_artifacts),
-            allowlisted=retired_external_ids,
+            allowlisted=retired_external_ids | skipped_sources.keys(),
         )
     except ValueError as error:
         raise SystemExit(str(error)) from error
@@ -2169,6 +2152,8 @@ if old_artifacts_path.is_file():
             flush=True,
         )
 if reuse_stop_data:
+    if manifest.get("skippedSources", {}) != skipped_sources:
+        raise SystemExit("reused stop-data source availability differs from candidate artifacts")
     if manifest.get("sourceArtifacts") != source_artifacts:
         raise SystemExit("reused stop-data source provenance differs from candidate artifacts")
     if not isinstance(manifest.get("inputProvenance"), dict):
@@ -2176,6 +2161,7 @@ if reuse_stop_data:
 else:
     manifest["sourceArtifacts"] = source_artifacts
     manifest["inputProvenance"] = supplemental
+    manifest["skippedSources"] = skipped_sources
     manifest_path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -2187,6 +2173,7 @@ metadata_path.write_text(
             "stopManifestVersion": manifest.get("version"),
             "sourceArtifacts": source_artifacts,
             "inputProvenance": supplemental,
+            "skippedSources": skipped_sources,
         },
         indent=2,
     ),
@@ -2716,8 +2703,13 @@ if ! remove_persistent_rollback_links; then
   exit 1
 fi
 persist_release_stage "commit"
-if [[ -f "$RELEASE_DIR/.gtfs-failure-event.json" ]]; then
-  unlink -- "$RELEASE_DIR/.gtfs-failure-event.json"
+if [[ -f "$RELEASE_DIR/.gtfs-unavailable.json" ]]; then
+  write_pipeline_gtfs_report 0
 fi
+for report_scratch in .gtfs-failure-event.json .gtfs-unavailable.json; do
+  if [[ -f "$RELEASE_DIR/$report_scratch" ]]; then
+    unlink -- "$RELEASE_DIR/$report_scratch"
+  fi
+done
 echo "[StopData] release=$RELEASE_ID stage=commit duration=$(elapsed_seconds "$COMMIT_STARTED")"
 echo "[StopData] release=$RELEASE_ID total duration=$(elapsed_seconds "$TOTAL_STARTED")"

@@ -165,16 +165,13 @@ def _copy_http_body(response: object, output: object, headers: Mapping[str, str]
 
     encodings = [item.strip().casefold() for item in content_encoding.split(",") if item.strip()]
     if encodings != ["gzip"]:
-        raise ValueError(
-            "Unsupported HTTP Content-Encoding for GTFS artifact: "
-            f"{content_encoding}"
-        )
+        raise GTFSArchiveError("Unsupported HTTP Content-Encoding for GTFS artifact")
 
     try:
         with gzip.GzipFile(fileobj=response, mode="rb") as decoded:
             shutil.copyfileobj(decoded, output)
-    except (EOFError, OSError, zlib.error) as error:
-        raise ValueError("Invalid gzip HTTP Content-Encoding for GTFS artifact") from error
+    except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+        raise GTFSArchiveError("Invalid gzip HTTP Content-Encoding for GTFS artifact") from error
 
 
 def validate_gtfs_archive(
@@ -184,7 +181,10 @@ def validate_gtfs_archive(
     if not path.is_file() or path.stat().st_size == 0:
         raise GTFSArchiveError("GTFS artifact is missing or empty")
     with zipfile.ZipFile(path) as archive:
-        bad_member = archive.testzip()
+        try:
+            bad_member = archive.testzip()
+        except (zlib.error, NotImplementedError, RuntimeError) as error:
+            raise GTFSArchiveError("GTFS artifact cannot decode a ZIP member") from error
         if bad_member is not None:
             raise GTFSArchiveError("GTFS artifact has a corrupt ZIP member")
         names = set(archive.namelist())
@@ -528,7 +528,7 @@ class GTFSArtifactCache:
         artifact, state_path, lock_path = self._paths(source_id)
         if not lock_path.is_file():
             record_source_failure(source_id, reason=reason, fallback="unavailable")
-            raise ValueError("no previously validated GTFS cache")
+            raise UnusableGTFS("no previously validated GTFS cache")
         with lock_path.open("r") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             state = self._read_state(state_path)
@@ -546,7 +546,7 @@ class GTFSArtifactCache:
                 fallback="preserved-stale" if valid else "unavailable", coverage=coverage,
             )
             if not valid:
-                raise ValueError("previous GTFS cache is missing or unusable")
+                raise UnusableGTFS("previous GTFS cache is missing or unusable")
             return ArtifactResult(source_id, artifact, "preserved-stale", reason, state)
 
     def resolve(

@@ -10,10 +10,37 @@ import zipfile
 from pathlib import Path
 from typing import Iterable, Mapping
 
-from artifact_provenance import artifact_provenance
+try:
+    from .artifact_provenance import artifact_provenance
+except ImportError:
+    from artifact_provenance import artifact_provenance
 
 
 VALID_CLASSIFICATIONS = {"required", "optional", "conditional"}
+
+
+SKIPPED_UNAVAILABLE = "skipped-unavailable"
+
+
+def unavailable_sources(
+    registry: Iterable[Mapping[str, object]],
+    entries: Mapping[str, object],
+) -> dict[str, dict[str, str]]:
+    """Accept an explicit outage only for an optional provider in the registry."""
+    configured = {str(source["id"]): source for source in registry}
+    skipped = {}
+    for source_id, entry in entries.items():
+        if not isinstance(entry, Mapping) or entry.get("status") != SKIPPED_UNAVAILABLE:
+            continue
+        source = configured.get(source_id)
+        reason = entry.get("reason")
+        if (source is None or _classification(source) != "optional"
+                or entry.get("classification") != "optional"
+                or not isinstance(reason, str) or not reason.strip() or len(reason) > 400
+                or any(key in entry for key in ("path", "sha256", "size"))):
+            raise ValueError(f"Invalid unavailable-source evidence: {source_id}")
+        skipped[source_id] = {"status": SKIPPED_UNAVAILABLE, "classification": "optional", "reason": reason}
+    return skipped
 
 
 def _classification(source: Mapping[str, object]) -> str:
@@ -71,6 +98,8 @@ def validate_candidate_sources(
     environ: Mapping[str, str] | None = None,
 ) -> None:
     environment = environ if environ is not None else os.environ
+    registry = tuple(registry)
+    skipped = unavailable_sources(registry, candidate_external)
     seen: set[str] = set()
     for source in registry:
         source_id = str(source.get("id", ""))
@@ -79,6 +108,8 @@ def validate_candidate_sources(
         if source_id in seen:
             raise ValueError(f"Duplicate external GTFS source id: {source_id}")
         seen.add(source_id)
+        if source_id in skipped:
+            continue
         entry = candidate_external.get(source_id)
         has_path = isinstance(entry, Mapping) and bool(entry.get("path"))
         if _is_active(source, environment) and not has_path:

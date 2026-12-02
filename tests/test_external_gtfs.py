@@ -706,7 +706,12 @@ class ExternalGTFSRegistryTests(unittest.TestCase):
         self.assertIn("poland-gdansk", sources)
         self.assertIn("poland-gdansk", legacy_sources)
         gdansk_source = sources["poland-gdansk"]
-        self.assertEqual(gdansk_source["classification"], "required")
+        polish_sources = {key: value for key, value in sources.items() if key.startswith("poland-")}
+        self.assertEqual(set(polish_sources), set(legacy_sources))
+        for source_id, source in polish_sources.items():
+            with self.subTest(source_id=source_id):
+                self.assertEqual(source["classification"], "optional")
+                self.assertEqual(legacy_sources[source_id]["classification"], "optional")
         self.assertIs(gdansk_source["importIntoStaticDepartures"], True)
         self.assertTrue(gdansk_source["url"])
         self.assertEqual(

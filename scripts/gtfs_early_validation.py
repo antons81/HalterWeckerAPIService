@@ -4,6 +4,7 @@ Created by Anton on 2026-12-02.
 """
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -17,9 +18,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 try:
-    from .gtfs_csv import normalized_dict_reader
+    from .gtfs_csv import GTFSHeaderError, normalized_dict_reader
 except ImportError:
-    from gtfs_csv import normalized_dict_reader
+    from gtfs_csv import GTFSHeaderError, normalized_dict_reader
 
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -45,11 +46,14 @@ def _table(archive, name, columns, *, optional=False):
         raise UnusableGTFS(f"missing table {name}")
     with ExitStack() as stack:
         raw = stack.enter_context((archive / name).open("rb") if isinstance(archive, Path) else archive.open(name))
-        reader = normalized_dict_reader(stack.enter_context(io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")))
-        missing = set(columns) - set(reader.fieldnames)
-        if missing:
-            raise UnusableGTFS(f"{name} missing columns: {', '.join(sorted(missing))}")
-        yield reader
+        try:
+            reader = normalized_dict_reader(stack.enter_context(io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")))
+            missing = set(columns) - set(reader.fieldnames)
+            if missing:
+                raise UnusableGTFS(f"{name} missing columns: {', '.join(sorted(missing))}")
+            yield reader
+        except (csv.Error, GTFSHeaderError, UnicodeDecodeError) as error:
+            raise UnusableGTFS(f"{name} contains invalid CSV") from error
 
 
 def _value(row, key):

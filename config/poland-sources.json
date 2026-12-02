@@ -1,7 +1,7 @@
 [
   {
     "id": "poland-warsaw",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://mkuran.pl/gtfs/warsaw.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -28,7 +28,7 @@
   },
   {
     "id": "poland-wkd",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://mkuran.pl/gtfs/wkd.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -54,7 +54,7 @@
   },
   {
     "id": "poland-krakow-a",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://gtfs.ztp.krakow.pl/GTFS_KRK_A.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -78,7 +78,7 @@
   },
   {
     "id": "poland-krakow-m",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://gtfs.ztp.krakow.pl/GTFS_KRK_M.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -102,7 +102,7 @@
   },
   {
     "id": "poland-krakow-t",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://gtfs.ztp.krakow.pl/GTFS_KRK_T.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -126,7 +126,7 @@
   },
   {
     "id": "poland-poznan",
-    "classification": "required",
+    "classification": "optional",
     "departurePackageDays": 15,
     "url": "https://www.ztm.poznan.pl/pl/dla-deweloperow/getGTFSFile",
     "cities": "config/poland-cities.json",
@@ -150,7 +150,7 @@
   },
   {
     "id": "poland-lodz",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://otwarte.miasto.lodz.pl/wp-content/uploads/2025/06/GTFS.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -173,7 +173,7 @@
   },
   {
     "id": "poland-szczecin",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://www.zditm.szczecin.pl/storage/gtfs/gtfs.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -196,7 +196,7 @@
   },
   {
     "id": "poland-gzm",
-    "classification": "required",
+    "classification": "optional",
     "departurePackageDays": 15,
     "url": "https://otwartedane.metropoliagzm.pl/api/3/action/package_show?id=317435cc-0075-4d10-b8ef-6e9b0010e90a",
     "dynamicResource": {"kind": "ckanGTFS", "metadataURL": "https://otwartedane.metropoliagzm.pl/api/3/action/package_show?id=317435cc-0075-4d10-b8ef-6e9b0010e90a", "packageID": "317435cc-0075-4d10-b8ef-6e9b0010e90a"},
@@ -221,7 +221,7 @@
   },
   {
     "id": "poland-gdansk",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://ckan.multimediagdansk.pl/dataset/c24aa637-3619-4dc2-a171-a23eec8f2172/resource/30e783e4-2bec-4a7d-bb22-ee3e3b26ca96/download/gtfsgoogle.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -244,7 +244,7 @@
   },
   {
     "id": "poland-wroclaw",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://open-data.cui.wroclaw.pl/hdb/ft/6/",
     "dynamicResource": {"kind": "wroclawGTFS", "metadataURL": "https://open-data.cui.wroclaw.pl/hdb/ft/6/"},
     "cities": "config/poland-cities.json",
@@ -268,7 +268,7 @@
   },
   {
     "id": "poland-gdynia",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zdiz.gdynia.pl/pt/gtfs.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -291,7 +291,7 @@
   },
   {
   "id": "poland-lublin",
-  "classification": "required",
+  "classification": "optional",
     "url": "https://mkuran.pl/gtfs/lublin.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -314,7 +314,7 @@
 },
   {
   "id": "poland-kielce",
-  "classification": "required",
+  "classification": "optional",
     "url": "https://mkuran.pl/gtfs/kielce.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -336,7 +336,7 @@
 },
   {
     "id": "poland-czestochowa",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/czestochowa/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -364,7 +364,7 @@
   },
   {
   "id": "poland-bialystok",
-  "classification": "required",
+  "classification": "optional",
     "url": "https://komunikacja.bialystok.pl/cms/File/download/gtfs/google_transit.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -386,7 +386,7 @@
 },
   {
     "id": "poland-olsztyn",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/olsztyn/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -414,7 +414,7 @@
   },
   {
     "id": "poland-opole",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/opole/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -442,7 +442,7 @@
   },
   {
   "id": "poland-rzeszow",
-  "classification": "required",
+  "classification": "optional",
   "url": "https://mkuran.pl/gtfs/rzeszow.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -464,7 +464,7 @@
 },
   {
   "id": "poland-torun",
-  "classification": "required",
+  "classification": "optional",
   "url": "https://mkuran.pl/gtfs/torun.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -486,7 +486,7 @@
 },
   {
   "id": "poland-elblag",
-  "classification": "required",
+  "classification": "optional",
     "url": "https://mkuran.pl/gtfs/elblag.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -509,7 +509,7 @@
 },
   {
   "id": "poland-gorzow",
-  "classification": "required",
+  "classification": "optional",
     "url": "https://mkuran.pl/gtfs/gorzow_wlkp.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -532,7 +532,7 @@
 },
   {
     "id": "poland-rybnik",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://cdn.zbiorkom.live/gtfs/rybnik.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -559,7 +559,7 @@
   },
   {
   "id": "poland-radom",
-  "classification": "required",
+  "classification": "optional",
   "url": "https://www.mzdik.pl/GTFS/GTFS.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -586,7 +586,7 @@
 },
   {
     "id": "poland-suwalki",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://cdn.zbiorkom.live/gtfs/suwalki.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -613,7 +613,7 @@
   },
   {
     "id": "poland-przemysl",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://cdn.zbiorkom.live/gtfs/przemysl.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -640,7 +640,7 @@
   },
   {
     "id": "poland-kutno",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://cdn.zbiorkom.live/gtfs/kutno.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -667,7 +667,7 @@
   },
   {
     "id": "poland-legnica",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://cdn.zbiorkom.live/gtfs/legnica.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -694,7 +694,7 @@
   },
   {
   "id": "poland-elk",
-  "classification": "required",
+  "classification": "optional",
   "url": "https://mkuran.pl/gtfs/elk.zip",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -717,7 +717,7 @@
 },
   {
     "id": "poland-kalisz",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/kalisz/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -745,7 +745,7 @@
   },
   {
     "id": "poland-konin",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/konin/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -773,7 +773,7 @@
   },
   {
     "id": "poland-koszalin",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/koszalin/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -801,7 +801,7 @@
   },
   {
     "id": "poland-krosno",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/krosno/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -829,7 +829,7 @@
   },
   {
     "id": "poland-pila",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/pila/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -857,7 +857,7 @@
   },
   {
     "id": "poland-siedlce",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/siedlce/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -885,7 +885,7 @@
   },
   {
     "id": "poland-starachowice",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/starachowice/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -913,7 +913,7 @@
   },
   {
     "id": "poland-tarnow",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/tarnow/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -941,7 +941,7 @@
   },
   {
     "id": "poland-walbrzych",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/walbrzych/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -969,7 +969,7 @@
   },
   {
   "id": "poland-swinoujscie",
-  "classification": "required",
+  "classification": "optional",
   "url": "https://api.zbiorkom.live/api6-open/swinoujscie/gtfs/default",
   "cities": "config/poland-cities.json",
   "timezone": "Europe/Warsaw",
@@ -997,7 +997,7 @@
 },
   {
     "id": "poland-mielec",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/mielec/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -1025,7 +1025,7 @@
   },
   {
     "id": "poland-oswiecim",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/oswiecim/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -1053,7 +1053,7 @@
   },
   {
     "id": "poland-bydgoszcz",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://mkuran.pl/gtfs/bydgoszcz.zip",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -1078,7 +1078,7 @@
   },
   {
     "id": "poland-kolobrzeg",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/kolobrzeg/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -1107,7 +1107,7 @@
   },
   {
     "id": "poland-sanok",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/sanok/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
@@ -1131,7 +1131,7 @@
   },
   {
     "id": "poland-leszno",
-    "classification": "required",
+    "classification": "optional",
     "url": "https://api.zbiorkom.live/api6-open/leszno/gtfs/default",
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",

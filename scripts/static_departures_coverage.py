@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from scripts.artifact_provenance import artifact_provenance
 from scripts.build_stop_packages import nl_city_ids
 from scripts.external_gtfs import load_external_cities, load_external_gtfs_sources
+from scripts.release_integrity import unavailable_sources
 from scripts.static_departures_fallback import FALLBACK_PROFILE, excluded_fallback_providers
 from services.static_departures_runtime import load_release_manifest
 from services.gtfs_board_window import service_day_epoch
@@ -224,11 +225,16 @@ def validate_city_coverage(
             fallback_start <= today and fallback_end >= today + timedelta(days=1)
         ):
             raise CityCoverageError("fallback schedule does not cover today and tomorrow")
+        registry = load_external_gtfs_sources(repository / "config/external-gtfs-sources.json")
+        skipped = unavailable_sources(registry, stop_manifest.get("skippedSources", {}))
+        excluded.update(skipped)
         required_modes = {(str(source["id"]), str(city["id"]))
-                          for source in load_external_gtfs_sources(repository / "config/external-gtfs-sources.json")
+                          for source in registry
                           if source.get("importIntoStaticDepartures") is True and str(source["id"]) not in excluded
                           for city in load_external_cities(source, repository) if str(city["id"]) in cities}
         actual_modes = {(str(row[0]), str(row[1])) for row in legacy.execute("SELECT provider_id,city_id FROM provider_city_modes")}
+        if any(provider in skipped for provider, _city in actual_modes):
+            raise CityCoverageError("fallback database contains mappings for unavailable providers")
         if not required_modes <= actual_modes:
             raise CityCoverageError("fallback database lost configured city/provider mappings: " + repr(sorted(required_modes - actual_modes)))
         for city, entry in sorted(cities.items()):
@@ -371,7 +377,11 @@ def validate_city_coverage(
             smoke_checks.extend({"cityID": city, "stopID": stop, "hasSchedule": expected}
                                 for stop, expected in smoke_expected.items())
             checks.append({"cityID": city, "stopID": probe or sorted(ids)[0], "hasSchedule": bool(probe) and require_current_schedules, "timezone": timezone, "backend": "shard" if shard else ("sqlite" if full_database_candidate else "fallback"), "from": today.isoformat() + "T00:00:00", "to": end + "T23:59:59"})
-    return {"status": "PASS", "releaseID": payload["releaseID"], "supportedCities": len(cities), "apiCities": len(checks), "packageCities": package_count, "scheduleFreshnessRequired": require_current_schedules, "databaseMode": "full-sqlite" if full_database_candidate else "hybrid-fallback", "checks": checks, "packageChecks": package_checks, "smokeChecks": smoke_checks, "fallbackDatabaseVersion": metadata["databaseVersion"], "fallbackSHA256": digest}
+    cities_with_unavailable_providers = {
+        str(city["id"]) for source in registry if str(source["id"]) in skipped
+        for city in load_external_cities(source, repository)
+    }
+    return {"status": "PASS", "releaseID": payload["releaseID"], "supportedCities": len(cities), "citiesWithUnavailableProviders": sorted(cities_with_unavailable_providers), "apiCities": len(checks), "packageCities": package_count, "scheduleFreshnessRequired": require_current_schedules, "databaseMode": "full-sqlite" if full_database_candidate else "hybrid-fallback", "checks": checks, "packageChecks": package_checks, "smokeChecks": smoke_checks, "fallbackDatabaseVersion": metadata["databaseVersion"], "fallbackSHA256": digest}
 
 
 def require_preserved_schedules(candidate: dict, rollback: dict) -> None:
