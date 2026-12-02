@@ -21,6 +21,7 @@ from datetime import date
 from pathlib import Path
 
 from austrian_sources import DEFAULT_REGISTRY, load_austrian_sources
+from gtfs_early_validation import UnusableGTFS, make_validator, validation_enabled
 from gtfs_source_cache import DEFAULT_CACHE_ROOT, ArtifactResult, GTFSArtifactCache, validate_gtfs_archive
 from artifact_provenance import artifact_provenance, immutable_file_path
 from prepare_gtfs_artifacts import gtfs_calendar_horizon, source_calendar_local_date
@@ -178,6 +179,16 @@ def require_vor_service(path: Path, service_date: date) -> None:
     raise NoCurrentVORService(missing_service)
 
 
+def timetable_validator(source, *, days=7):
+    from external_gtfs import matching_external_cities
+
+    registry = Path(__file__).resolve().parents[1] / "config" / "cities.json"
+    cities = tuple(city for city in json.loads(registry.read_text())
+                   if city.get("packageMode") == "austrian" and city["id"] in source.get("cities", []))
+    return make_validator(f"austria:{source['id']}", timezone_name="Europe/Vienna", days=days,
+                          cities=cities, find_cities=matching_external_cities)
+
+
 def version_metadata(source: dict[str, object], year: int, version: dict[str, object]) -> dict[str, object]:
     """Read MVO's nested file descriptor while supporting older catalog responses."""
     data_version = version.get("dataSetVersion")
@@ -217,6 +228,8 @@ def download_vor_source(
     # MVO can omit the still-valid timetable year from both catalog lists.
     years = list(dict.fromkeys([today.year, today.year + 1, today.year - 1, *sorted(versions, reverse=True)]))
     unavailable = None
+    validator = (timetable_validator(source, days=1)
+                 if validation_enabled() else lambda path: require_vor_service(path, today))
     for year in years:
         metadata = version_metadata(source, year, versions.get(year, {}))
         previous = (cache.state(str(source["id"])) or {}).get("sourceVersion")
@@ -230,9 +243,9 @@ def download_vor_source(
                 headers={"Authorization": f"Bearer {token_value}", "Accept": "application/zip"},
                 source_version=metadata, allow_stale=True, force_download=force_download,
                 minimum_size=int(metadata["size"]) if metadata["size"] is not None else None,
-                validator=lambda path: require_vor_service(path, today),
+                validator=validator,
             )
-        except NoCurrentVORService:
+        except (NoCurrentVORService, UnusableGTFS):
             continue
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
             if isinstance(error, urllib.error.HTTPError) and error.code == 404:
@@ -245,7 +258,8 @@ def download_vor_source(
         actual = (result.state or {}).get("sourceVersion") or metadata
         if result.status == "preserved-stale" and int(actual["year"]) != year:
             continue
-        require_vor_service(result.path, today)
+        if not validation_enabled():
+            require_vor_service(result.path, today)
         return publish_source_artifact(source, result, target_dir, int(actual["year"]),
                                        str(actual["originalName"]), gtfs_calendar_horizon(result.path))
     if unavailable is not None:
@@ -280,6 +294,8 @@ def download_source(
         seed_path=target,
         minimum_size=int(expected_size) if expected_size is not None else None,
     )
+    if validation_enabled():
+        cache_arguments["validator"] = timetable_validator(source)
     result = cache.resolve(
         str(source["id"]),
         url,
@@ -299,6 +315,12 @@ def download_source(
             horizon_text = horizon.isoformat() if horizon else "no active service dates"
             print(f"[GTFSCache] source=austria:{source['id']} stage=calendar status=WARN "
                   f"serviceThrough={horizon_text} today={today}", flush=True)
+    if validation_enabled() and result.status == "preserved-stale":
+        actual_version = (result.state or {}).get("sourceVersion")
+        if not isinstance(actual_version, dict) or actual_version.get("datasetId") != source["datasetId"]:
+            raise ValueError(f"Austrian fallback has no matching dataset provenance for {source['id']}")
+        year = int(actual_version["year"])
+        original_name = str(actual_version["originalName"])
     return publish_source_artifact(source, result, target_dir, year, original_name, horizon)
 
 
@@ -358,14 +380,16 @@ def preserve_cached_sources(
             if year <= 0:
                 raise ValueError("invalid cached dataset year")
             path = cache.root / source_id / "current.zip"
-            digest, size = validate_gtfs_archive(path)
+            validator = (timetable_validator(source, days=1 if source_id == "vor" else 7)
+                         if validation_enabled() else None)
+            digest, size = validate_gtfs_archive(path, validator=validator)
             if digest != state.get("sha256") or size != state.get("size"):
                 raise ValueError("cached archive SHA-256 or size mismatch")
             immutable = path.with_name(f"{digest}.zip")
             if immutable.exists() and not immutable.samefile(path):
                 if validate_gtfs_archive(immutable) != (digest, size):
                     raise ValueError("immutable cached archive does not match current archive")
-            if source_id == "vor":
+            if source_id == "vor" and not validation_enabled():
                 require_vor_service(path, source_calendar_local_date("Europe/Vienna"))
             horizon = gtfs_calendar_horizon(path)
             result = ArtifactResult(source_id, path, "preserved-stale", reason, state)

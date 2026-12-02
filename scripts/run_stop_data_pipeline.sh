@@ -50,6 +50,14 @@ REUSED_STOP_DATA_METADATA_SHA256=""
 
 cleanup_failed_no_activate() {
   local status="$?"
+  if [[ "$status" -ne 0 && -n "${DIAGNOSTICS_ROOT:-}" && -n "${RELEASE_DIR:-}" ]]; then
+    diagnostics_set_stage "$DIAGNOSTICS_CURRENT_STAGE"
+    if ! python3 -B "$REPO/scripts/gtfs_failure_report.py" \
+      "$DIAGNOSTICS_ROOT/failures" "$RELEASE_DIR" "$DATA_ROOT" "$REPO" \
+      "$DIAGNOSTICS_CURRENT_STAGE" "$status" "$DIAGNOSTICS_STAGE_TIMES"; then
+      echo "[Nightly] stage=failure-report status=FAIL" >&2
+    fi
+  fi
   if [[ "$status" -ne 0 && "$RUN_MODE" == "normal" && "${RELEASE_DIR_PREEXISTED:-1}" == "0" && "${INCREMENTAL_RELEASE_DIR_PREEXISTED:-1}" == "0" && -n "${RELEASE_DIR:-}" ]]; then
     if [[ ( -n "${INCREMENTAL_RELEASE_DIR:-}" && -f "$INCREMENTAL_RELEASE_DIR/release.json" ) || ( "$NO_ACTIVATE" != "1" && -f "$RELEASE_DIR/release-state.json" ) ]]; then
       # A published candidate can reference this generation's stop-data and
@@ -411,6 +419,8 @@ DIAGNOSTICS_REPORT="$DIAGNOSTICS_ROOT/$DIAGNOSTICS_RUN_ID.report"
 DIAGNOSTICS_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 DIAGNOSTICS_SIGNAL=""
 DIAGNOSTICS_CURRENT_STAGE="initialization"
+DIAGNOSTICS_STAGE_STARTED=$SECONDS
+DIAGNOSTICS_STAGE_TIMES=""
 DIAGNOSTICS_CLEANUP_ACTIONS="none"
 DIAGNOSTICS_BUILD_FINGERPRINT=""
 DIAGNOSTICS_FINGERPRINT_VERSION="unknown"
@@ -436,6 +446,8 @@ if [[ "$NO_ACTIVATE" == "1" ]]; then
 fi
 
 diagnostics_set_stage() {
+  DIAGNOSTICS_STAGE_TIMES+=" $DIAGNOSTICS_CURRENT_STAGE=$((SECONDS - DIAGNOSTICS_STAGE_STARTED))"
+  DIAGNOSTICS_STAGE_STARTED=$SECONDS
   DIAGNOSTICS_CURRENT_STAGE="$1"
 }
 
@@ -502,7 +514,7 @@ diagnostics_write_report() {
   } > "$DIAGNOSTICS_REPORT"
 }
 
-if [[ "$NO_ACTIVATE" == "1" || "$RUN_MODE" == "normal" ]]; then
+if [[ "$NO_ACTIVATE" == "1" || "$RUN_MODE" == "normal" || "$RUN_MODE" == "resume" ]]; then
   trap cleanup_failed_no_activate EXIT
   trap 'DIAGNOSTICS_SIGNAL=SIGINT; exit 130' INT
   trap 'DIAGNOSTICS_SIGNAL=SIGTERM; exit 143' TERM
@@ -741,6 +753,7 @@ persist_release_stage() {
     --build-fingerprint "$BUILD_FINGERPRINT")
   if [[ "$completed_stage" == "static-departures" && "$UNIFIED_SQLITE_PIPELINE" == "1" &&
         "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" ]]; then
+    diagnostics_set_stage "baseline-bootstrap"
     local reserve="${HALTEWECKER_BUILD_MIN_FREE_GIB:-25}"
     if [[ "$reserve" =~ ^[0-9]+$ ]] && (( 10#$reserve < 25 )); then
       reserve=25
@@ -938,6 +951,7 @@ PY
 }
 
 validate_full_sqlite_candidate() {
+  diagnostics_set_stage "consumer-preflight"
   validate_incremental_source_freshness || return 1
   local static_image
   local report
@@ -1744,7 +1758,12 @@ forecast_provider_disk() {
 }
 
 run_build_stage() {
-  diagnostics_set_stage "stop-data-build"
+  diagnostics_set_stage "early-gtfs-validation"
+  export HALTEWECKER_GTFS_EARLY_VALIDATION=1
+  export HALTEWECKER_GTFS_VALIDATION_STARTED="$(date +%s)"
+  export HALTEWECKER_GTFS_VALIDATION_WORKSPACE="$RELEASE_DIR"
+  export HALTEWECKER_GTFS_FAILURE_EVENT="$RELEASE_DIR/.gtfs-failure-event.json"
+  export KYIV_OPEN_DATA_CACHE_ROOT="${KYIV_OPEN_DATA_CACHE_ROOT:-$DATA_ROOT/kyiv-open-data-cache}"
   echo "[StopData] release=$RELEASE_ID stage=build started"
 
 if [[ "$FROZEN_COMMON_STOP_DATA" == "1" ]]; then
@@ -1768,11 +1787,16 @@ EXTERNAL_URL_OVERRIDES=()
 if [[ -n "${SWEDEN_GTFS_URL:-}" ]]; then
   EXTERNAL_URL_OVERRIDES+=(--external-gtfs-url "sweden=$SWEDEN_GTFS_URL")
 fi
+local austrian_fallback_url="${AUSTRIAN_GTFS_URL:-}"
+if [[ -f "$RELEASE_DIR/austrian-artifacts.json" ]]; then
+  austrian_fallback_url=""
+fi
 PREPARE_ARGS=(
   --cache-root "$CACHE_ROOT"
   --gtfs-url "$GTFS_URL"
   --swiss-gtfs-url "$SWISS_GTFS_URL"
   --nl-gtfs-url "${NL_GTFS_URL:-}"
+  --austrian-gtfs-url "$austrian_fallback_url"
   --external-sources "$REPO/config/external-gtfs-sources.json"
 )
 if [[ ${#EXTERNAL_URL_OVERRIDES[@]} -gt 0 ]]; then
@@ -1793,6 +1817,11 @@ run_disk_guarded python3 "$REPO/scripts/prepare_custom_gtfs_artifacts.py" \
   --vbb-url "$VBB_INPUT_URL" \
   --rnv-url "$RNV_INPUT_URL" \
   --output "$CUSTOM_ARTIFACTS_JSON"
+python3 -B "$REPO/scripts/gtfs_failure_report.py" checkpoint "$RELEASE_DIR" "$REPO" "$HALTEWECKER_GTFS_VALIDATION_STARTED"
+if [[ -f "$RELEASE_DIR/kyiv-supplemental-stop-catalog.json" ]]; then
+  export HALTEWECKER_PINNED_KYIV_STOP_CATALOG="$RELEASE_DIR/kyiv-supplemental-stop-catalog.json"
+fi
+diagnostics_set_stage "stop-data-build"
 BUILD_FINGERPRINT="$(python3 "$REPO/scripts/build_fingerprint.py" --repository "$REPO")"
 echo "[StopData] release=$RELEASE_ID buildFingerprint=$BUILD_FINGERPRINT"
 
@@ -1809,6 +1838,7 @@ print(sources["germany"]["path"])
 print(sources["swiss"]["path"])
 print(sources.get("netherlands", {}).get("path", ""))
 print(payload.get("nlFailure") or "")
+print(sources.get("austria", {}).get("path", ""))
 for source_id, entry in sorted(payload.get("external", {}).items()):
     if isinstance(entry, dict) and entry.get("path"):
         print(f"external:{source_id}={entry['path']}")
@@ -1818,8 +1848,9 @@ GTFS_URL="${ARTIFACT_VALUES[0]}"
 SWISS_GTFS_URL="${ARTIFACT_VALUES[1]}"
 NL_GTFS_URL="${ARTIFACT_VALUES[2]}"
 NL_SOURCE_FAILED="${ARTIFACT_VALUES[3]}"
+AUSTRIAN_GTFS_URL="${ARTIFACT_VALUES[4]}"
 EXTERNAL_GTFS_ARGS=()
-for value in "${ARTIFACT_VALUES[@]:4}"; do
+for value in "${ARTIFACT_VALUES[@]:5}"; do
   EXTERNAL_GTFS_ARGS+=(--external-gtfs-url "${value#external:}")
 done
 
@@ -2589,6 +2620,7 @@ OLD_RELEASE_TARGET=""
 if [[ -L "$CURRENT_RELEASE" ]]; then
   OLD_RELEASE_TARGET="$(readlink "$CURRENT_RELEASE")"
 fi
+diagnostics_set_stage "handoff-readiness"
 if [[ "$RUN_MODE" == "normal" || "$RESUME_COMPLETED_STAGE" != "handoff-readiness" ]]; then
   if ! prepare_runtime; then
     exit 1
@@ -2628,6 +2660,7 @@ if [[ -z "$OLD_RELEASE_TARGET" && -e "$ROLLBACK/stop-data" ]]; then
   fi
   OLD_RELEASE_TARGET="releases/$LEGACY_RELEASE_ID"
 fi
+diagnostics_set_stage "commit"
 COMMIT_STARTED=$SECONDS
 echo "[StopData] release=$RELEASE_ID stage=commit started"
 if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
@@ -2683,5 +2716,8 @@ if ! remove_persistent_rollback_links; then
   exit 1
 fi
 persist_release_stage "commit"
+if [[ -f "$RELEASE_DIR/.gtfs-failure-event.json" ]]; then
+  unlink -- "$RELEASE_DIR/.gtfs-failure-event.json"
+fi
 echo "[StopData] release=$RELEASE_ID stage=commit duration=$(elapsed_seconds "$COMMIT_STARTED")"
 echo "[StopData] release=$RELEASE_ID total duration=$(elapsed_seconds "$TOTAL_STARTED")"

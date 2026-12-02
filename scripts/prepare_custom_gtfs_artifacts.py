@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from artifact_provenance import artifact_provenance, immutable_file_path
+from gtfs_early_validation import make_validator, validation_enabled
 from gtfs_source_cache import DEFAULT_CACHE_ROOT, GTFSArtifactCache
 
 
@@ -19,8 +20,9 @@ def resolve_source(
     artifact = cache.resolve(
         source_id,
         url,
-        allow_stale=False,
+        allow_stale=validation_enabled(),
         metadata_probe=True,
+        validator=make_validator(source_id, timezone_name="Europe/Berlin") if validation_enabled() else None,
     )
     state = artifact.state or {}
     digest = state.get("sha256")

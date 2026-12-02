@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from functools import partial
 import hashlib
 import io
 import json
@@ -23,6 +24,9 @@ from external_gtfs import (
     configured_external_url,
     external_gtfs_resilience_policy,
     load_external_gtfs_sources,
+    load_external_cities,
+    load_kyiv_supplemental_catalog,
+    matching_external_cities,
     parse_external_gtfs_url_args,
     source_classification,
     validate_kyiv_gtfs_archive,
@@ -38,6 +42,9 @@ from ireland_artifact_snapshot import (
     capture_ireland_archive_snapshot,
     capture_ireland_snapshot,
 )
+from gtfs_early_validation import make_validator, validation_enabled
+from gtfs_failure_report import record_source_failure
+from kyiv_open_data import KyivResourceCache
 from raw_snapshot import load_raw_snapshot_manifest, validate_raw_snapshot_entry
 
 
@@ -295,6 +302,9 @@ def ensure_source_calendar_for_candidate(
     **kwargs,
 ) -> tuple[ArtifactResult, dict[str, str] | None]:
     """Keep valid source data when its calendar is expired or has no active dates."""
+    if validation_enabled():
+        # The pre-activation validator has already witnessed usable service.
+        return result, None
     if not result.path.is_dir():
         horizon = gtfs_calendar_horizon(result.path)
         today = source_calendar_local_date(timezone_name)
@@ -557,6 +567,7 @@ def main() -> None:
     parser.add_argument("--gtfs-url", required=True)
     parser.add_argument("--swiss-gtfs-url", required=True)
     parser.add_argument("--nl-gtfs-url", default="")
+    parser.add_argument("--austrian-gtfs-url", default="")
     parser.add_argument("--external-sources", default="config/external-gtfs-sources.json")
     parser.add_argument("--external-gtfs-url", action="append", default=[])
     parser.add_argument("--output", required=True)
@@ -575,14 +586,19 @@ def main() -> None:
     cache = GTFSArtifactCache(args.cache_root)
     result: dict[str, object] = {"sources": {}, "external": {}, "nlFailure": None}
 
-    for source_id, url, allow_stale in (
-        ("germany", args.gtfs_url, True),
-        ("swiss", args.swiss_gtfs_url, True),
-    ):
-        artifact = resolve_one(cache, source_id, url, allow_stale=allow_stale)
+    primary_sources = [
+        ("germany", args.gtfs_url, "Europe/Berlin"),
+        ("swiss", args.swiss_gtfs_url, "Europe/Zurich"),
+    ]
+    if args.austrian_gtfs_url.strip():
+        primary_sources.append(("austria", args.austrian_gtfs_url, "Europe/Vienna"))
+    for source_id, url, timezone_name in primary_sources:
+        allow_stale = True
+        validator = make_validator(source_id, timezone_name=timezone_name) if validation_enabled() else None
+        artifact = resolve_one(cache, source_id, url, allow_stale=allow_stale, validator=validator)
         artifact, refresh_status = ensure_source_calendar_for_candidate(
             cache, artifact, source_id=source_id, url=url,
-            timezone_name={"germany": "Europe/Berlin", "swiss": "Europe/Zurich"}[source_id],
+            timezone_name=timezone_name,
             allow_stale=allow_stale,
         )
         result["sources"][source_id] = _with_source_refresh_status(
@@ -590,7 +606,8 @@ def main() -> None:
         )
 
     if args.nl_gtfs_url.strip():
-        artifact = resolve_one(cache, "netherlands", args.nl_gtfs_url, allow_stale=True)
+        artifact = resolve_one(cache, "netherlands", args.nl_gtfs_url, allow_stale=True,
+                               validator=make_validator("netherlands", timezone_name="Europe/Amsterdam") if validation_enabled() else None)
         artifact, refresh_status = ensure_source_calendar_for_candidate(
             cache, artifact, source_id="netherlands", url=args.nl_gtfs_url,
             timezone_name="Europe/Amsterdam", allow_stale=True,
@@ -608,12 +625,49 @@ def main() -> None:
     for source in load_external_gtfs_sources(Path(args.external_sources)):
         source_id = str(source["id"])
         classification = source_classification(source)
+        timezone_name = str(source.get("timezone") or "Europe/Berlin")
+        resilience_policy = external_gtfs_resilience_policy(source)
+        extra = (validate_kyiv_gtfs_archive if resilience_policy is not None
+                 and bool(resilience_policy["requireDataRows"]) else None)
+        validator = extra
+        if validation_enabled():
+            validator = make_validator(
+                source_id, timezone_name=timezone_name,
+                cities=load_external_cities(source, Path(args.external_sources).resolve().parent.parent),
+                find_cities=partial(matching_external_cities, exclusive=bool(source.get("exclusiveCityPartition"))),
+                agency_id=str(source.get("agencyID") or "").strip(), extra=extra,
+            )
+        supplemental = source.get("supplementalStopCatalog")
+        if validation_enabled() and supplemental is not None:
+            if source_id != KYIV_SOURCE_ID or not args.release_root:
+                raise ValueError(f"No early catalog validation contract for {source_id}")
+            resource_root = os.environ.get("KYIV_OPEN_DATA_CACHE_ROOT")
+            if not resource_root:
+                raise ValueError("Kyiv supplemental catalog cache root is unset")
+            try:
+                payload = load_kyiv_supplemental_catalog(supplemental, cache=KyivResourceCache(Path(resource_root)))
+            except Exception as error:
+                record_source_failure(
+                    f"{source_id}:supplemental-stop-catalog", reason=safe_error_reason(error),
+                    fallback="unavailable",
+                )
+                raise
+            catalog_path = args.release_root / "kyiv-supplemental-stop-catalog.json"
+            # This input is not a report and has its own normal resource size.
+            temporary = catalog_path.with_suffix(".tmp")
+            try:
+                temporary.write_text(json.dumps(payload, ensure_ascii=False))
+                os.replace(temporary, catalog_path)
+            finally:
+                temporary.unlink(missing_ok=True)
         if source_id in raw_snapshot:
             pinned_path, _ = validate_raw_snapshot_entry(
                 source_id,
                 raw_snapshot[source_id],
             )
-            if source.get("buildDepartures") is True and pinned_path.is_file():
+            if validation_enabled():
+                validator(pinned_path)
+            if not validation_enabled() and source.get("buildDepartures") is True and pinned_path.is_file():
                 horizon = gtfs_calendar_horizon(pinned_path)
                 timezone_name = str(source.get("timezone") or "Europe/Berlin")
                 today = source_calendar_local_date(timezone_name)
@@ -683,7 +737,10 @@ def main() -> None:
                 if not component_id or not component_url:
                     raise ValueError(f"GTFS feed bundle {source_id} has a component without ID or URL.")
                 cache_id = f"{source_id}-{component_id}"
-                artifact = resolve_one(cache, cache_id, component_url, allow_stale=True)
+                artifact = resolve_one(
+                    cache, cache_id, component_url, allow_stale=True,
+                    validator=make_validator(cache_id, timezone_name=timezone_name) if validation_enabled() else None,
+                )
                 artifact, refresh_status = ensure_source_calendar_for_candidate(
                     cache, artifact, source_id=cache_id, url=component_url,
                     timezone_name=timezone_name, allow_stale=True,
@@ -700,7 +757,10 @@ def main() -> None:
                 )
             bundle_path = args.release_root / "source-bundles" / f"{source_id}.zip"
             merge_gtfs_feed_bundle([item.path for item in component_results], bundle_path)
-            bundle = artifact_payload(ArtifactResult(source_id, bundle_path, "updated", "merged official GTFS feeds"))
+            if validation_enabled():
+                validator(bundle_path)
+            status = "preserved-stale" if any(item.status == "preserved-stale" for item in component_results) else "updated"
+            bundle = artifact_payload(ArtifactResult(source_id, bundle_path, status, "merged official GTFS feeds"))
             bundle["componentSources"] = component_payloads
             calendar_warnings = [
                 {"componentID": item["componentID"], **item["sourceRefresh"]}
@@ -723,7 +783,7 @@ def main() -> None:
             path = Path(local_path)
             local_kind = validate_local_gtfs_path(source_id, path)
             refresh_status = None
-            if source.get("buildDepartures") is True and local_kind == "file":
+            if not validation_enabled() and source.get("buildDepartures") is True and local_kind == "file":
                 horizon = gtfs_calendar_horizon(path)
                 today = source_calendar_local_date(str(source.get("timezone") or "Europe/Berlin"))
                 if horizon is None:
@@ -751,18 +811,13 @@ def main() -> None:
                         f"status=warning serviceThrough={horizon.isoformat()} "
                         "reason=no-refresh-url"
                     )
-            result["external"][source_id] = _with_source_refresh_status(
-                artifact_payload(
-                    ArtifactResult(
-                        source_id,
-                        path,
-                        "local",
-                        f"local path ({local_kind})",
-                    ),
-                    release_root=args.release_root,
-                ),
-                refresh_status,
+            payload = artifact_payload(
+                ArtifactResult(source_id, path, "local", f"local path ({local_kind})"),
+                release_root=args.release_root,
             )
+            if validation_enabled():
+                validator(Path(payload["path"]))
+            result["external"][source_id] = _with_source_refresh_status(payload, refresh_status)
             print(
                 f"[GTFSCache] source={source_id} stage=resolve "
                 f"status=local path={local_kind}"
@@ -784,14 +839,33 @@ def main() -> None:
             )
             continue
         dynamic_resource = None
+        allow_stale = (bool(resilience_policy["allowStale"]) if resilience_policy is not None
+                       else bool(source.get("allowStale", True)))
         if source_id not in external_urls and isinstance(dynamic_configuration, dict):
-            dynamic_resource = resolve_gtfs_resource(source)
+            try:
+                dynamic_resource = resolve_gtfs_resource(source)
+            except Exception as error:
+                if not validation_enabled() or not allow_stale:
+                    raise
+                artifact = cache.last_known_good(
+                    source_id, validator=validator, reason=f"metadata unavailable ({safe_error_reason(error)})",
+                )
+                result["external"][source_id] = artifact_payload(artifact, release_root=args.release_root)
+                print(f"[GTFSCache] source={source_id} stage=resolve status=preserved-stale reason=metadata unavailable")
+                continue
         request_url = dynamic_resource.url if dynamic_resource is not None else url
         try:
             request_url, headers = authenticated_external_request(
                 source_id, request_url, environ=os.environ
             )
         except ValueError:
+            if validation_enabled() and allow_stale:
+                artifact = cache.last_known_good(
+                    source_id, validator=validator, reason="authentication unavailable",
+                )
+                result["external"][source_id] = artifact_payload(artifact, release_root=args.release_root)
+                print(f"[GTFSCache] source={source_id} stage=resolve status=preserved-stale reason=authentication unavailable")
+                continue
             if classification == "required" or not bool(source.get("allowStale", True)):
                 raise
             cached_path = Path(args.cache_root) / source_id / "current.zip"
@@ -800,6 +874,7 @@ def main() -> None:
                 str(cached_path),
                 allow_stale=True,
                 metadata_probe=False,
+                validator=validator,
             )
             if source.get("buildDepartures") is True and artifact.path.is_file():
                 artifact, refresh_status = ensure_source_calendar_for_candidate(
@@ -822,7 +897,6 @@ def main() -> None:
             )
             continue
         preflight = str(source.get("preflight", "head"))
-        resilience_policy = external_gtfs_resilience_policy(source)
         seed_path = None
         seed_state = None
         if source_id == KYIV_SOURCE_ID:
@@ -832,11 +906,7 @@ def main() -> None:
             source_id,
             request_url,
             headers=headers,
-            allow_stale=(
-                bool(resilience_policy["allowStale"])
-                if resilience_policy is not None
-                else bool(source.get("allowStale", True))
-            ),
+            allow_stale=allow_stale,
             state_url=url,
             source_version=(
                 {"dynamicVersion": dynamic_resource.version}
@@ -853,12 +923,7 @@ def main() -> None:
                 if resilience_policy is not None
                 else 1
             ),
-            validator=(
-                validate_kyiv_gtfs_archive
-                if resilience_policy is not None
-                and bool(resilience_policy["requireDataRows"])
-                else None
-            ),
+            validator=validator,
             seed_path=seed_path,
             seed_state=seed_state,
         )
@@ -875,10 +940,7 @@ def main() -> None:
                                 else preflight == "head"),
                 retry_attempts=(int(resilience_policy["retryAttempts"])
                                 if resilience_policy is not None else 1),
-                validator=(validate_kyiv_gtfs_archive
-                           if resilience_policy is not None
-                           and bool(resilience_policy["requireDataRows"])
-                           else None),
+                validator=validator,
             )
         else:
             refresh_status = None

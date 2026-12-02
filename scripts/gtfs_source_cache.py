@@ -25,6 +25,14 @@ from typing import Callable, Mapping
 from urllib.parse import urlsplit
 
 
+try:
+    from .gtfs_early_validation import UnusableGTFS, validation_enabled
+    from .gtfs_failure_report import record_source_failure
+except ImportError:
+    from gtfs_early_validation import UnusableGTFS, validation_enabled
+    from gtfs_failure_report import record_source_failure
+
+
 def default_cache_root(environ: Mapping[str, str] | None = None) -> Path:
     values = os.environ if environ is None else environ
     override = values.get("GTFS_CACHE_ROOT")
@@ -130,7 +138,13 @@ def _is_transient_error(error: BaseException) -> bool:
     return isinstance(error, OSError) and getattr(error, "errno", None) in TRANSIENT_ERRNOS
 
 
+class GTFSArchiveError(ValueError):
+    """The downloaded archive is missing a required ZIP or table property."""
+
+
 def _error_summary(error: BaseException) -> str:
+    if isinstance(error, (GTFSArchiveError, UnusableGTFS)):
+        return str(error)
     if isinstance(error, urllib.error.HTTPError):
         return f"HTTP {error.code}"
     if isinstance(error, urllib.error.URLError):
@@ -168,20 +182,20 @@ def validate_gtfs_archive(
     validator: Callable[[Path], None] | None = None,
 ) -> tuple[str, int]:
     if not path.is_file() or path.stat().st_size == 0:
-        raise ValueError(f"GTFS artifact is missing or empty: {path}")
+        raise GTFSArchiveError("GTFS artifact is missing or empty")
     with zipfile.ZipFile(path) as archive:
         bad_member = archive.testzip()
         if bad_member is not None:
-            raise ValueError(f"GTFS artifact has invalid ZIP member: {bad_member}")
+            raise GTFSArchiveError("GTFS artifact has a corrupt ZIP member")
         names = set(archive.namelist())
         missing = REQUIRED_GTFS_FILES - names
         if missing:
-            raise ValueError(
+            raise GTFSArchiveError(
                 f"GTFS artifact is missing required files: {', '.join(sorted(missing))}"
             )
         for name in REQUIRED_GTFS_FILES:
             if archive.getinfo(name).file_size == 0:
-                raise ValueError(f"GTFS artifact contains empty file: {name}")
+                raise GTFSArchiveError(f"GTFS artifact contains empty file: {name}")
     if validator is not None:
         validator(path)
     digest_builder = hashlib.sha256()
@@ -226,7 +240,7 @@ class GTFSArtifactCache:
             digest, size = validate_gtfs_archive(artifact, validator=validator)
         except (OSError, ValueError, zipfile.BadZipFile):
             return False
-        return digest == state.get("sha256") and size == int(state.get("size", -1))
+        return digest == state.get("sha256") and size == state.get("size")
 
     def _write_state(self, path: Path, state: dict[str, object]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,15 +294,51 @@ class GTFSArtifactCache:
         artifact: Path,
         state_path: Path,
         state: dict[str, object],
+        previous_state: Mapping[str, object] | None = None,
     ) -> None:
         fd = os.open(candidate, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+        previous = None
+        if previous_state is not None:
+            digest = previous_state.get("sha256")
+            if not isinstance(digest, str) or not HASH_ZIP_NAME.fullmatch(f"{digest}.zip"):
+                raise ValueError("invalid last known good checksum")
+            previous = artifact.with_name(f"{digest}.zip")
+            if not os.path.lexists(previous):
+                os.link(artifact, previous)
+                self._fsync_directory(artifact.parent)
+            elif previous.is_symlink() or not previous.is_file() or not previous.samefile(artifact):
+                raise ValueError("last known good cache alias is inconsistent")
         os.replace(candidate, artifact)
         self._fsync_directory(artifact.parent)
-        self._write_state(state_path, state)
+        try:
+            self._write_state(state_path, state)
+        except BaseException:
+            if previous is not None and self._read_state(state_path) == previous_state:
+                self._restore_archive(previous, artifact)
+            raise
+
+    def _restore_archive(self, previous, artifact):
+        with tempfile.TemporaryDirectory(prefix=".recover-", dir=artifact.parent) as temp:
+            temporary = Path(temp) / "current.zip"
+            os.link(previous, temporary)
+            os.replace(temporary, artifact)
+        self._fsync_directory(artifact.parent)
+
+    def _recover_validated_archive(self, artifact, state, validator):
+        digest = (state or {}).get("sha256")
+        if not isinstance(digest, str) or not HASH_ZIP_NAME.fullmatch(f"{digest}.zip"):
+            return False
+        previous = artifact.with_name(f"{digest}.zip")
+        if previous.is_symlink() or not previous.is_file():
+            return False
+        if not self._state_artifact_is_valid(previous, state, validator):
+            return False
+        self._restore_archive(previous, artifact)
+        return True
 
     @staticmethod
     def _inode(path: Path) -> tuple[int, int]:
@@ -473,6 +523,32 @@ class GTFSArtifactCache:
             )
         return tuple(results)
 
+    def last_known_good(self, source_id, *, validator, reason):
+        """Use a verified cache without treating a metadata failure as a new download."""
+        artifact, state_path, lock_path = self._paths(source_id)
+        if not lock_path.is_file():
+            record_source_failure(source_id, reason=reason, fallback="unavailable")
+            raise ValueError("no previously validated GTFS cache")
+        with lock_path.open("r") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            state = self._read_state(state_path)
+            coverage = None
+
+            def check(path):
+                nonlocal coverage
+                coverage = validator(path)
+
+            valid = self._state_artifact_is_valid(artifact, state, check)
+            if not valid:
+                valid = self._recover_validated_archive(artifact, state, check)
+            record_source_failure(
+                source_id, cache_sha=(state or {}).get("sha256"), reason=reason,
+                fallback="preserved-stale" if valid else "unavailable", coverage=coverage,
+            )
+            if not valid:
+                raise ValueError("previous GTFS cache is missing or unusable")
+            return ArtifactResult(source_id, artifact, "preserved-stale", reason, state)
+
     def resolve(
         self,
         source_id: str,
@@ -504,7 +580,33 @@ class GTFSArtifactCache:
         with lock_path.open("a+") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             state = self._read_state(state_path)
-            valid_cache = self._state_artifact_is_valid(artifact, state, validator)
+            def check(path):
+                nonlocal coverage
+                coverage = validator(path)
+                return coverage
+
+            coverage = None
+            check_input = check if validator is not None else None
+            valid_cache = self._state_artifact_is_valid(artifact, state, check_input)
+            if not valid_cache and validation_enabled():
+                valid_cache = self._recover_validated_archive(artifact, state, check_input)
+            cache_coverage = coverage if valid_cache else None
+
+            def report_failure(error, candidate=None):
+                if not validation_enabled():
+                    return
+                digest = None
+                if candidate is not None and candidate.is_file() and candidate.stat().st_size:
+                    with candidate.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                reason = _error_summary(error)
+                record_source_failure(
+                    source_id, candidate_sha=digest,
+                    cache_sha=(state or {}).get("sha256") if (state or {}).get("validated") is True else None,
+                    reason=reason,
+                    fallback="preserved-stale" if valid_cache and allow_stale else "unavailable",
+                    coverage=cache_coverage,
+                )
 
             if not valid_cache and seed_path is not None and seed_path.is_file():
                 fd, temporary_name = tempfile.mkstemp(prefix=".seed-", suffix=".zip", dir=artifact.parent)
@@ -512,7 +614,7 @@ class GTFSArtifactCache:
                 candidate = Path(temporary_name)
                 try:
                     shutil.copyfile(seed_path, candidate)
-                    digest, size = validate_gtfs_archive(candidate, validator=validator)
+                    digest, size = validate_gtfs_archive(candidate, validator=check_input)
                     if minimum_size is not None and size < max(1024, minimum_size // 2):
                         raise ValueError(f"GTFS artifact is smaller than expected for {source_id}")
                     if seed_state is not None:
@@ -545,7 +647,12 @@ class GTFSArtifactCache:
                             digest,
                             size,
                         )
-                    self._activate_candidate(candidate, artifact, state_path, new_state)
+                    if isinstance(coverage, dict):
+                        new_state["earlyValidation"] = coverage
+                    self._activate_candidate(
+                        candidate, artifact, state_path, new_state,
+                        previous_state=state if valid_cache and validation_enabled() else None,
+                    )
                     valid_cache = True
                     state = new_state
                     self._cleanup_after_activation(
@@ -567,6 +674,7 @@ class GTFSArtifactCache:
             if parsed.scheme in ("", "file"):
                 local_path = Path(parsed.path if parsed.scheme == "file" else url)
                 if not local_path.is_file():
+                    report_failure(FileNotFoundError())
                     if valid_cache and allow_stale:
                         return ArtifactResult(source_id, artifact, "preserved-stale", "local source unavailable", state)
                     raise FileNotFoundError(local_path)
@@ -577,18 +685,25 @@ class GTFSArtifactCache:
                 candidate = Path(temporary_name)
                 try:
                     shutil.copyfile(local_path, candidate)
-                    digest, size = validate_gtfs_archive(candidate, validator=validator)
+                    digest, size = validate_gtfs_archive(candidate, validator=check_input)
                     new_state = self._state(source_id, _state_url(url, None), source_version, {}, digest, size)
-                    self._activate_candidate(candidate, artifact, state_path, new_state)
+                    if isinstance(coverage, dict):
+                        new_state["earlyValidation"] = coverage
+                    self._activate_candidate(
+                        candidate, artifact, state_path, new_state,
+                        previous_state=state if valid_cache and validation_enabled() else None,
+                    )
                     self._cleanup_after_activation(
                         source_id,
                         artifact,
                         state_path,
                     )
                     return ArtifactResult(source_id, artifact, "updated", f"local source ({time.monotonic() - started:.2f}s)", new_state)
-                except Exception:
+                except Exception as error:
+                    report_failure(error, candidate)
                     if valid_cache and allow_stale:
-                        return ArtifactResult(source_id, artifact, "preserved-stale", "local artifact validation failed", state)
+                        return ArtifactResult(source_id, artifact, "preserved-stale",
+                                              _error_summary(error), state)
                     raise
                 finally:
                     candidate.unlink(missing_ok=True)
@@ -670,7 +785,7 @@ class GTFSArtifactCache:
                                 _copy_http_body(response, output, response_headers)
                             output.flush()
                             os.fsync(output.fileno())
-                        digest, size = validate_gtfs_archive(candidate, validator=validator)
+                        digest, size = validate_gtfs_archive(candidate, validator=check_input)
                         if minimum_size is not None and size < max(1024, minimum_size // 2):
                             raise ValueError(f"GTFS artifact is smaller than expected for {source_id}")
                         if valid_cache and digest == state.get("sha256") and size == int(state.get("size", -1)):
@@ -691,7 +806,12 @@ class GTFSArtifactCache:
                         )
                         if candidate.parent != artifact.parent:
                             raise RuntimeError("GTFS candidate and cache artifact are on different filesystems")
-                        self._activate_candidate(candidate, artifact, state_path, new_state)
+                        if isinstance(coverage, dict):
+                            new_state["earlyValidation"] = coverage
+                        self._activate_candidate(
+                            candidate, artifact, state_path, new_state,
+                            previous_state=state if valid_cache and validation_enabled() else None,
+                        )
                         self._cleanup_after_activation(
                             source_id,
                             artifact,
@@ -700,6 +820,8 @@ class GTFSArtifactCache:
                         return ArtifactResult(source_id, artifact, "updated", "downloaded", new_state)
                     except Exception as error:
                         last_error = error
+                        if not _is_transient_error(error) or attempt == retry_attempts:
+                            report_failure(error, candidate)
                         candidate.unlink(missing_ok=True)
                         if not _is_transient_error(error) or attempt == retry_attempts:
                             break

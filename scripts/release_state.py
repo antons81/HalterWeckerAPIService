@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Mapping
 
 from artifact_provenance import artifact_provenance
+from gtfs_failure_report import verify_preflight_checkpoint
 from ireland_artifact_snapshot import validate_ireland_release_snapshot
 
 
@@ -61,7 +63,11 @@ INTEGRITY_BASE_PATHS = (
     "custom-gtfs-artifacts.json",
     "release-metadata.json",
 )
-INTEGRITY_OPTIONAL_PATHS = ("austrian-artifacts.json",)
+INTEGRITY_OPTIONAL_PATHS = (
+    "austrian-artifacts.json",
+    "gtfs-early-validation.json",
+    "kyiv-supplemental-stop-catalog.json",
+)
 INTEGRITY_STATIC_PATHS = ("departures.sqlite",)
 MUTABLE_RUNTIME_MANIFEST = "manifest/transit-radar-cities.json"
 
@@ -404,6 +410,14 @@ def write_state(
             "+00:00", "Z"
         ),
     }
+    if completed_stage == "build" and (release_dir / "gtfs-early-validation.json").is_file():
+        receipt = release_dir / "gtfs-early-validation.json"
+        if receipt.is_symlink():
+            raise ResumeError("GTFS preflight receipt is a symlink")
+        payload["buildIntegrity"] = {
+            "preflightSHA256": artifact_provenance(receipt)[0],
+            "stopDataSHA256": _stop_data_integrity_provenance(release_dir / "stop-data")[0],
+        }
     if candidate_integrity is not None:
         payload["candidateIntegrity"] = candidate_integrity
     descriptor, temporary_name = tempfile.mkstemp(
@@ -457,6 +471,14 @@ def read_state(release_dir: Path, release_id: str) -> dict[str, object]:
         "buildFingerprint": build_fingerprint,
         "updatedAt": updated_at,
     }
+    if "buildIntegrity" in payload:
+        integrity = payload["buildIntegrity"]
+        if (completed_stage != "build" or not isinstance(integrity, dict)
+                or set(integrity) != {"preflightSHA256", "stopDataSHA256"}
+                or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
+                       for value in integrity.values())):
+            raise ResumeError("build checkpoint integrity is invalid")
+        result["buildIntegrity"] = integrity
     if STAGE_ORDER[str(completed_stage)] >= STAGE_ORDER["candidate-validation"]:
         result["candidateIntegrity"] = _validated_integrity_payload(
             payload.get("candidateIntegrity"),
@@ -579,6 +601,10 @@ def _validate_candidate(
     current_fingerprint: str,
     validation_stage: str,
 ) -> None:
+    try:
+        verify_preflight_checkpoint(release_dir, repository_root)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ResumeError(str(error)) from error
     if state.get("buildFingerprint") != current_fingerprint:
         raise ResumeError("build fingerprint does not match current pipeline")
 
@@ -589,6 +615,17 @@ def _validate_candidate(
         _validate_artifact_manifest(release_dir, repository_root, artifacts)
         return
 
+    build_integrity = state.get("buildIntegrity")
+    if build_integrity is not None:
+        receipt = release_dir / "gtfs-early-validation.json"
+        if receipt.is_symlink() or not receipt.is_file():
+            raise ResumeError("build checkpoint GTFS preflight receipt is missing or unsafe")
+        _validate_integrity_tree(release_dir / "stop-data")
+        if build_integrity != {
+            "preflightSHA256": artifact_provenance(receipt)[0],
+            "stopDataSHA256": _stop_data_integrity_provenance(release_dir / "stop-data")[0],
+        }:
+            raise ResumeError("build checkpoint integrity evidence mismatch")
     _validate_required_artifacts(release_dir)
     artifacts_path = release_dir / "gtfs-artifacts.json"
     artifacts = _read_object(artifacts_path)

@@ -300,13 +300,9 @@ def validate_kyiv_gtfs_archive(path: Path) -> None:
         with zipfile.ZipFile(path) as archive:
             for name in REQUIRED_GTFS_FILES:
                 with archive.open(name) as stream:
-                    rows = [
-                        line.decode("utf-8-sig").strip()
-                        for line in stream
-                        if line.strip()
-                    ]
-                if len(rows) < 2:
-                    raise ValueError(f"Kyiv GTFS {name} has no data rows")
+                    rows = (line for line in stream if line.strip())
+                    if next(rows, None) is None or next(rows, None) is None:
+                        raise ValueError(f"Kyiv GTFS {name} has no data rows")
     except (OSError, UnicodeDecodeError, zipfile.BadZipFile) as error:
         raise ValueError("Kyiv GTFS archive is unreadable") from error
 
@@ -1068,6 +1064,15 @@ def _build_supplemental_stop_entries(
     return entries
 
 
+def matching_external_cities(latitude, longitude, cities, *, exclusive=False):
+    """Use the same city-radius and partition rules in preparation and packaging."""
+    def distance(city):
+        return distance_meters(latitude, longitude, float(city["latitude"]), float(city["longitude"]))
+
+    candidates = (min(cities, key=distance),) if exclusive else cities
+    return tuple(city for city in candidates if distance(city) <= float(city["radiusMeters"]))
+
+
 def build_external_stop_packages(
     archive: zipfile.ZipFile,
     cities: list[dict[str, object]],
@@ -1117,32 +1122,8 @@ def build_external_stop_packages(
         )
         record["platform_display"] = platform_display
         record["floor_display"] = floor_display
-        if exclusive_city_partition:
-            nearest_city = min(
-                cities,
-                key=lambda city: distance_meters(
-                    latitude,
-                    longitude,
-                    float(city["latitude"]),
-                    float(city["longitude"]),
-                ),
-            )
-            if distance_meters(
-                latitude,
-                longitude,
-                float(nearest_city["latitude"]),
-                float(nearest_city["longitude"]),
-            ) <= float(nearest_city["radiusMeters"]):
-                raw_by_city_id[str(nearest_city["id"])].append(record)
-        else:
-            for city in cities:
-                if distance_meters(
-                    latitude,
-                    longitude,
-                    float(city["latitude"]),
-                    float(city["longitude"]),
-                ) <= float(city["radiusMeters"]):
-                    raw_by_city_id[str(city["id"])].append(record)
+        for city in matching_external_cities(latitude, longitude, cities, exclusive=exclusive_city_partition):
+            raw_by_city_id[str(city["id"])].append(record)
 
     packages_directory = output / "stops"
     packages_directory.mkdir(parents=True, exist_ok=True)
@@ -3420,7 +3401,11 @@ def process_external_gtfs_sources(
                         f"External GTFS source {source_id} has an invalid "
                         "supplementalStopCatalog."
                     )
-                if source_id == "kyiv" and kyiv_resource_cache is not None:
+                pinned_catalog = (environ if environ is not None else os.environ).get("HALTEWECKER_PINNED_KYIV_STOP_CATALOG")
+                if source_id == "kyiv" and pinned_catalog:
+                    supplemental_stop_catalog = json.loads(Path(pinned_catalog).read_text(encoding="utf-8"))
+                    validate_kyiv_supplemental_catalog(supplemental_stop_catalog, supplemental_catalog_configuration)
+                elif source_id == "kyiv" and kyiv_resource_cache is not None:
                     supplemental_stop_catalog = load_kyiv_supplemental_catalog(
                         supplemental_catalog_configuration,
                         cache=kyiv_resource_cache,

@@ -190,6 +190,10 @@ exec /bin/ln "$@"
         self.write_mock("python3", """#!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${1:-}" == "-B" && "${2:-}" == */gtfs_failure_report.py ]]; then
+  exec "$REAL_PYTHON" "$@"
+fi
+
 if [ "${1:-}" = "-m" ] && [ "${2:-}" = "scripts.run_incremental_provider_pipeline" ]; then
   printf 'module=%s cwd=%s pythonpath=%s\n' "$2" "$PWD" "${PYTHONPATH:-}" >> "$INCREMENTAL_MODULE_CALLS_LOG"
   shift 2
@@ -314,6 +318,12 @@ import sys
 from pathlib import Path
 output = Path(sys.argv[1])
 root = output.parent
+if os.environ.get("EARLY_GTFS_FAIL") == "1":
+    sys.path.insert(0, os.environ["REPO"] + "/scripts")
+    from gtfs_failure_report import record_source_failure
+    assert os.environ["HALTEWECKER_GTFS_EARLY_VALIDATION"] == "1"
+    record_source_failure("poland-pila", reason="no usable rows in stops.txt", fallback="unavailable")
+    raise SystemExit(17)
 def artifact(source_id):
     if source_id == "ireland":
         sys.path.insert(0, os.environ["REPO"] + "/scripts")
@@ -951,6 +961,19 @@ assert callable(validate_validation_receipt)
         self.assertTrue((release_dir / "departures.sqlite").is_file())
         self.assertFalse((release_dir / "departures-next.sqlite").exists())
         self.assertNotIn("incrementalBuild", json.loads((release_dir / "release-metadata.json").read_text()))
+
+    def test_early_gtfs_rejection_blocks_build_and_persists_report_after_cleanup(self):
+        result = self.run_pipeline(USE_DEFAULT_PRODUCTION="1", EARLY_GTFS_FAIL="1")
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertFalse((self.root / "build-calls.log").exists())
+        self.assertFalse((self.root / "static-calls.log").exists())
+        reports = list((self.data_root / "pipeline-diagnostics" / "failures").glob("*.failure.json"))
+        self.assertEqual(len(reports), 1)
+        payload = json.loads(reports[0].read_text())
+        self.assertEqual(payload["stage"], "early-gtfs-validation")
+        self.assertEqual(payload["lastGTFSRejection"]["providerID"], "poland-pila")
+        self.assertIsNone(payload["lastPersistedCheckpoint"])
+        self.assertFalse((self.data_root / "releases" / payload["releaseID"]).exists())
 
     def test_full_sqlite_bootstrap_reaches_activation_dry_run(self) -> None:
         self.configure_resume_pointer_layout()
