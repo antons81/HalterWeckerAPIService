@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -16,9 +17,9 @@ OUTPUTS = {
     "kyiv:supplemental-stop-catalog": ("stop-data/stops/kyiv.json",),
     "kyiv-systems": ("stop-data/transit/kyiv-systems.json",),
     "netherlands": ("stop-data/stops/{city}.json", "stop-data/routes/{city}.json", "stop-data/departures/{city}.json"),
-    "rnv": ("stop-data/transit/rnv", "stop-data/stops/{city}.json"),
+    "rnv": ("stop-data/transit/rnv/network.json", "stop-data/stops/{city}.json"),
     "swiss": ("stop-data/swiss-static/manifest.json", "stop-data/swiss-static/stops", "stop-data/departures/{city}.json"),
-    "vbb": ("stop-data/transit/vbb", "stop-data/stops/{city}.json"),
+    "vbb": ("stop-data/transit/vbb", "stop-data/stops/{city}.json", "stop-data/provenance/vbb-calendar/{city}.json"),
 }
 
 
@@ -44,12 +45,25 @@ def verify_output_seals(release: Path, metadata: dict) -> None:
     verify_candidate_stop_data(release)
 
 
-def matches_generator_receipt(release: Path, source_id: str, checksum: str) -> bool:
+def generator_receipt(release: Path, source_id: str) -> dict:
     receipt = release / "stop-data/provenance/input-artifacts.json"
     if not receipt.is_file():
-        return False
-    source = read_object(receipt).get("sources", {}).get(source_id, {})
-    return source.get("sha256") == checksum
+        return {}
+    return read_object(receipt).get("sources", {}).get(source_id, {})
+
+
+def matches_generator_receipt(release: Path, source_id: str, checksum: str) -> bool:
+    return generator_receipt(release, source_id).get("sha256") == checksum
+
+
+def covers_dates(covered: set[date], required: Window) -> bool:
+    return sum(required.start <= day <= required.end for day in covered) == (required.end - required.start).days + 1
+
+
+def stop_ids(root: Path, city: str) -> set[str]:
+    path = root / "stops" / f"{city}.json"
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    return {str(item["id"]) for item in rows}
 
 
 def dutch_window(release: Path, repository: Path, required: Window, checksum: str) -> Window | None:
@@ -62,18 +76,88 @@ def dutch_window(release: Path, repository: Path, required: Window, checksum: st
         return None
     for city in cities:
         read_object(release / "stop-data/routes" / f"{city}.json")
-        stops = json.loads((release / "stop-data/stops" / f"{city}.json").read_text(encoding="utf-8"))
-        ids = {item["id"] for item in stops}
-        departures = read_object(release / "stop-data/departures" / f"{city}.json")["stops"]
+        ids = stop_ids(release / "stop-data", city)
+        index = read_object(release / "stop-data/departures" / f"{city}.json")
+        departures = index["stops"]
         witnessed = {
             date.fromisoformat(row["serviceDate"])
             for key, rows in departures.items() if key in ids
             for row in rows if row.get("p") and row.get("serviceDate")
         }
-        in_window = {day for day in witnessed if required.start <= day <= required.end}
-        if len(in_window) != (required.end - required.start).days + 1:
+        if not witnessed:
+            return None
+        covered = {date.fromisoformat(day) for day in index.get("coveredDates", [])}
+        if not covers_dates(witnessed | covered, required):
             return None
     return required
+
+
+def vbb_window(root: Path, repository: Path, required: Window) -> Window | None:
+    from scripts.build_stop_packages import transit_radar_configurations
+
+    cities = json.loads((repository / "config/cities.json").read_text(encoding="utf-8"))
+    expected = {
+        str(city["id"]) for city in cities if city.get("transitRadar")
+        and any(row.get("adapter") == "vbb" for row in transit_radar_configurations(city["transitRadar"]))
+    }
+    if not expected:
+        return None
+    for city in expected:
+        folder = root / "transit/vbb" / city
+        proof = read_object(root / "provenance/vbb-calendar" / f"{city}.json")
+        if proof.get("schemaVersion") != 1 or proof.get("cityID") != city or not stop_ids(root, city):
+            return None
+        covered = {date.fromisoformat(day) for day in proof["coveredDates"]}
+        hours = proof["hourlyPackages"]
+        if not covers_dates(covered, required) or not hours:
+            return None
+        if any(not isinstance(hour, str) or not re.fullmatch(r"[0-9]{8}-[0-9]{2}", hour)
+               or not (folder / f"{hour}.json").is_file() for hour in hours):
+            return None
+    return required
+
+
+def swiss_window(root: Path, repository: Path, required: Window) -> Window | None:
+    index = read_object(root / "swiss-static/manifest.json")
+    stops = index["stops"]
+    if index.get("schemaVersion") != 1 or index.get("stopCount") != len(stops) or not stops:
+        return None
+    for name in stops.values():
+        if not isinstance(name, str) or Path(name).name != name or not (root / "swiss-static/stops" / name).is_file():
+            return None
+    cities = json.loads((repository / "config/swiss-cities.json").read_text(encoding="utf-8"))
+    if not cities:
+        return None
+    for city in cities:
+        city_id = city["id"]
+        indexed_ids = stop_ids(root, city_id) & stops.keys()
+        compact = read_object(root / "departures" / f"{city_id}.json")
+        allowed_ids = {stop_id.rsplit(":", 1)[-1] for stop_id in indexed_ids}
+        if not indexed_ids or not compact["stops"] or not compact["stops"].keys() <= allowed_ids:
+            return None
+        if not covers_dates({date.fromisoformat(day) for day in compact["coveredDates"]}, required):
+            return None
+    return required
+
+
+def rnv_static_output(root: Path, receipt: dict) -> bool:
+    network = read_object(root / "transit/rnv/network.json")
+    routes = {route["id"] for route in network["routes"] if route.get("id")}
+    trips = network["trips"]
+    cities = receipt.get("generatedCities", [])
+    return bool(routes and trips and cities and all(
+        trip.get("id") and trip.get("routeID") in routes for trip in trips
+    ) and all(stop_ids(root, city) for city in cities))
+
+
+def validate_kyiv_systems_provenance(root: Path, checksum: str) -> None:
+    from scripts.kyiv_open_data import validate_kyiv_systems_artifact
+
+    payload = validate_kyiv_systems_artifact(root / "transit/kyiv-systems.json")
+    if payload["source"]["contentDigest"] != checksum:
+        raise ValueError("Kyiv systems source fingerprint differs from the accepted input")
+    # Station opening hours and weekday/holiday periods in this schema do not
+    # declare effective dates or provide a dated holiday/exception authority.
 
 
 def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, repository: Path) -> Manifest:
@@ -82,27 +166,44 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
     metadata = read_object(release / "release-metadata.json")
     verify_output_seals(release, metadata)
     sources = dict(baseline.sources)
-    for key in ("kyiv:supplemental-stop-catalog", "netherlands"):
+    root = release / "stop-data"
+    for key in OUTPUTS:
         previous = sources.get(key)
         current = candidate.sources.get(key)
         if previous is None or current is None or previous.dependencies != current.dependencies:
             continue
         if not current.content_matches(previous):
             continue
-        if key == "netherlands":
-            window = dutch_window(release, repository, current.window, previous.archive.sha256) if current.window else None
-            if window is None:
+        checksum = previous.archive.sha256
+        window = None
+        try:
+            if key == "kyiv-systems":
+                validate_kyiv_systems_provenance(root, checksum)
                 continue
-        else:
-            if current.window is not None or previous.window is not None:
-                continue
-            if not matches_generator_receipt(release, key, previous.archive.sha256):
-                continue
-            path = release / OUTPUTS[key][0]
-            stops = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(stops, list) or not any(isinstance(row, dict) and row.get("id") for row in stops):
-                continue
-            window = None
+            if key in {"vbb", "swiss", "netherlands"}:
+                if current.window is None or not matches_generator_receipt(release, key, checksum):
+                    continue
+                if key == "vbb":
+                    window = vbb_window(root, repository, current.window)
+                elif key == "swiss":
+                    window = swiss_window(root, repository, current.window)
+                else:
+                    window = dutch_window(release, repository, current.window, checksum)
+                if window is None:
+                    continue
+            else:
+                if current.window is not None or previous.window is not None:
+                    continue
+                receipt = generator_receipt(release, key)
+                if receipt.get("sha256") != checksum:
+                    continue
+                if key == "rnv" and not rnv_static_output(root, receipt):
+                    continue
+                if key != "rnv" and not stop_ids(root, "kyiv"):
+                    continue
+        except (OSError, ValueError, KeyError, TypeError):
+            # Missing or malformed role-specific output never grants REUSE.
+            continue
         operations = (previous.operations or frozenset()) | {Operation.REUSE}
         sources[key] = replace(previous, operations=operations, window=window)
     return replace(baseline, sources=sources)
@@ -119,8 +220,12 @@ def source_matrix(repository: Path):
             calendar, reuse = "none", "sealed static output and unchanged inputs"
         elif key == "netherlands":
             calendar, reuse = "all configured cities cover requested service dates", "sealed outputs and generator input receipt"
-        elif key in OUTPUTS:
-            calendar, reuse = "published schedule evidence required", "unverified output calendar or associations"
+        elif key in {"vbb", "swiss"}:
+            calendar, reuse = "published city coverage", "sealed outputs and generator input receipt"
+        elif key == "rnv":
+            calendar, reuse = "none for static network overlay", "sealed network and generated city receipt"
+        elif key == "kyiv-systems":
+            calendar, reuse = "dated timetable authority required", "upstream schema has no dated validity evidence"
         else:
             calendar, reuse = "published window and verified upstream coverage", "requires published operation evidence"
         yield {

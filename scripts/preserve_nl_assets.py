@@ -8,7 +8,10 @@ import json
 import shutil
 from pathlib import Path
 
-from build_stop_packages import load_cities, nl_city_ids, normalized
+if __package__:
+    from .build_stop_packages import load_cities, nl_city_ids, normalized
+else:
+    from build_stop_packages import load_cities, nl_city_ids, normalized
 
 
 def copy_if_present(source: Path, destination: Path) -> None:

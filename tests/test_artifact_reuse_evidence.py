@@ -25,7 +25,7 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         provenance = self.release / "stop-data/provenance"
         provenance.mkdir()
         (provenance / "input-artifacts.json").write_text(json.dumps({
-            "sources": {self.catalog: {"sha256": source()["sha256"]}},
+            "sources": {self.catalog: {"sha256": source()["sha256"]}, "netherlands": {"sha256": source()["sha256"]}},
         }))
 
     def plan(self, *, change=None, proves_window=True):
@@ -53,6 +53,18 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
     def test_changed_source_and_missing_window_still_block(self):
         for plan in (self.plan(change="new ZIP"), self.plan(proves_window=False)):
             self.assertEqual(plan["operation"], Operation.FULL_REBUILD)
+
+    def test_changed_generator_or_configuration_cannot_recover_reuse(self):
+        for changed in ("config", "stops", "shapes"):
+            previous = source(baseline=True, publishedWindow=None, operations=[])
+            current = source(requiredWindow=None)
+            current["dependencies"][changed] = source("alternate")["sha256"]
+            old = Manifest.parse(evidence({self.catalog: previous}), baseline=True)
+            new = Manifest.parse(evidence({self.catalog: current}), baseline=False)
+            with self.subTest(changed=changed), patch.object(reuse, "verify_output_seals"):
+                verified = reuse.verified_baseline(self.release, old, new, self.release)
+                self.assertEqual(build_plan(new, verified, {self.catalog}, set())["operation"],
+                                 Operation.FULL_REBUILD)
 
     def test_corrupted_database_cannot_supply_output_proof(self):
         database = self.release / "departures.sqlite"
@@ -118,3 +130,203 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
             departures.write_text('{"stops":{"known":[{"p":"08:00:00","serviceDate":"2026-12-03"}]}}')
             self.assertEqual(reuse.dutch_window(self.release, self.release, required, "input"), required)
             self.assertIsNone(reuse.dutch_window(self.release, self.release, required, "different"))
+
+    def test_vbb_generator_records_covered_day_with_no_trips(self):
+        from datetime import date
+
+        from scripts.build_stop_packages import build_vbb_city_network_index
+        from scripts.incremental_build_planner import Window
+
+        class FixedDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 12, 3)
+
+        (self.release / "config").mkdir()
+        city_config = {"id": "berlin", "transitRadar": {"adapter": "vbb"}}
+        (self.release / "config/cities.json").write_text(json.dumps([city_config]))
+        root = self.release / "stop-data"
+        (root / "stops/berlin.json").write_text('[{"id": "known"}]')
+        region = {"minimumLatitude": 50, "maximumLatitude": 55, "minimumLongitude": 10, "maximumLongitude": 15}
+        with patch("scripts.build_stop_packages.date", FixedDate):
+            build_vbb_city_network_index(
+                stops={"known": {"stop_lat": "52.5", "stop_lon": "13.4"}},
+                stop_times=[{"trip_id": "t", "stop_id": "known", "stop_sequence": "1",
+                             "arrival_time": "08:00:00", "departure_time": "08:00:00"}],
+                routes={"r": {"route_type": "3"}},
+                trips=[{"trip_id": "t", "route_id": "r", "service_id": "s"}],
+                calendar_rows=[{"service_id": "s", "start_date": "20261203", "end_date": "20261205",
+                                "thursday": "1", "friday": "1"}],
+                calendar_date_rows=[{"service_id": "s", "date": "20261204", "exception_type": "2"}],
+                output=root, city_id="berlin", region=region,
+            )
+        required = Window(date(2026, 12, 3), date(2026, 12, 5))
+        self.assertEqual(reuse.vbb_window(root, self.release, required), required)
+        self.assertFalse((root / "transit/vbb/berlin/20261204-08.json").exists())
+        (root / "transit/vbb/berlin/20261203-08.json").unlink()
+        self.assertIsNone(reuse.vbb_window(root, self.release, required))
+
+    def test_rnv_static_proof_requires_linked_trips_and_published_cities(self):
+        root = self.release / "stop-data"
+        path = root / "transit/rnv/network.json"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"routes":[{"id":"r"}],"trips":[{"id":"t","routeID":"r"}]}')
+        self.assertFalse(reuse.rnv_static_output(root, {}))
+        self.assertTrue(reuse.rnv_static_output(root, {"generatedCities": ["kyiv"]}))
+        path.write_text('{"routes":[{"id":"r"}],"trips":[{"id":"t","routeID":"unknown"}]}')
+        self.assertFalse(reuse.rnv_static_output(root, {"generatedCities": ["kyiv"]}))
+
+    def test_swiss_proof_requires_index_and_city_linkage(self):
+        from datetime import date
+
+        from scripts.incremental_build_planner import Window
+
+        root = self.release / "stop-data"
+        (self.release / "config").mkdir()
+        (self.release / "config/swiss-cities.json").write_text('[{"id":"kyiv"}]')
+        (root / "swiss-static/stops").mkdir(parents=True)
+        (root / "departures").mkdir()
+        (root / "swiss-static/manifest.json").write_text(
+            '{"schemaVersion":1,"stopCount":1,"stops":{"stop":"index.json"}}'
+        )
+        (root / "swiss-static/stops/index.json").write_text('{"departures":[]}')
+        city = root / "departures/kyiv.json"
+        city.write_text('{"coveredDates":["2026-12-03"],"stops":{"stop":[{"p":"08:00:00"}]}}')
+        requested = Window(date(2026, 12, 3), date(2026, 12, 3))
+        self.assertEqual(reuse.swiss_window(root, self.release, requested), requested)
+        city.write_text('{"coveredDates":["2026-12-03"],"stops":{"foreign":[{"p":"08:00:00"}]}}')
+        self.assertIsNone(reuse.swiss_window(root, self.release, requested))
+
+    def test_dutch_generator_bootstrap_and_verification_checkpoint_cycle(self):
+        import shutil
+        import sqlite3
+        import zipfile
+        from datetime import date, datetime
+
+        from scripts import bootstrap_incremental_baseline as bootstrap
+        from scripts import build_stop_packages as packages
+        from scripts import release_state
+        from scripts import verified_upstream_manifest as upstream
+        from scripts.preserve_nl_assets import preserve_nl_assets
+        from tests import test_incremental_unified_sqlite as fixtures
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 29, 12, tzinfo=tz)
+
+        complete = fixtures.UnifiedSQLiteTests("test_noop_and_preserved_stale")
+        self.addCleanup(complete.doCleanups)
+        complete.setUp()
+        release = complete.release
+        stop_data = release / "stop-data"
+        for directory in release_state.REQUIRED_DIRECTORIES:
+            (stop_data / directory).mkdir(parents=True, exist_ok=True)
+        for filename in ("transit-radar-cities.json", "swiss-static/manifest.json"):
+            (stop_data / filename).write_text("{}")
+        cities = [{"id": "amsterdam", "name": "Amsterdam", "aliases": [], "latitude": 48.2,
+                   "longitude": 16.3, "radiusMeters": 30000, "transitRadar": {"adapter": "netherlands"}}]
+        raw = release / "netherlands.zip"
+        fixtures.make_feed(raw, "Fixture", exceptions=True)
+        with zipfile.ZipFile(raw) as archive, patch.object(packages, "datetime", FixedDateTime):
+            generated = packages.build_nl_stop_packages(archive, cities, stop_data)
+            packages.build_nl_route_index(archive, cities, stop_data)
+            packages.build_nl_departure_index(archive, cities, stop_data)
+            packages.record_input_provenance(stop_data, "netherlands", str(raw), archive)
+        checksum = reuse.file_record(raw)
+        (release / "gtfs-artifacts.json").write_text(json.dumps({"sources": {
+            "netherlands": checksum | {"path": str(raw)},
+        }}))
+        (release / "custom-gtfs-artifacts.json").write_text('{"sources":{}}')
+        metadata = {"releaseID": release.name, "stopManifestVersion": "fixture",
+                    "sourceArtifacts": {"netherlands": checksum}, "inputProvenance": {}}
+        (release / "release-metadata.json").write_text(json.dumps(metadata))
+        (stop_data / "manifest.json").write_text(json.dumps(metadata | {"version": "fixture", "cities": generated}))
+        with sqlite3.connect(complete.db) as db:
+            db.executemany("INSERT INTO metadata VALUES(?,?)", [
+                ("releaseID", release.name), ("stopDataReleaseID", release.name),
+                ("stopDataManifestVersion", "fixture"),
+            ])
+        release_state.write_state(release, release_id=release.name, completed_stage="candidate-validation",
+                                  build_fingerprint="fixture")
+        release_state.write_state(release, release_id=release.name, completed_stage="static-departures",
+                                  build_fingerprint="fixture", bootstrap_repository=upstream.REPO)
+        release_state.write_state(release, release_id=release.name, completed_stage="commit",
+                                  build_fingerprint="fixture")
+        _, inventory, baseline = upstream.load_baseline(release)
+        self.assertIsNotNone(baseline)
+        required = upstream.Window(date(2026, 11, 29), date(2026, 11, 30))
+        config = upstream.configured_inputs(upstream.REPO)
+        entry = upstream.verify_source("netherlands", checksum | {"path": str(raw)}, config, release, required,
+                                       baseline.sources["netherlands"], baseline.sources["netherlands"].dependencies)
+        self.assertEqual(entry["calendarEvidence"]["serviceDates"], ["2026-11-30"])
+        built = bootstrap.read_object(release / "release-metadata.json")["incrementalBuild"]
+        self.assertEqual(built["sources"]["netherlands"]["publishedOutputEvidence"]["generatorInputSHA256"],
+                         checksum["sha256"])
+        candidate = Manifest.parse(built | {"sources": {"netherlands": entry}}, baseline=False)
+        with patch.object(packages, "nl_city_ids", return_value={"amsterdam"}):
+            verified = reuse.verified_baseline(release, baseline, candidate, upstream.REPO)
+        self.assertEqual(build_plan(candidate, verified, inventory, set())["operation"], Operation.NOOP)
+
+        cities_path = self.release / "fixture-cities.json"
+        cities_path.write_text(json.dumps(cities))
+        previous = self.release / "previous"
+        shutil.copytree(stop_data, previous)
+        preserve_nl_assets(previous, stop_data, cities_path)
+        self.assertFalse(reuse.matches_generator_receipt(release, "netherlands", checksum["sha256"]))
+
+    def test_swiss_generator_writes_index_receipt_and_off_day_coverage(self):
+        import sys
+        import zipfile
+        from datetime import date, datetime
+
+        from scripts import build_stop_packages, build_swiss_departure_index
+        from scripts.incremental_build_planner import Window
+        from tests.test_incremental_unified_sqlite import make_feed
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 30, 12, tzinfo=tz)
+
+        config = self.release / "config"
+        config.mkdir()
+        cities_path = config / "swiss-cities.json"
+        cities = [{"id": "bern", "name": "Bern", "packageMode": "swiss", "latitude": 48.2,
+                   "longitude": 16.3, "radiusMeters": 30000}]
+        cities_path.write_text(json.dumps(cities))
+        raw = self.release / "swiss.zip"
+        make_feed(raw, "Fixture", exceptions=True)
+        root = self.release / "stop-data"
+        with zipfile.ZipFile(raw) as archive:
+            build_stop_packages.build_swiss_stop_packages(archive, cities, root)
+        with patch.object(sys, "argv", ["swiss", "--gtfs-url", str(raw), "--cities", str(cities_path),
+                                       "--output", str(root / "swiss-static")]), patch.object(
+            build_swiss_departure_index, "datetime", FixedDateTime,
+        ):
+            build_swiss_departure_index.main()
+        checksum = reuse.file_record(raw)["sha256"]
+        self.assertTrue(reuse.matches_generator_receipt(self.release, "swiss", checksum))
+        requested = Window(date(2026, 11, 29), date(2026, 11, 30))
+        self.assertEqual(reuse.swiss_window(root, self.release, requested), requested)
+
+    def test_kyiv_systems_matching_digest_does_not_prove_dated_coverage(self):
+        path = self.release / "stop-data/transit/kyiv-systems.json"
+        path.parent.mkdir()
+        one_stop = {"id": "st", "name": "Station", "latitude": 50, "longitude": 30}
+        schedule = {"topology": [], "interchanges": [], "stopTimes": [{"stationID": "st", "trainID": "t"}]}
+        metro = schedule | {"stations": [one_stop], "periods": [], "calendar": []}
+        digest = source()["sha256"]
+        path.write_text(json.dumps({
+            "schemaVersion": 1, "cityID": "kyiv", "source": {"contentDigest": digest, "contentSize": 10},
+            "systems": {"metro": metro, "funicular": metro, "cityExpress": schedule | {"platforms": [one_stop]}},
+        }))
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            reuse.validate_kyiv_systems_provenance(self.release / "stop-data", "different")
+        key = "kyiv-systems"
+        old = Manifest.parse(evidence({key: source(baseline=True, publishedWindow=None, operations=[])}),
+                             baseline=True)
+        candidate = Manifest.parse(evidence({key: source(requiredWindow=None)}), baseline=False)
+        with patch.object(reuse, "verify_output_seals"):
+            verified = reuse.verified_baseline(self.release, old, candidate, self.release)
+        self.assertEqual(build_plan(candidate, verified, {key}, set())["operation"], Operation.FULL_REBUILD)

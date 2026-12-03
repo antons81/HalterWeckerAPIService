@@ -239,6 +239,8 @@ def record_input_provenance(
     source_id: str,
     origin: str,
     archive: zipfile.ZipFile | DirectoryGTFSArchive,
+    *,
+    generated_cities: set[str] | None = None,
 ) -> None:
     if isinstance(archive, DirectoryGTFSArchive):
         source_path = archive.root
@@ -265,6 +267,8 @@ def record_input_provenance(
         size=size,
         origin=origin,
     )
+    if generated_cities is not None:
+        sources[source_id]["generatedCities"] = sorted(generated_cities)
     provenance_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -2043,6 +2047,26 @@ def build_vbb_city_network_index(
     for transit_output in transit_outputs:
         transit_output.mkdir(parents=True, exist_ok=True)
 
+    covered_dates = set()
+    for service_id in {str(template["serviceID"]) for template in trip_templates}:
+        rule = calendar_by_id.get(service_id, {})
+        exceptions = calendar_dates.get(service_id, {})
+        scheduled_weekday = any(rule.get(name) == "1" for name in (
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        ))
+        for day in target_dates:
+            stamp = day.strftime("%Y%m%d")
+            in_rule = rule.get("start_date", "") <= stamp <= rule.get("end_date", "")
+            explicit = stamp in exceptions.get("addedDates", []) and stamp not in exceptions.get("removedDates", [])
+            if (in_rule and scheduled_weekday) or explicit:
+                covered_dates.add(day.isoformat())
+    proof_root = output / "provenance/vbb-calendar"
+    proof_root.mkdir(parents=True, exist_ok=True)
+    (proof_root / f"{city_id}.json").write_text(json.dumps({
+        "schemaVersion": 1, "cityID": city_id, "coveredDates": sorted(covered_dates),
+        "hourlyPackages": sorted(packages),
+    }), encoding="utf-8")
+
     for key, trips in packages.items():
         package_stop_ids = {
             stop_time["stopID"] for trip in trips for stop_time in trip["stopTimes"]
@@ -2851,7 +2875,8 @@ def build_nl_departure_index(
 
     today = datetime.now(ZoneInfo("Europe/Amsterdam")).date()
     days = tuple(today + timedelta(days=offset) for offset in range(3))
-    service = service_date_masks(archive, days)
+    periods = {}
+    service = service_date_masks(archive, days, periods=periods)
     if not any(service.values()):
         print("[NL-Departures] no active service IDs in the package window, skipping")
         return
@@ -2868,6 +2893,7 @@ def build_nl_departure_index(
                 "headsign": str(trip.get("trip_headsign", "") or ""),
                 "direction_id": str(trip.get("direction_id", "0")),
                 "service_dates": tuple(day.isoformat() for i, day in enumerate(days) if active_days & (1 << i)),
+                "coverage": periods.get(sid, 0),
             }
 
     stop_deps: dict[str, list[tuple[str, str]]] = {}
@@ -2892,11 +2918,14 @@ def build_nl_departure_index(
         city_stop_ids = {str(s["id"]) for s in city_stops}
 
         departures_by_stop: dict[str, list[dict[str, object]]] = {}
+        covered = 0
         for sid in city_stop_ids:
             deps = stop_deps.get(sid, [])
             if not deps:
                 continue
             deps.sort(key=lambda x: x[0])
+            for _, tid in deps:
+                covered |= int(trip_meta[tid]["coverage"])
             departures_by_stop[sid] = [
                 {
                     "t": tid,
@@ -2912,6 +2941,7 @@ def build_nl_departure_index(
 
         payload = {
             "generatedAt": today.strftime("%Y%m%d"),
+            "coveredDates": [day.isoformat() for i, day in enumerate(days) if covered & (1 << i)],
             "stops": departures_by_stop,
         }
         (departures_directory / f"{city_id}.json").write_text(
@@ -3419,7 +3449,6 @@ def main(argv: list[str] | None = None) -> None:
             "rnv", "download", lambda: load_gtfs_archive(args.rnv_gtfs_url)
         )
         try:
-            record_input_provenance(output, "rnv", args.rnv_gtfs_url, rnv_archive)
             rnv_cities, rnv_city_ids = timed_stage(
                 "rnv", "assets", lambda: build_rnv_assets(
                     archive=rnv_archive,
@@ -3430,6 +3459,8 @@ def main(argv: list[str] | None = None) -> None:
                     gateway_url=args.rnv_gateway_url.strip()
                 )
             )
+            record_input_provenance(output, "rnv", args.rnv_gtfs_url, rnv_archive,
+                                    generated_cities=rnv_city_ids)
         finally:
             rnv_archive.close()
 
@@ -3563,12 +3594,12 @@ def main(argv: list[str] | None = None) -> None:
     if not args.skip_german:
         vbb_archive = load_gtfs_archive(args.vbb_gtfs_url)
         try:
-            record_input_provenance(output, "vbb", args.vbb_gtfs_url, vbb_archive)
             timed_stage(
                 "vbb",
                 "indexes",
                 lambda: build_vbb_network_indexes(vbb_archive, output, cities),
             )
+            record_input_provenance(output, "vbb", args.vbb_gtfs_url, vbb_archive)
         finally:
             vbb_archive.close()
         print(

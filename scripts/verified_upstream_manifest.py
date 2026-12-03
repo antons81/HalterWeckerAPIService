@@ -279,7 +279,7 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
             agency_id=options.get("agencyID") or "",
             today=window.start, days=days,
         )
-    scheduled = evidence is not None
+    scheduled = evidence is not None and key != "rnv"
     required = {"validFrom": window.start.isoformat(), "validThrough": window.end.isoformat()} if scheduled else None
     coverage = required if scheduled and len(evidence["coverageDates"]) == days else None
     if any(component["status"] == "preserved-stale" for component in components.values()):

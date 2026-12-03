@@ -264,6 +264,16 @@ def make_evidence(release, repository, metadata):
                 "limitations": limitations,
             }
 
+    from scripts.artifact_reuse_evidence import OUTPUTS, generator_receipt
+
+    for source_id in OUTPUTS.keys() & sources.keys():
+        entry = sources[source_id]
+        receipt = generator_receipt(release, source_id)
+        entry["publishedOutputEvidence"] = {
+            "seal": "stop-data",
+            "generatorInputSHA256": receipt.get("sha256"),
+        }
+
     result = {
         "schemaVersion": 1,
         "skippedSources": metadata.get("skippedSources", {}),

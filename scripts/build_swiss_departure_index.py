@@ -14,8 +14,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from build_stop_packages import load_gtfs_archive
-from gtfs_csv import normalized_dict_reader
+if __package__:
+    from .build_stop_packages import load_gtfs_archive, record_input_provenance
+    from .gtfs_csv import normalized_dict_reader
+else:
+    from build_stop_packages import load_gtfs_archive, record_input_provenance
+    from gtfs_csv import normalized_dict_reader
 
 
 def rows(archive: zipfile.ZipFile, name: str):
@@ -99,6 +103,15 @@ def main():
                 for offset in (-1, 0, 1)
             ]
             departures = defaultdict(list)
+            coverage_by_stop = defaultdict(set)
+            coverage_by_service = {
+                service_id: {
+                    day for day in departure_dates
+                    if (service["startDate"] <= day <= service["endDate"] and any(service["weekdays"]))
+                    or service["exceptions"].get(day) == 1
+                }
+                for service_id, service in calendar.items()
+            }
             targets = stop_time_targets(all_stops, selected)
             relevant_trips = set()
             for row in rows(archive, "stop_times.txt"):
@@ -110,7 +123,12 @@ def main():
                     continue
                 route = routes.get(trip.get("route_id"), {})
                 relevant_trips.add(row["trip_id"])
-                service = calendar.get(trip.get("service_id"))
+                service_id = trip.get("service_id")
+                service = calendar.get(service_id)
+                coverage = coverage_by_service.get(service_id)
+                if coverage:
+                    for output_stop_id in targets[stop_id]:
+                        coverage_by_stop[output_stop_id].update(coverage)
                 for service_date in departure_dates:
                     if service_active(service, service_date):
                         item = {"tripId": row["trip_id"], "routeId": trip.get("route_id", ""), "line": route.get("route_short_name") or route.get("route_long_name") or trip.get("route_id", ""), "destination": trip.get("trip_headsign") or "", "departureTime": row["departure_time"], "serviceDate": service_date, "transportType": transport_type(route.get("route_type"))}
@@ -121,7 +139,7 @@ def main():
                 if row.get("trip_id") in relevant_trips:
                     terminals[row["trip_id"]] = row.get("stop_id", "")
             generated = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            manifest = {"generatedAt": generated, "stopCount": len(selected), "stops": {}}
+            manifest = {"schemaVersion": 1, "generatedAt": generated, "stopCount": len(selected), "stops": {}}
             for stop_id, stop in selected.items():
                 items = departures.get(stop_id, [])
                 for item in items:
@@ -142,12 +160,14 @@ def main():
                 city_lon = city["longitude"]
                 city_radius = city["radiusMeters"]
                 city_stops: dict[str, list[dict]] = {}
+                covered_dates = set()
                 for stop_id, stop in selected.items():
                     try:
                         lat, lon = float(stop["stop_lat"]), float(stop["stop_lon"])
                     except (KeyError, TypeError, ValueError):
                         continue
                     if distance_meters(lat, lon, city_lat, city_lon) <= city_radius:
+                        covered_dates.update(coverage_by_stop.get(stop_id, ()))
                         items = departures.get(stop_id, [])
                         if items:
                             stop_key = stop_id.split(":")[-1] if ":" in stop_id else stop_id
@@ -157,10 +177,14 @@ def main():
                                  "p": d["departureTime"]}
                                 for d in items
                             ]
-                payload = {"generatedAt": generated, "stops": city_stops}
+                payload = {"generatedAt": generated, "stops": city_stops, "coveredDates": sorted(
+                    datetime.strptime(day, "%Y%m%d").date().isoformat() for day in covered_dates
+                )}
                 (city_output / f"{city_id}.json").write_text(
                     json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 )
+
+            record_input_provenance(output.parent, "swiss", args.gtfs_url, archive)
 
 
 def transport_type(route_type: str | None):
