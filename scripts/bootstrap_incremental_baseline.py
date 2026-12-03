@@ -26,6 +26,28 @@ GENERATORS = ("build_stop_packages.py", "external_gtfs.py", "external_staging.py
               "prepare_custom_gtfs_artifacts.py", "download_austrian_gtfs.py")
 
 
+# These inputs are consumed by package generators or a separate departure index.
+# They are not adapters that insert trips into the shared SQLite database.
+NON_SQL_SOURCE_ROLES = {
+    "kyiv:supplemental-stop-catalog": "supplemental-stop-catalog",
+    "kyiv-systems": "supplemental-transit-systems",
+    "netherlands": "stop-package-gtfs",
+    "rnv": "stop-package-gtfs",
+    "swiss": "separate-departure-index-gtfs",
+    "vbb": "stop-package-gtfs",
+}
+
+
+def source_role(source_id, config):
+    if source_id in NON_SQL_SOURCE_ROLES:
+        return NON_SQL_SOURCE_ROLES[source_id], False
+    if config.get("kind") == "external":
+        if config["sqlEnabled"]:
+            return "external", True
+        return "external-package-gtfs", False
+    return config.get("kind", "unclassified"), True
+
+
 def digest(value, label):
     return canonical_content_provenance(value, identity=label)[0]
 
@@ -182,6 +204,7 @@ def make_evidence(release, repository, metadata):
             if observed and observed["sha256"] != entry["sha256"]:
                 raise ValueError(f"accepted digest differs from release provenance for {key}")
             config = registry.get(key, {})
+            role, expects_sql_trips = source_role(key, config)
             owned = bool(ownership and connection.execute(
                 "SELECT 1 FROM provider_entities WHERE provider_id=? AND entity_type='trips' LIMIT 1",
                 (key,),
@@ -210,7 +233,10 @@ def make_evidence(release, repository, metadata):
                          and not config.get("mergeGroup") and not config.get("agencyID"))
             limitations = []
             if not owned:
-                limitations.append("no-provider-trip-ownership-witness")
+                limitations.append(
+                    "no-provider-trip-ownership-witness" if expects_sql_trips
+                    else "non-sql-source-artifact-and-coverage-witness-required"
+                )
             elif not window:
                 limitations.append("no-contiguous-published-calendar-witness")
             if not scope:
@@ -223,8 +249,8 @@ def make_evidence(release, repository, metadata):
                 "timezone": config.get("timezone"),
                 "namespace": {"identifierPrefix": config.get("identifierPrefix"), "stopPrefix": config.get("stopPrefix")},
                 "sqlOwnershipWitness": owned,
-                "sourceRole": "supplemental-stop-catalog" if key == "kyiv:supplemental-stop-catalog"
-                              else config.get("kind", "supplemental"),
+                "sourceRole": role,
+                "expectsSqlTripOwnership": expects_sql_trips,
                 "operations": (
                     ["REUSE", "CALENDAR_ONLY"] + (["SCOPED_UPDATE"] if scope else [])
                     if window else ["REUSE"] if key == "kyiv:supplemental-stop-catalog" else []

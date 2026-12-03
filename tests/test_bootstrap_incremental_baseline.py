@@ -12,6 +12,17 @@ from tests.test_incremental_build_planner import sha
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_package_inputs_are_not_missing_sql_imports(self):
+        for key in ("kyiv-systems", "netherlands", "rnv", "swiss", "vbb"):
+            with self.subTest(source=key):
+                role, expects_sql = bootstrap.source_role(key, {})
+                self.assertNotEqual(role, "unclassified")
+                self.assertFalse(expects_sql)
+        self.assertEqual(bootstrap.source_role("unknown", {}), ("unclassified", True))
+        self.assertEqual(bootstrap.source_role("germany", {"kind": "germany"}), ("germany", True))
+        self.assertEqual(bootstrap.source_role("provider", {"kind": "external", "sqlEnabled": False}),
+                         ("external-package-gtfs", False))
+
     def test_published_calendar_covers_nonservice_days_without_bridging_unknown_gaps(self):
         f = fixtures.UnifiedSQLiteTests("test_noop_and_preserved_stale")
         self.addCleanup(f.doCleanups)
