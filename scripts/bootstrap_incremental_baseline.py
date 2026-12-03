@@ -13,7 +13,7 @@ from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 
-from scripts.artifact_provenance import artifact_provenance, canonical_content_provenance
+from scripts.artifact_provenance import artifact_provenance, canonical_content_provenance, stop_data_artifact_provenance
 from scripts.incremental_build_planner import DEPENDENCIES, Manifest, read_object
 from scripts.incremental_unified_sqlite import assert_sealed, open_readonly, schema, source_registry
 from scripts.static_departures_ownership import OWNERSHIP_SCHEMA_VERSION, has_ownership_schema
@@ -110,7 +110,8 @@ def make_evidence(release, repository, metadata):
                  "austrian-artifacts.json", "external-artifacts", "source-bundles"):
         path = release / name
         if path.is_file() or (path.is_dir() and any(item.is_file() for item in path.rglob("*"))):
-            checksum, size = artifact_provenance(path)
+            checksum, size = (stop_data_artifact_provenance(path) if name == "stop-data"
+                              else artifact_provenance(path))
             assets[name] = {"sha256": checksum, "size": size}
     if not {"stop-data", "gtfs-artifacts.json"} <= assets.keys():
         raise ValueError("missing mandatory release artifacts")

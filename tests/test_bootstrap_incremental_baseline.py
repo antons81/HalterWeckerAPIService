@@ -5,6 +5,7 @@ import sqlite3
 import unittest
 
 from scripts import bootstrap_incremental_baseline as bootstrap
+from scripts.artifact_provenance import directory_artifact_provenance, stop_data_artifact_provenance
 from scripts.incremental_build_planner import Manifest, Operation, build_plan, load_baseline
 from tests import test_incremental_unified_sqlite as fixtures
 from tests.test_incremental_build_planner import sha
@@ -25,6 +26,10 @@ class BootstrapTests(unittest.TestCase):
         stop_data = f.release / "stop-data"
         stop_data.mkdir()
         (stop_data / "manifest.json").write_text(json.dumps(metadata | {"version": "fixture"}))
+        expected_stop_digest, expected_stop_size = directory_artifact_provenance(stop_data)
+        runtime_manifest = stop_data / "manifest" / "transit-radar-cities.json"
+        runtime_manifest.parent.mkdir()
+        runtime_manifest.write_text('{"cities":[]}')
         (f.release / "gtfs-artifacts.json").write_text(json.dumps({"external": {
             key: {"sha256": entry["sha256"], "status": "preserved-stale" if key == "vor" else "unchanged"}
             for key, entry in f.sources.items()
@@ -41,6 +46,11 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(before_files, set(f.release.iterdir()))
         encoded = json.loads(metadata_path.read_text())["incrementalBuild"]
         self.assertEqual(encoded["artifactDigests"]["departures.sqlite"]["sha256"], before)
+        self.assertEqual(encoded["artifactDigests"]["stop-data"]["sha256"], expected_stop_digest)
+        runtime_manifest.write_text('{"cities":[{"id":"wien"}]}')
+        self.assertEqual(stop_data_artifact_provenance(stop_data), (expected_stop_digest, expected_stop_size))
+        (stop_data / "manifest.json").write_text("{}")
+        self.assertNotEqual(stop_data_artifact_provenance(stop_data)[0], expected_stop_digest)
         self.assertEqual(encoded["sources"]["vor"]["status"], "preserved-stale")
         self.assertFalse(encoded["sources"]["kyiv:supplemental-stop-catalog"]["sqlOwnershipWitness"])
         _, inventory, baseline = load_baseline(f.release)

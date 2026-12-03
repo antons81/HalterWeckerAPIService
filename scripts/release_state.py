@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Mapping
 
 if __package__:
-    from .artifact_provenance import artifact_provenance
+    from .artifact_provenance import artifact_provenance, stop_data_artifact_provenance
     from .gtfs_failure_report import verify_preflight_checkpoint
     from .ireland_artifact_snapshot import validate_ireland_release_snapshot
 else:
-    from artifact_provenance import artifact_provenance
+    from artifact_provenance import artifact_provenance, stop_data_artifact_provenance
     from gtfs_failure_report import verify_preflight_checkpoint
     from ireland_artifact_snapshot import validate_ireland_release_snapshot
 
@@ -74,7 +74,6 @@ INTEGRITY_OPTIONAL_PATHS = (
     "kyiv-supplemental-stop-catalog.json",
 )
 INTEGRITY_STATIC_PATHS = ("departures.sqlite",)
-MUTABLE_RUNTIME_MANIFEST = "manifest/transit-radar-cities.json"
 
 
 class ResumeError(ValueError):
@@ -214,46 +213,13 @@ def _candidate_integrity_evidence(
             raise ResumeError(f"integrity artifact is missing: {path}")
         try:
             if relative == "stop-data":
-                digest, size = _stop_data_integrity_provenance(path)
+                digest, size = stop_data_artifact_provenance(path)
             else:
                 digest, size = artifact_provenance(path)
         except (OSError, ValueError) as error:
             raise ResumeError(f"cannot fingerprint integrity artifact {path}") from error
         files[relative] = {"sha256": digest, "size": size}
     return {"schemaVersion": INTEGRITY_SCHEMA_VERSION, "files": files}
-
-
-def _stop_data_integrity_provenance(path: Path) -> tuple[str, int]:
-    runtime_manifest = path / MUTABLE_RUNTIME_MANIFEST
-    if runtime_manifest.exists():
-        try:
-            payload = json.loads(runtime_manifest.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError("runtime transit radar manifest is invalid") from error
-        if not isinstance(payload, dict) or not isinstance(payload.get("cities"), list):
-            raise ValueError("runtime transit radar manifest is invalid")
-
-    # The manifest updater refreshes this runtime-owned file after activation.
-    digest_builder = hashlib.sha256()
-    total_size = 0
-    files = sorted(
-        item
-        for item in path.rglob("*")
-        if item.is_file() and item.relative_to(path).as_posix() != MUTABLE_RUNTIME_MANIFEST
-    )
-    if not files:
-        raise ValueError(f"Artifact directory is empty: {path}")
-    for file_path in files:
-        relative_path = file_path.relative_to(path).as_posix().encode("utf-8")
-        digest_builder.update(len(relative_path).to_bytes(8, "big"))
-        digest_builder.update(relative_path)
-        file_size = file_path.stat().st_size
-        total_size += file_size
-        digest_builder.update(file_size.to_bytes(8, "big"))
-        with file_path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest_builder.update(chunk)
-    return digest_builder.hexdigest(), total_size
 
 
 def _validated_integrity_payload(
@@ -333,7 +299,7 @@ def verify_candidate_stop_data(release_dir: Path) -> None:
         raise ResumeError("stop-data preflight requires a completed static-departures checkpoint")
     path = release_dir / "stop-data"
     _validate_integrity_tree(path)
-    digest, size = _stop_data_integrity_provenance(path)
+    digest, size = stop_data_artifact_provenance(path)
     if state["candidateIntegrity"]["files"]["stop-data"] != {"sha256": digest, "size": size}:
         raise ResumeError("candidate integrity evidence mismatch: stop-data")
 
@@ -434,7 +400,7 @@ def write_state(
             raise ResumeError("GTFS preflight receipt is a symlink")
         payload["buildIntegrity"] = {
             "preflightSHA256": artifact_provenance(receipt)[0],
-            "stopDataSHA256": _stop_data_integrity_provenance(release_dir / "stop-data")[0],
+            "stopDataSHA256": stop_data_artifact_provenance(release_dir / "stop-data")[0],
         }
     if candidate_integrity is not None:
         payload["candidateIntegrity"] = candidate_integrity
@@ -641,7 +607,7 @@ def _validate_candidate(
         _validate_integrity_tree(release_dir / "stop-data")
         if build_integrity != {
             "preflightSHA256": artifact_provenance(receipt)[0],
-            "stopDataSHA256": _stop_data_integrity_provenance(release_dir / "stop-data")[0],
+            "stopDataSHA256": stop_data_artifact_provenance(release_dir / "stop-data")[0],
         }:
             raise ResumeError("build checkpoint integrity evidence mismatch")
     _validate_required_artifacts(release_dir)

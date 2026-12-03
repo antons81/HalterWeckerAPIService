@@ -18,10 +18,11 @@ def file_artifact_provenance(path: Path) -> tuple[str, int]:
     return digest_builder.hexdigest(), total_size
 
 
-def directory_artifact_provenance(path: Path) -> tuple[str, int]:
+def directory_artifact_provenance(path: Path, *, excluded: frozenset[str] = frozenset()) -> tuple[str, int]:
     digest_builder = hashlib.sha256()
     total_size = 0
-    files = sorted(item for item in path.rglob("*") if item.is_file())
+    files = sorted(item for item in path.rglob("*")
+                   if item.is_file() and item.relative_to(path).as_posix() not in excluded)
     if not files:
         raise ValueError(f"Artifact directory is empty: {path}")
     for file_path in files:
@@ -35,6 +36,22 @@ def directory_artifact_provenance(path: Path) -> tuple[str, int]:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 digest_builder.update(chunk)
     return digest_builder.hexdigest(), total_size
+
+
+def stop_data_artifact_provenance(path: Path) -> tuple[str, int]:
+    """Hash the build tree while checking the separately refreshed radar manifest."""
+    relative = "manifest/transit-radar-cities.json"
+    runtime = path / relative
+    if runtime.exists() or runtime.is_symlink():
+        if runtime.is_symlink() or not runtime.is_file():
+            raise ValueError("runtime transit radar manifest is not a regular file")
+        try:
+            payload = json.loads(runtime.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError("runtime transit radar manifest is invalid") from error
+        if not isinstance(payload, dict) or not isinstance(payload.get("cities"), list):
+            raise ValueError("runtime transit radar manifest is invalid")
+    return directory_artifact_provenance(path, excluded=frozenset({relative}))
 
 
 def artifact_provenance(path: Path) -> tuple[str, int]:
