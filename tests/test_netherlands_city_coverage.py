@@ -5,8 +5,9 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from datetime import date
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -54,7 +55,11 @@ class NetherlandsCityCoverageTests(unittest.TestCase):
             )
             self.assertTrue((output / "routes" / "venlo.json").exists())
             departures = json.loads((output / "departures" / "venlo.json").read_text())
-            self.assertIn("venlo-stop", departures["stops"])
+            today = datetime.now(ZoneInfo("Europe/Amsterdam")).date()
+            self.assertEqual(
+                [row["serviceDate"] for row in departures["stops"]["venlo-stop"]],
+                [today.isoformat(), (today + timedelta(days=1)).isoformat()],
+            )
             self.assertEqual(len([entry for entry in manifest if entry["id"] == "venlo"]), 1)
 
     @staticmethod
@@ -84,9 +89,11 @@ class NetherlandsCityCoverageTests(unittest.TestCase):
                 "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
                 "trip-1,08:00:00,08:00:00,venlo-stop,1\n",
             )
+            today = datetime.now(ZoneInfo("Europe/Amsterdam")).date()
+            tomorrow = today + timedelta(days=1)
             archive.writestr(
                 "calendar_dates.txt",
-                f"service_id,date,exception_type\nservice-1,{date.today():%Y%m%d},1\n",
+                f"service_id,date,exception_type\nservice-1,{today:%Y%m%d},1\nservice-1,{tomorrow:%Y%m%d},1\n",
             )
 
 

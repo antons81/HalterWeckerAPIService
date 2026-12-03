@@ -16,9 +16,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
 
-from artifact_provenance import artifact_provenance
-from gtfs_failure_report import verify_preflight_checkpoint
-from ireland_artifact_snapshot import validate_ireland_release_snapshot
+if __package__:
+    from .artifact_provenance import artifact_provenance
+    from .gtfs_failure_report import verify_preflight_checkpoint
+    from .ireland_artifact_snapshot import validate_ireland_release_snapshot
+else:
+    from artifact_provenance import artifact_provenance
+    from gtfs_failure_report import verify_preflight_checkpoint
+    from ireland_artifact_snapshot import validate_ireland_release_snapshot
 
 
 STATE_FILE_NAME = "release-state.json"
@@ -318,6 +323,19 @@ def _verify_candidate_integrity(
     current = _candidate_integrity_evidence(release_dir, completed_stage)
     if stored != current:
         raise ResumeError("candidate integrity evidence mismatch")
+
+
+def verify_candidate_stop_data(release_dir: Path) -> None:
+    """Check the sealed stop-data tree without hashing the SQLite database again."""
+    state = read_state(release_dir, release_dir.name)
+    stage = str(state["completedStage"])
+    if STAGE_ORDER[stage] < STAGE_ORDER["static-departures"]:
+        raise ResumeError("stop-data preflight requires a completed static-departures checkpoint")
+    path = release_dir / "stop-data"
+    _validate_integrity_tree(path)
+    digest, size = _stop_data_integrity_provenance(path)
+    if state["candidateIntegrity"]["files"]["stop-data"] != {"sha256": digest, "size": size}:
+        raise ResumeError("candidate integrity evidence mismatch: stop-data")
 
 
 def _bootstrap_transition(

@@ -60,7 +60,7 @@ def _value(row, key):
     return str(row.get(key) or "").strip()
 
 
-def _calendar(archive, days):
+def service_date_masks(archive, days):
     service = {}
     encoded = [day.strftime("%Y%m%d") for day in days]
     with _table(archive, "calendar.txt", ("service_id", "start_date", "end_date", *WEEKDAYS), optional=True) as rows:
@@ -133,7 +133,7 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
                     raise UnusableGTFS("route ID budget exceeded")
     if not routes:
         raise UnusableGTFS("no routes in scope")
-    service = _calendar(archive, days)
+    service = service_date_masks(archive, days)
     if not any(service.values()):
         raise UnusableGTFS(f"no linked scheduled stop_times: no active calendar dates for {days[0]} through {days[-1]}")
 

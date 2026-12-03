@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from scripts.release_state import REQUIRED_DIRECTORIES, ResumeError, write_state
 from scripts.static_departures_coverage import CityCoverageError, scheduled_stop, package_generation, require_preserved_schedules, validate_city_coverage
 
 
@@ -374,6 +375,50 @@ class CityCoverageTests(unittest.TestCase):
         }))
         with self.assertRaisesRegex(CityCoverageError, "package-only city has no schedule"):
             self.validate()
+
+    def test_sealed_package_crosses_midnight_and_rejects_later_mutation(self):
+        city = "small-non-pilot-city"
+        self.package_cities.add(city)
+        self.sources = [source for source in self.sources if source["id"] != "non-pilot-" + city]
+        self.mutate_database("DELETE FROM provider_city_modes WHERE city_id=?", (city,))
+        (self.release / "release.json").unlink()
+        (self.release / "release-metadata.json").write_text(json.dumps({"releaseID": "candidate"}))
+        for name in ("gtfs-artifacts.json", "custom-gtfs-artifacts.json"):
+            (self.release / name).write_text("{}")
+        for name in REQUIRED_DIRECTORIES:
+            (self.stop_root / name).mkdir(exist_ok=True)
+        config = self.root / "config"
+        config.mkdir()
+        (config / "cities.json").write_text(json.dumps([{
+            "id": city, "transitRadar": {"adapter": "netherlands"},
+        }]))
+        path = self.stop_root / "departures" / f"{city}.json"
+        payload = {
+            "generatedAt": "20261009",
+            "stops": {city + "-stop": [
+                {"p": "08:00:00", "serviceDate": "2026-10-10"},
+                {"p": "08:00:00", "serviceDate": "2026-10-11"},
+            ]},
+        }
+
+        def seal(document):
+            path.write_text(json.dumps(document))
+            write_state(self.release, release_id="candidate", completed_stage="static-departures",
+                        build_fingerprint="fixture")
+
+        seal(payload)
+        coverage = self.validate(runtime=(), reference=self.root)
+        self.assertIn({"cityID": city, "stopCount": 1}, coverage["packageChecks"])
+
+        payload["stops"][city + "-stop"].pop()
+        path.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(ResumeError, "integrity evidence mismatch: stop-data"):
+            self.validate(runtime=(), reference=self.root)
+
+        (self.release / "release-state.json").unlink()
+        seal(payload)
+        with self.assertRaisesRegex(CityCoverageError, "no scheduled service for today and tomorrow"):
+            self.validate(runtime=(), reference=self.root)
 
     def add_berlin_overlay(self, *, tomorrow: bool):
         city = "berlin"

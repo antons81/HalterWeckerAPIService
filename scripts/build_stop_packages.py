@@ -28,6 +28,7 @@ import zipfile
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Iterable
+from zoneinfo import ZoneInfo
 import resource
 
 try:
@@ -2843,26 +2844,30 @@ def build_nl_departure_index(
     if not nl_ids:
         return
 
-    today_str = date.today().strftime("%Y%m%d")
-    active_service_ids = set()
-    for row in iter_table(archive, "calendar_dates.txt"):
-        if row.get("date") == today_str and row.get("exception_type") == "1":
-            active_service_ids.add(str(row["service_id"]))
+    if __package__:
+        from .gtfs_early_validation import service_date_masks
+    else:
+        from gtfs_early_validation import service_date_masks
 
-    if not active_service_ids:
-        print("[NL-Departures] no active service IDs for today, skipping")
+    today = datetime.now(ZoneInfo("Europe/Amsterdam")).date()
+    days = tuple(today + timedelta(days=offset) for offset in range(3))
+    service = service_date_masks(archive, days)
+    if not any(service.values()):
+        print("[NL-Departures] no active service IDs in the package window, skipping")
         return
 
     routes = {str(row["route_id"]): row for row in load_table(archive, "routes.txt")}
-    trip_meta: dict[str, dict[str, str]] = {}
+    trip_meta: dict[str, dict[str, object]] = {}
     for trip in iter_table(archive, "trips.txt"):
         sid = str(trip.get("service_id", ""))
         tid = str(trip.get("trip_id", ""))
-        if sid in active_service_ids and tid:
+        active_days = service.get(sid, 0)
+        if active_days and tid:
             trip_meta[tid] = {
                 "route_id": str(trip.get("route_id", "")),
                 "headsign": str(trip.get("trip_headsign", "") or ""),
                 "direction_id": str(trip.get("direction_id", "0")),
+                "service_dates": tuple(day.isoformat() for i, day in enumerate(days) if active_days & (1 << i)),
             }
 
     stop_deps: dict[str, list[tuple[str, str]]] = {}
@@ -2899,12 +2904,14 @@ def build_nl_departure_index(
                     "h": trip_meta[tid]["headsign"],
                     "d": trip_meta[tid]["direction_id"],
                     "p": dep_time,
+                    "serviceDate": service_date,
                 }
                 for dep_time, tid in deps
+                for service_date in trip_meta[tid]["service_dates"]
             ]
 
         payload = {
-            "generatedAt": today_str,
+            "generatedAt": today.strftime("%Y%m%d"),
             "stops": departures_by_stop,
         }
         (departures_directory / f"{city_id}.json").write_text(

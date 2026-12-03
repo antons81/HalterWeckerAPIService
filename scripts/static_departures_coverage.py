@@ -16,6 +16,7 @@ from scripts.artifact_provenance import artifact_provenance
 from scripts.build_stop_packages import nl_city_ids
 from scripts.external_gtfs import load_external_cities, load_external_gtfs_sources
 from scripts.release_integrity import unavailable_sources
+from scripts.release_state import verify_candidate_stop_data
 from scripts.static_departures_fallback import FALLBACK_PROFILE, excluded_fallback_providers
 from services.static_departures_runtime import load_release_manifest
 from services.gtfs_board_window import service_day_epoch
@@ -182,6 +183,15 @@ def validate_city_coverage(
     ):
         raise CityCoverageError("fallback database hash/size does not match candidate")
     package_cities = _package_cities(repository)
+    sealed_package_check = full_database_candidate and reference is not None
+    dutch_cities = set()
+    if sealed_package_check and package_cities & cities.keys():
+        if stop_root != release / "stop-data":
+            raise CityCoverageError("sealed candidate must use the canonical stop-data directory")
+        dutch_cities = set(
+            nl_city_ids(json.loads((repository / "config/cities.json").read_text(encoding="utf-8")))
+        )
+        verify_candidate_stop_data(release)
     manifest = None if full_database_candidate else load_release_manifest(release, provider_ids=runtime)
     common_database = database if full_database_candidate else manifest.common_database_path
     checks = []
@@ -257,7 +267,17 @@ def validate_city_coverage(
                     isinstance(rows, list) and rows for rows in departures["stops"].values()
                 ) and require_current_schedules:
                     raise CityCoverageError(f"package-only city has no schedule: {city}")
-                if package_generation(departures) != stop_manifest.get("version"):
+                if sealed_package_check and city in dutch_cities:
+                    witnessed_dates = {
+                        row.get("serviceDate")
+                        for rows in departures["stops"].values() if isinstance(rows, list)
+                        for row in rows if isinstance(row, dict) and row.get("p")
+                        and isinstance(row.get("serviceDate"), str)
+                    }
+                    required_dates = {today.isoformat(), (today + timedelta(days=1)).isoformat()}
+                    if not required_dates <= witnessed_dates:
+                        raise CityCoverageError(f"Dutch package has no scheduled service for today and tomorrow: {city}")
+                if not sealed_package_check and package_generation(departures) != stop_manifest.get("version"):
                     raise CityCoverageError(f"package-only city schedule belongs to a different generation: {city}")
                 package_checks.append({"cityID": city, "stopCount": len(departures["stops"])})
                 package_count += 1
