@@ -56,7 +56,7 @@ def fingerprints(paths, root):
     return {name: artifact_provenance(root / name)[0] for name in sorted(paths)}
 
 
-def source_dependencies(config, repository, generator_hashes, importer_hashes, schema_hash):
+def source_dependencies(config, repository, generator_hashes, importer_hashes, schema_hash, *, source_id=None):
     configured = config.get("source", {})
     city_file = configured.get("cities")
     city_hash = artifact_provenance(repository / city_file)[0] if city_file else None
@@ -69,6 +69,9 @@ def source_dependencies(config, repository, generator_hashes, importer_hashes, s
         "indexes": [schema_hash, importer_hashes],
         "calendar": [config.get("timezone"), importer_hashes],
     }
+    if source_id == "kyiv-systems":
+        groups["config"].append(artifact_provenance(repository / "config/kyiv-systems-resources.json")[0])
+        groups["stops"].append(artifact_provenance(repository / "scripts/kyiv_open_data.py")[0])
     return {name: digest(groups[name], name) for name in DEPENDENCIES}
 
 
@@ -234,7 +237,9 @@ def make_evidence(release, repository, metadata):
                     raise ValueError(f"duplicate component for {key}")
                 components[component] = archive_fields(item)
             configured = config.get("source", {})
-            dependencies = source_dependencies(config, repository, generator_hashes, importer_hashes, schema_hash)
+            dependencies = source_dependencies(
+                config, repository, generator_hashes, importer_hashes, schema_hash, source_id=key,
+            )
             scope = bool(owned and window and key in {"cta-chicago", "stm-montreal"}
                          and not config.get("mergeGroup") and not config.get("agencyID"))
             limitations = []
@@ -273,6 +278,19 @@ def make_evidence(release, repository, metadata):
             "seal": "stop-data",
             "generatorInputSHA256": receipt.get("sha256"),
         }
+        if source_id == "kyiv-systems":
+            from scripts.kyiv_open_data import recurring_schedule_fingerprint, validate_kyiv_systems_artifact
+
+            path = release / "stop-data/transit/kyiv-systems.json"
+            payload = validate_kyiv_systems_artifact(path)
+            if payload["source"]["contentDigest"] != entry["sha256"]:
+                raise ValueError("published Kyiv systems input fingerprint mismatch")
+            configuration = read_object(repository / "config/kyiv-systems-resources.json")
+            entry["publishedOutputEvidence"].update({
+                "generatorInputSHA256": payload["source"]["contentDigest"],
+                "calendarSemantics": "RECURRING_SCHEDULE",
+                "scheduleFingerprint": recurring_schedule_fingerprint(path, configuration),
+            })
 
     result = {
         "schemaVersion": 1,

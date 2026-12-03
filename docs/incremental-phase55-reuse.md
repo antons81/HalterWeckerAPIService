@@ -19,11 +19,18 @@ Recovered decisions are kept in memory.
 - Swiss records the input SHA-256 after completing the standalone index. The
   city indexes record rule coverage separately from departures. Verification
   checks index schema, coverage, referenced stop files and city stop IDs.
-- The supplemental Kyiv stop catalog uses sealed static outputs and matching
-  fingerprints. The Kyiv systems artifact verifies its source content hash
-  and structure. Its deployed format supplies weekday and holiday categories
-  and hours of operation, but no dated applicability or dated holiday
-  authority. REUSE stays blocked for Kyiv systems.
+- The supplemental Kyiv stop catalog is static. Kyiv Systems is a
+  **RECURRING_SCHEDULE** with static station hours and reference material.
+  HalteWecker computes departures for the requested day. Metro and funicular
+  use first and last departures and weekday/weekend headways. City Express
+  uses the daily and weekdays-only categories. The artifact has no dated
+  service materialization, effective dates or dated holiday exceptions.
+  REUSE requires a successful online upstream verification, the same accepted
+  resource digest, matching configuration and generator fingerprints, a sealed
+  published output, and matching fingerprints of the complete recurring rules.
+  Offline and preserved-stale manifests do not grant new Kyiv Systems REUSE
+  evidence. The artifact schema and the client's existing headway defaults
+  are unchanged.
 
 Bootstrap records the sealed output scope and generator receipt fingerprint.
 Existing independent-calendar and scoped-mutation permissions remain in effect.
@@ -34,21 +41,49 @@ Generate the matrix with `python3 -B -m scripts.artifact_reuse_evidence`.
 Its 115 rows describe policy and prerequisites. They do not attest production
 compatibility.
 
-## Published release 20261203T072840CET-2854556
+## Next scheduled full build
 
-RNV and VBB have matching input receipts. The release lacks VBB city-calendar
-evidence and the RNV generated-city receipt. Netherlands and Swiss lack the
-corresponding generator receipts. Swiss also lacks the versioned coverage
-schema. The Kyiv systems semantic input hash matches, but the upstream
-calendar has no effective dates. The published-snapshot replay remains
-FULL_REBUILD. It is not a live upstream verification.
+Enable Bootstrap through the existing pipeline configuration. Keep
+`HALTEWECKER_INCREMENTAL_PRODUCTION=0`. The scheduled full pipeline still
+generates and imports data and publishes through the existing mechanism.
 
-The read-only seal check matched the committed metadata, stop-data and the
-48,620,851,200-byte SQLite database
-(`03df0d997e8bce94bb302c04043e73f4af6558e1a97208cb34d08a105e2ae6d7`).
-The release pointer stayed stable. Replay with a requested 3–4 December
-window for the dated package sources gave 101 REUSE, nine PRESERVED_STALE,
-three source-level FULL_REBUILD decisions and two SKIPPED_UNAVAILABLE
-sources. RNV and Kyiv systems retain operation-evidence blockers even
-though their individual work class is REUSE. No new reuse was granted on
-this historical snapshot.
+| Source | Evidence expected in the new release |
+| --- | --- |
+| Netherlands | `stop-data/provenance/input-artifacts.json` contains the input SHA-256. City departure packages have `coveredDates`. A preserved package has no new generator receipt. |
+| VBB | The input SHA-256 and `stop-data/provenance/vbb-calendar/{city}.json` record coverage and the hourly packages for each configured city. |
+| RNV | The input SHA-256 and `generatedCities` accompany the linked static route and trip network. |
+| Swiss | The input SHA-256, `swiss-static/manifest.json` schema version and per-city `coveredDates` attest the standalone index. |
+| Kyiv Systems | `incrementalBuild.sources.kyiv-systems.publishedOutputEvidence` has the sealed artifact scope, accepted resource SHA-256, `RECURRING_SCHEDULE` and `scheduleFingerprint`. An unsupported resource contract leaves the fingerprint empty and produces no REUSE proof. |
+
+### Post-build verification
+
+1. Confirm pipeline success, the active release ID and the final `commit`
+   checkpoint. Confirm `incrementalBuild` was recorded on the
+   candidate-validation to static-departures transition.
+2. Check the five artifact evidence entries above against the upstream
+   manifests and generated files. For Kyiv Systems confirm the resource and
+   schedule fingerprints are present. Check the expected number of providers
+   and report any active optional outages.
+3. Build a verified online manifest in an isolated workspace for the desired
+   window. Feed it to the existing planner in dry-run mode. It verifies the
+   shared SQLite and immutable stop-data seals. Record blockers and check the
+   release pointer remained stable.
+4. Verify the normal production API readiness signals separately. Enable no
+   incremental execution as part of this verification.
+
+## Independently changed Kyiv Systems
+
+`build_kyiv_systems_asset_for_release` can regenerate the JSON in a detached
+release without opening or rebuilding SQLite. An incremental publication
+operation for this standalone artifact is not enabled. A future executor must
+bind the regenerated input provenance to the new release, seal the new
+stop-data tree and pass the existing release validation and preflight before
+atomic publication. The present planner fails closed on changed rules.
+
+## Historical production snapshot
+
+The earlier read-only audit of `20261203T072840CET-2854556` confirmed matching
+SQLite, committed metadata and stop-data seals. That snapshot predates the
+new output evidence. This change does not require reconstructing or modifying
+it. Verify the next scheduled full release before admitting production
+incremental staging.

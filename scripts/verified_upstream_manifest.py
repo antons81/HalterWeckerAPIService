@@ -30,7 +30,7 @@ from scripts.incremental_build_planner import Manifest, Window, load_baseline, r
 from scripts.incremental_unified_sqlite import REPO, source_registry
 from scripts.kyiv_open_data import (
     KyivOpenDataError, KyivResourceCache, build_kyiv_systems_artifact, copy_validated_kyiv_systems_artifact,
-    validate_kyiv_systems_artifact,
+    recurring_schedule_fingerprint, validate_kyiv_systems_artifact,
 )
 
 GIB = 1024**3
@@ -246,7 +246,13 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
             artifact_sha = artifact_provenance(path)[0]
             if entry.get("artifactSha256") != artifact_sha:
                 raise ValueError("Kyiv systems file differs from its verified artifact fingerprint")
-            extra_provenance["artifactSha256"] = artifact_sha
+            extra_provenance.update({
+                "artifactSha256": artifact_sha,
+                "calendarSemantics": "RECURRING_SCHEDULE",
+                "scheduleFingerprint": recurring_schedule_fingerprint(
+                    path, read_object(REPO / "config/kyiv-systems-resources.json"),
+                ),
+            })
         checksum, size, catalog_status = verify_catalog(key, path, configs)
         if entry.get("sha256", checksum) != checksum or entry.get("size", size) != size:
             raise ValueError("catalog provenance mismatch")
@@ -347,7 +353,9 @@ def build_manifest(args, workspace: Path) -> dict:
                 "validation": "unavailable", "reason": outage_reason(entry),
             }
             continue
-        dependencies = source_dependencies(configs[key], REPO, generators, importers, previous.database_schema)
+        dependencies = source_dependencies(
+            configs[key], REPO, generators, importers, previous.database_schema, source_id=key,
+        )
         try:
             sources[key] = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
         except (ValueError, KeyError, OSError, zipfile.BadZipFile) as error:

@@ -726,6 +726,62 @@ def validate_kyiv_systems_artifact(path: Path) -> dict[str, Any]:
     return artifact
 
 
+def recurring_schedule_fingerprint(path: Path, configuration: dict[str, Any]) -> str | None:
+    """Identify a complete recurring schedule under the existing client contract."""
+    artifact = validate_kyiv_systems_artifact(path)
+    resources = {name: str(spec["resourceID"]) for name, spec in configuration["resources"].items()}
+    if (artifact.get("timezone") != "Europe/Kyiv"
+            or artifact["source"].get("provenanceIdentity") != "kyiv-systems-resources-v1"
+            or artifact["source"].get("resourceIDs") != resources):
+        return None
+
+    systems = artifact["systems"]
+    counts = configuration["expectedCounts"]
+    if (
+        len(systems["metro"]["stations"]) != counts["metroStations"]
+        or len(systems["funicular"]["stations"]) != counts["funicularStations"]
+        or len(systems["cityExpress"]["platforms"]) != counts["expressPlatforms"]
+        or len(systems["cityExpress"]["stopTimes"]) != counts["expressStopTimes"]
+    ):
+        return None
+
+    for name in ("metro", "funicular"):
+        system = systems[name]
+        stations = {row["id"] for row in system["stations"]}
+        if not any(row["stationID"] in stations and row.get("first") and row.get("last")
+                   for row in system["stopTimes"]):
+            return None
+        # The client preserves its own default headway for empty period values.
+        # Require the supplied weekday/weekend fields, not fabricated headways.
+        keys = ("weekdayForward", "weekdayReverse", "holidayForward", "holidayReverse")
+        if not system["periods"] or not all(
+            isinstance(row, dict) and all(isinstance(row.get(key), str) for key in keys)
+            for row in system["periods"]
+        ):
+            return None
+        if not system["calendar"] or not all(
+            isinstance(row, dict) and "opening" in row and "closing" in row
+            for row in system["calendar"]
+        ):
+            return None
+
+    express = systems["cityExpress"]
+    platforms = {row["id"] for row in express["platforms"]}
+    if not any(row["stationID"] in platforms and (row.get("arrival") or row.get("departure"))
+               for row in express["stopTimes"]):
+        return None
+    if any(str(row.get("service", "")).strip().lower() not in {"щоденно", "крім сб., нд."}
+           for row in express["stopTimes"]):
+        return None
+
+    # generatedAt and cache status are observation metadata, not client rules.
+    fingerprint, _ = canonical_content_provenance({
+        "schemaVersion": artifact["schemaVersion"], "timezone": artifact["timezone"],
+        "resourceIDs": resources, "systems": systems,
+    }, identity="kyiv-recurring-schedule-v1")
+    return fingerprint
+
+
 def copy_validated_kyiv_systems_artifact(source: Path, output: Path) -> Path:
     """Copy a previous artifact into staging without exposing a partial file."""
     validate_kyiv_systems_artifact(source)

@@ -97,15 +97,27 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
                    for key in ("poland-pila", "poland-suwalki")}
         old_entries, new_entries = {}, {}
         for key in matrix.keys() - skipped.keys():
-            old_entries[key] = source(baseline=True, operations=["REUSE", "CALENDAR_ONLY"])
+            operations = ["REUSE"]
+            if key == "cta-chicago":
+                operations.extend(("CALENDAR_ONLY", "SCOPED_UPDATE"))
+            old_entries[key] = source(baseline=True, operations=operations)
             new_entries[key] = source()
         old = Manifest.parse(evidence(old_entries, skippedSources=skipped), baseline=True)
-        for last, expected in (("2026-12-14", Operation.NOOP), ("2026-12-15", Operation.CALENDAR_ONLY)):
-            new_entries["cta-chicago"] = source(requiredWindow=window(last=last))
+        for chicago, expected in (
+            (source(), Operation.NOOP),
+            (source(requiredWindow=window(last="2026-12-15")), Operation.CALENDAR_ONLY),
+            (source("new checksum"), Operation.SCOPED_UPDATE),
+        ):
+            new_entries["cta-chicago"] = chicago
+            new_entries["germany"] = source(status="preserved-stale")
             new = Manifest.parse(evidence(new_entries, skippedSources=skipped), baseline=False)
             result = build_plan(new, old, set(old_entries), set())
             self.assertEqual(result["operation"], expected)
+            self.assertEqual(result["sources"]["germany"]["operation"], Operation.PRESERVED_STALE)
             self.assertEqual(set(result["skippedSources"]), set(skipped))
+        new_entries["vbb"]["dependencies"]["stops"] = source("incompatible generator")["sha256"]
+        new = Manifest.parse(evidence(new_entries, skippedSources=skipped), baseline=False)
+        self.assertEqual(build_plan(new, old, set(old_entries), set())["operation"], Operation.FULL_REBUILD)
 
     def test_dutch_window_uses_only_departures_at_published_stops(self):
         from datetime import date

@@ -178,9 +178,20 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
         window = None
         try:
             if key == "kyiv-systems":
+                from scripts.kyiv_open_data import recurring_schedule_fingerprint
+
+                published = metadata["incrementalBuild"]["sources"][key].get("publishedOutputEvidence", {})
+                fingerprint = current.live_recurring_fingerprint
+                if (not fingerprint or current.window is not None or previous.window is not None
+                        or published.get("calendarSemantics") != "RECURRING_SCHEDULE"
+                        or published.get("generatorInputSHA256") != checksum
+                        or published.get("scheduleFingerprint") != fingerprint):
+                    continue
                 validate_kyiv_systems_provenance(root, checksum)
-                continue
-            if key in {"vbb", "swiss", "netherlands"}:
+                config = read_object(repository / "config/kyiv-systems-resources.json")
+                if recurring_schedule_fingerprint(root / "transit/kyiv-systems.json", config) != fingerprint:
+                    continue
+            elif key in {"vbb", "swiss", "netherlands"}:
                 if current.window is None or not matches_generator_receipt(release, key, checksum):
                     continue
                 if key == "vbb":
@@ -225,7 +236,7 @@ def source_matrix(repository: Path):
         elif key == "rnv":
             calendar, reuse = "none for static network overlay", "sealed network and generated city receipt"
         elif key == "kyiv-systems":
-            calendar, reuse = "dated timetable authority required", "upstream schema has no dated validity evidence"
+            calendar, reuse = "weekly rules without effective dates", "fresh matching recurring rules and sealed output"
         else:
             calendar, reuse = "published window and verified upstream coverage", "requires published operation evidence"
         yield {
