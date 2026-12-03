@@ -3314,6 +3314,7 @@ def main(argv: list[str] | None = None) -> None:
             )
             timed_stage("netherlands", "routes", lambda: build_nl_route_index(nl_archive, nl_cities, output))
             timed_stage("netherlands", "departures", lambda: build_nl_departure_index(nl_archive, nl_cities, output))
+            record_input_provenance(output, "netherlands", args.nl_gtfs_url, nl_archive)
             manifest.sort(key=lambda city: (normalized(str(city["name"])), str(city["id"])))
         except Exception as error:
             if not args.allow_nl_failure:

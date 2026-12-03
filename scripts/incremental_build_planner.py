@@ -404,6 +404,9 @@ def main() -> int:
         if payload.get("baselineReleaseID", release_id) != release_id:
             raise ValueError("verified inputs target a different baseline release")
         candidate = Manifest.parse(payload, baseline=False)
+        if baseline is not None and "baselineReleaseID" in payload:
+            from scripts.artifact_reuse_evidence import verified_baseline
+            baseline = verified_baseline(release, baseline, candidate, Path(__file__).resolve().parents[1])
         removals = payload.get("removedSources", [])
         if not isinstance(removals, list):
             raise ValueError("removedSources must be an array of source IDs")
