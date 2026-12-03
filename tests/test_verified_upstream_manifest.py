@@ -1,0 +1,294 @@
+"""Regression coverage for the raw-input manifest and planner boundary."""
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+import urllib.error
+import zipfile
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from scripts import verified_upstream_manifest as builder
+from scripts.artifact_provenance import artifact_provenance
+from scripts.gtfs_early_validation import UnusableGTFS
+from scripts.gtfs_source_cache import GTFSArtifactCache
+from scripts.incremental_build_planner import Manifest, Operation, Window, build_plan
+from tests.test_gtfs_source_cache import FakeResponse
+from tests.test_incremental_build_planner import evidence, sha
+from tests.test_incremental_unified_sqlite import make_feed
+
+
+class VerifiedUpstreamTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        env = patch.dict(os.environ, {
+            "HALTEWECKER_GTFS_VALIDATION_WORKSPACE": str(self.root),
+            "HALTEWECKER_UPSTREAM_VERIFICATION": "1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.window = Window(date(2026, 12, 3), date(2026, 12, 4))
+        self.configs = {"germany": {"kind": "germany"}}
+        self.dependencies = {key: sha(key) for key in ("config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar")}
+
+    def receipt(self, name="feed", **fields):
+        path = self.root / f"{name}.zip"
+        make_feed(path, name)
+        checksum, size = artifact_provenance(path)
+        return {"sha256": checksum, "size": size, "path": str(path), **fields}
+
+    def verify(self, entry, previous=None):
+        return builder.verify_source("germany", entry, self.configs, self.root,
+                                     self.window, previous, self.dependencies)
+
+    def test_inventory_covers_production_and_detects_unsupported_supplement(self):
+        inventory = builder.configured_inputs(builder.REPO)
+        self.assertEqual(len(inventory), 115)
+        self.assertTrue({"poland-pila", "poland-suwalki", "vbb", "rnv", "swiss", "netherlands",
+                         builder.CATALOG, builder.SYSTEMS} <= inventory.keys())
+        registry = builder.source_registry(builder.REPO)
+        with patch.object(builder, "source_registry", return_value=registry | {
+            "new-feed": {"source": {"supplementalStopCatalog": {"resourceID": "new-resource"}}},
+        }):
+            with self.assertRaisesRegex(ValueError, "new-feed:supplemental-stop-catalog"):
+                builder.configured_inputs(builder.REPO)
+
+    def test_online_missing_configuration_stops_before_download(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "SWEDEN_GTFS_URL"):
+                builder.require_online_configuration(SimpleNamespace(mvo_env=None))
+
+    def test_http_and_checksum_and_planner_roundtrip(self):
+        entry = self.receipt()
+        first = self.verify(entry)
+        prior = Manifest.parse(evidence({"germany": first | {
+            "publishedWindow": first["coverage"], "operations": ["REUSE", "SCOPED_UPDATE"],
+        }}), baseline=True)
+        for status, decision in ((304, "HTTP 304"), (200, "checksum")):
+            with self.subTest(status=status):
+                result = self.verify(entry | {"httpStatus": status, "cacheDecision": decision},
+                                     prior.sources["germany"])
+                self.assertEqual(result["cacheReuseStatus"], decision)
+                self.assertEqual(result["httpStatus"], status)
+                plan = build_plan(Manifest.parse(evidence({"germany": result}), baseline=False),
+                                  prior, {"germany"}, set())
+                self.assertEqual(plan["operation"], Operation.NOOP)
+        changed = self.verify(self.receipt("replacement", httpStatus=200), prior.sources["germany"])
+        self.assertEqual(changed["reason"], "input-checksum-changed")
+        result = build_plan(Manifest.parse(evidence({"germany": changed}), baseline=False),
+                            prior, {"germany"}, set())
+        self.assertEqual(result["operation"], Operation.SCOPED_UPDATE)
+
+    def test_corrupt_mismatched_and_empty_inputs_block(self):
+        entry = self.receipt(httpStatus=304)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.verify(entry | {"sha256": sha("unrelated")})
+        path = Path(entry["path"])
+        path.write_bytes(b"not a zip")
+        with self.assertRaises(zipfile.BadZipFile):
+            self.verify(entry)
+        make_feed(path, "empty", count=0)
+        checksum, size = artifact_provenance(path)
+        with self.assertRaises(UnusableGTFS):
+            self.verify(entry | {"sha256": checksum, "size": size})
+
+    def test_cache_seed_does_not_share_mutable_files_and_304_fallback_is_validated(self):
+        source = self.root / "source-cache"
+        copy = self.root / "isolated"
+        old = self.receipt()
+        active = GTFSArtifactCache(source)
+        url = "https://example.test/gtfs"
+        with patch("scripts.gtfs_source_cache.urllib.request.urlopen", return_value=FakeResponse(
+            Path(old["path"]).read_bytes(), headers={"ETag": '"stable"'},
+        )):
+            head = active.resolve("germany", url, metadata_probe=False)
+        builder.cache_seed(source, copy)
+        cache = GTFSArtifactCache(copy)
+        self.assertFalse(head.path.samefile(copy / "germany/current.zip"))
+        self.assertTrue((copy / "germany/.lock").is_file())
+        state_file = head.path.with_name("state.json")
+        original_state = state_file.read_bytes()
+        validator = lambda path: builder.validate_timetable(
+            path, timezone_name="Europe/Berlin", today=self.window.start, days=2,
+        )
+        with patch("scripts.gtfs_source_cache.urllib.request.urlopen", side_effect=urllib.error.HTTPError(
+            url, 304, "unchanged", {}, None,
+        )):
+            accepted = cache.resolve("germany", url, metadata_probe=False, validator=validator)
+        self.assertEqual(accepted.reason, "HTTP 304")
+        transport = old | {"status": accepted.status}
+        builder.attach_transport(transport, accepted.path.parent)
+        self.assertEqual((transport["httpStatus"], transport["cacheDecision"]), (304, "HTTP 304"))
+        with patch("scripts.gtfs_source_cache.urllib.request.urlopen", return_value=FakeResponse(
+            Path(old["path"]).read_bytes(), headers={"ETag": '"new-validator"'},
+        )):
+            identical = cache.resolve("germany", url, metadata_probe=False, validator=validator)
+        self.assertEqual(identical.reason, "checksum")
+        builder.attach_transport(transport, identical.path.parent)
+        self.assertEqual((transport["httpStatus"], transport["cacheDecision"]), (200, "checksum"))
+        self.assertEqual(state_file.read_bytes(), original_state)
+        with patch("scripts.gtfs_source_cache.urllib.request.urlopen", return_value=FakeResponse(b"corrupt")):
+            fallback = cache.resolve("germany", url, allow_stale=True, metadata_probe=False, validator=validator)
+        self.assertEqual(fallback.status, "preserved-stale")
+        stale = self.verify(old | {"status": fallback.status})
+        self.assertEqual(stale["status"], "preserved-stale")
+        self.assertEqual(head.path.read_bytes(), Path(old["path"]).read_bytes())
+
+    def test_calendar_exclusion_does_not_remove_rule_coverage(self):
+        path = self.root / "exceptions.zip"
+        make_feed(path, "exceptions", exceptions=True)
+        checksum, size = artifact_provenance(path)
+        self.window = Window(date(2026, 11, 29), date(2026, 11, 30))
+        result = self.verify({"path": str(path), "sha256": checksum, "size": size})
+        self.assertEqual(result["calendarEvidence"]["serviceDates"], ["2026-11-30"])
+        self.assertEqual(result["coverage"], result["requiredWindow"])
+
+    def test_components_are_verified_and_changes_are_reported(self):
+        self.configs["germany"]["components"] = ["first", "second"]
+        one, two = self.receipt("one"), self.receipt("two")
+        components = [one | {"componentID": "first"}, two | {"componentID": "second"}]
+        bundle = self.receipt("bundle", componentSources=components)
+        original = self.verify(bundle)
+        old = Manifest.parse(evidence({"germany": original | {
+            "publishedWindow": original["coverage"],
+        }}), baseline=True)
+        updated_components = [components[0], self.receipt("three", componentID="second")]
+        updated = self.verify(bundle | {"componentSources": updated_components}, old.sources["germany"])
+        self.assertEqual(updated["reason"], "input-checksum-changed")
+        self.assertNotEqual(updated["components"]["second"]["sha256"], original["components"]["second"]["sha256"])
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            self.verify(bundle | {"componentSources": components[:1]})
+
+    def test_offline_optional_skip_and_recovery(self):
+        good = self.receipt()
+        configs = self.configs | {
+            key: {"source": {"classification": "optional"}, "kind": "external", "sqlEnabled": False}
+            for key in ("poland-pila", "poland-suwalki")
+        }
+        baseline = Manifest.parse(evidence({"germany": self.verify(good) | {
+            "publishedWindow": self.verify(good)["coverage"],
+        }}, skippedSources={key: {"status": "skipped-unavailable", "classification": "optional", "reason": "old"}
+                            for key in configs.keys() - self.configs.keys()}), baseline=True)
+        skipped = {"status": "skipped-unavailable", "reason": "HTTP 404 with credential-looking text"}
+        records = {"germany": good, "poland-pila": skipped, "poland-suwalki": skipped}
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        (inputs / "gtfs-artifacts.json").write_text(json.dumps({"external": records}))
+        args = SimpleNamespace(baseline=self.root, offline_inputs=inputs, valid_from="2026-12-03",
+                               valid_through="2026-12-04")
+        with patch.object(builder, "configured_inputs", return_value=configs), patch.object(
+            builder, "load_baseline", return_value=("baseline", {"germany"}, baseline),
+        ), patch.object(builder, "collect_online", side_effect=AssertionError("offline must not use upstream")):
+            payload = builder.build_manifest(args, self.root)
+            self.assertEqual(set(payload["skippedSources"]), {"poland-pila", "poland-suwalki"})
+            self.assertNotIn("credential", json.dumps(payload))
+            with patch.object(builder, "collect_local", return_value=records | {"poland-pila": good}), patch.object(
+                builder, "load_external_cities", return_value=[],
+            ):
+                recovered = builder.build_manifest(args, self.root)
+            self.assertEqual(recovered["sources"]["poland-pila"]["reason"], "optional-source-recovered")
+            with patch.object(builder, "collect_local", return_value={"germany": good}):
+                with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+                    builder.build_manifest(args, self.root)
+
+    def test_supplemental_catalog_fingerprint_changes_with_content(self):
+        configs = builder.configured_inputs(builder.REPO)
+        settings = configs["kyiv"]["source"]["supplementalStopCatalog"]
+        path = self.root / "catalog.json"
+        row = {settings["idField"]: "10", settings["nameField"]: "Stop", settings["latitudeField"]: 50.45,
+               settings["longitudeField"]: 30.52, settings.get("typeField", "type"): settings["allowedTypes"][0]}
+        path.write_text(json.dumps([row]))
+        old, _, _ = builder.verify_catalog(builder.CATALOG, path, configs)
+        path.write_text(json.dumps([row | {settings["nameField"]: "New name"}]))
+        new, _, _ = builder.verify_catalog(builder.CATALOG, path, configs)
+        self.assertNotEqual(old, new)
+
+    def test_offline_cli_verifies_full_configured_inventory_without_building(self):
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        workspace = self.root / "work"
+        workspace.mkdir()
+        inventory = builder.configured_inputs(builder.REPO)
+        records = {}
+        for key, config in inventory.items():
+            if key in {builder.SYSTEMS, builder.CATALOG}:
+                continue
+            if key in {"poland-pila", "poland-suwalki"}:
+                records[key] = {"status": "skipped-unavailable", "reason": "HTTP 404"}
+                continue
+            options = config.get("source")
+            cities = builder.load_external_cities(options, builder.REPO) if options else []
+            positions = [(city["latitude"], city["longitude"]) for city in cities] or [(48.2, 16.3)]
+            agency = config.get("agencyID") or "default"
+            path = inputs / f"{key}.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("agency.txt", f"agency_id,agency_name\n{agency},Fixture\n")
+                archive.writestr("routes.txt", f"route_id,route_type,agency_id\nr,3,{agency}\n")
+                archive.writestr("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\n" + "".join(
+                    f"s{i},Stop {i},{lat},{lon}\n" for i, (lat, lon) in enumerate(positions)
+                ))
+                archive.writestr("trips.txt", "route_id,service_id,trip_id\nr,svc,t\n")
+                archive.writestr("stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n" + "".join(
+                    f"t,s{i},{i + 1},08:00:00\n" for i in range(len(positions))
+                ))
+                archive.writestr("calendar.txt",
+                                 "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                                 "svc,1,1,1,1,1,1,1,20261201,20261231\n")
+            checksum, size = artifact_provenance(path)
+            record = {"path": path.name, "sha256": checksum, "size": size}
+            record["componentSources"] = [
+                record.copy() | {"componentID": component} for component in config.get("components", [])
+            ]
+            records[key] = record
+
+        settings = inventory["kyiv"]["source"]["supplementalStopCatalog"]
+        (inputs / "kyiv-supplemental-stop-catalog.json").write_text(json.dumps([{
+            settings["idField"]: "10", settings["nameField"]: "Stop", settings["latitudeField"]: 50.45,
+            settings["longitudeField"]: 30.52, settings.get("typeField", "type"): settings["allowedTypes"][0],
+        }]))
+        station = {"id": "st", "name": "Fixture", "latitude": 50.45, "longitude": 30.52}
+        schedule = {"topology": [], "interchanges": [], "stopTimes": [{"stationID": "st", "trainID": "t"}]}
+        metro = schedule | {"stations": [station], "periods": [], "calendar": []}
+        (inputs / "kyiv-systems.json").write_text(json.dumps({
+            "schemaVersion": 1, "cityID": "kyiv", "source": {"contentDigest": sha("systems"), "contentSize": 10},
+            "systems": {"metro": metro, "funicular": metro, "cityExpress": schedule | {"platforms": [station]}},
+        }))
+        records[builder.SYSTEMS] = {"artifactSha256": artifact_provenance(inputs / "kyiv-systems.json")[0]}
+        (inputs / "gtfs-artifacts.json").write_text(json.dumps({"external": records}))
+        baseline = self.root / "baseline"
+        baseline.mkdir()
+        prior = evidence({"germany": self.verify(self.receipt()) | {
+            "publishedWindow": {"validFrom": "2026-12-03", "validThrough": "2026-12-04"},
+        }})
+        (baseline / "release-metadata.json").write_text(json.dumps({
+            "releaseID": baseline.name, "incrementalBuild": prior,
+            "sourceArtifacts": {"germany": {"sha256": prior["sources"]["germany"]["sha256"]}},
+        }))
+        output = self.root / "result.json"
+        command = [
+            sys.executable, "-B", "-m", "scripts.verified_upstream_manifest",
+            "--offline-inputs", str(inputs), "--baseline", str(baseline), "--workspace-parent", str(workspace),
+            "--valid-from", "2026-12-03", "--valid-through", "2026-12-04", "--output", str(output),
+        ]
+        run = subprocess.run(command, cwd=builder.REPO, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+        manifest = Manifest.parse(json.loads(output.read_text()), baseline=False)
+        self.assertEqual(manifest.sources.keys() | manifest.skipped_sources.keys(), inventory.keys())
+        self.assertEqual(len(manifest.sources), 113)
+        self.assertEqual(list(workspace.iterdir()), [])
+        self.assertFalse(any(self.root.rglob("*.sqlite")))
+        (inputs / "kyiv-systems.json").write_text((inputs / "kyiv-systems.json").read_text() + "\n")
+        second_output = self.root / "must-not-exist.json"
+        failed = subprocess.run([*command[:-1], str(second_output)], cwd=builder.REPO,
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("kyiv-systems", failed.stderr)
+        self.assertFalse(second_output.exists())
+        self.assertEqual(list(workspace.iterdir()), [])

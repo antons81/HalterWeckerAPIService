@@ -13,7 +13,7 @@ import tempfile
 import time
 import zipfile
 from contextlib import ExitStack, closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -60,16 +60,25 @@ def _value(row, key):
     return str(row.get(key) or "").strip()
 
 
-def service_date_masks(archive, days):
+def service_date_masks(archive, days, *, periods=None):
     service = {}
     encoded = [day.strftime("%Y%m%d") for day in days]
     with _table(archive, "calendar.txt", ("service_id", "start_date", "end_date", *WEEKDAYS), optional=True) as rows:
         for row in rows:
             service_id = _value(row, "service_id")
-            mask = 0
+            mask = period = 0
+            start, end = _value(row, "start_date"), _value(row, "end_date")
+            if not any(_value(row, weekday) == "1" for weekday in WEEKDAYS):
+                continue
             for index, day in enumerate(days):
-                if _value(row, "start_date") <= encoded[index] <= _value(row, "end_date") and _value(row, WEEKDAYS[day.weekday()]) == "1":
-                    mask |= 1 << index
+                if start <= encoded[index] <= end:
+                    period |= 1 << index
+                    if _value(row, WEEKDAYS[day.weekday()]) == "1":
+                        mask |= 1 << index
+            if periods is not None and service_id and period:
+                periods[service_id] = periods.get(service_id, 0) | period
+                if len(periods) > MAX_CONTROL_IDS:
+                    raise UnusableGTFS("calendar period service ID budget exceeded")
             if service_id and mask:
                 service[service_id] = service.get(service_id, 0) | mask
                 if len(service) > MAX_CONTROL_IDS:
@@ -89,6 +98,10 @@ def service_date_masks(archive, days):
                 raise UnusableGTFS("calendar exception service ID budget exceeded")
     for service_id, mask in additions.items():
         service[service_id] = service.get(service_id, 0) | mask
+        if periods is not None:
+            periods[service_id] = periods.get(service_id, 0) | (mask & ~removals.get(service_id, 0))
+            if len(periods) > MAX_CONTROL_IDS:
+                raise UnusableGTFS("calendar period service ID budget exceeded")
     return {key: mask & ~removals.get(key, 0) for key, mask in service.items()}
 
 
@@ -109,12 +122,13 @@ def _stop_rows(archive, cities, find_cities, matched):
             yield stop_id, json.dumps(city_ids), _value(row, "parent_station")
 
 
-def _trip_rows(archive, routes, service):
+def _trip_rows(archive, routes, service, periods):
     with _table(archive, "trips.txt", ("trip_id", "route_id", "service_id")) as rows:
         for row in rows:
             trip = _value(row, "trip_id")
             if trip and _value(row, "route_id") in routes:
-                yield trip, service.get(_value(row, "service_id"), 0)
+                service_id = _value(row, "service_id")
+                yield trip, service.get(service_id, 0), periods.get(service_id, 0)
 
 
 def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
@@ -133,7 +147,8 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
                     raise UnusableGTFS("route ID budget exceeded")
     if not routes:
         raise UnusableGTFS("no routes in scope")
-    service = service_date_masks(archive, days)
+    periods = {}
+    service = service_date_masks(archive, days, periods=periods)
     if not any(service.values()):
         raise UnusableGTFS(f"no linked scheduled stop_times: no active calendar dates for {days[0]} through {days[-1]}")
 
@@ -146,7 +161,7 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
             database.execute("PRAGMA cache_size=-8192")
             database.execute(f"PRAGMA max_page_count={MAX_INDEX_BYTES // 4096}")
             database.execute("CREATE TABLE stops (id TEXT PRIMARY KEY, cities TEXT, parent TEXT) WITHOUT ROWID")
-            database.execute("CREATE TABLE trips (id TEXT PRIMARY KEY, days INTEGER) WITHOUT ROWID")
+            database.execute("CREATE TABLE trips (id TEXT PRIMARY KEY, days INTEGER, period INTEGER) WITHOUT ROWID")
             matched = set()
             count = database.executemany("INSERT OR IGNORE INTO stops VALUES (?, ?, ?)",
                                          _stop_rows(archive, cities, find_cities, matched)).rowcount
@@ -155,12 +170,12 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
             expected = {str(city["id"]) for city in cities}
             if expected - matched:
                 raise UnusableGTFS(f"no stops in geographic scope: {', '.join(sorted(expected - matched))}")
-            count = database.executemany("INSERT OR IGNORE INTO trips VALUES (?, ?)",
-                                         _trip_rows(archive, routes, service)).rowcount
+            count = database.executemany("INSERT OR IGNORE INTO trips VALUES (?, ?, ?)",
+                                         _trip_rows(archive, routes, service, periods)).rowcount
             if not count:
                 raise UnusableGTFS("no linked trips in scope")
 
-            covered = 0
+            covered = covered_period = 0
             served_cities = set()
             with _table(archive, "stop_times.txt", ("trip_id", "stop_id", "stop_sequence")) as rows:
                 if not {"arrival_time", "departure_time"}.intersection(rows.fieldnames):
@@ -170,12 +185,12 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
                     if not (trip_id and stop_id and (_value(row, "arrival_time") or _value(row, "departure_time"))):
                         continue
                     linked = database.execute(
-                        "SELECT trips.days, stops.cities, stops.parent FROM trips, stops "
+                        "SELECT trips.days, trips.period, stops.cities, stops.parent FROM trips, stops "
                         "WHERE trips.id=? AND stops.id=?", (trip_id, stop_id),
                     ).fetchone()
                     if linked is None:
                         continue
-                    mask, city_names, parent = linked
+                    mask, period, city_names, parent = linked
                     # The stop package can retain a valid parent of a served platform.
                     if mask and expected - served_cities:
                         served_cities.update(json.loads(city_names))
@@ -188,6 +203,8 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
                             city_names, parent = record
                             served_cities.update(json.loads(city_names))
                     covered |= mask
+                    if mask:
+                        covered_period |= period
                     if covered == (1 << len(days)) - 1 and expected <= served_cities:
                         break
             if expected - served_cities:
@@ -195,10 +212,11 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
             verified_dates = [day.isoformat() for i, day in enumerate(days) if covered & (1 << i)]
             if not verified_dates:
                 raise UnusableGTFS(f"no linked scheduled stop_times for {days[0]} through {days[-1]}")
+            coverage_dates = [day.isoformat() for i, day in enumerate(days) if covered_period & (1 << i)]
             pages = database.execute("PRAGMA page_count").fetchone()[0]
             page_size = database.execute("PRAGMA page_size").fetchone()[0]
     return {"checkedFrom": days[0].isoformat(), "checkedThrough": days[-1].isoformat(),
-            "serviceDates": verified_dates, "scratchBytes": pages * page_size}
+            "serviceDates": verified_dates, "coverageDates": coverage_dates, "scratchBytes": pages * page_size}
 
 
 def validate_timetable(path, *, timezone_name, cities=(), find_cities=None, agency_id="", today=None, days=VALIDATION_DAYS):
@@ -225,8 +243,16 @@ def validation_enabled():
 
 def make_validator(source_id, *, timezone_name, cities=(), find_cities=None, agency_id="", extra=None, days=VALIDATION_DAYS):
     def validate(path):
+        start = None
+        check_days = days
+        if os.environ.get("HALTEWECKER_UPSTREAM_VERIFICATION") == "1":
+            start = date.fromisoformat(os.environ["HALTEWECKER_UPSTREAM_VALID_FROM"])
+            end = date.fromisoformat(os.environ["HALTEWECKER_UPSTREAM_VALID_THROUGH"])
+            check_days = (end - start).days + 1
+            if not 1 <= check_days <= 31:
+                raise ValueError("invalid upstream verification window")
         result = validate_timetable(path, timezone_name=timezone_name, cities=cities,
-                                    find_cities=find_cities, agency_id=agency_id, days=days)
+                                    find_cities=find_cities, agency_id=agency_id, days=check_days, today=start)
         if extra is not None:
             extra(path)
         print(f"[GTFSEarlyValidation] source={source_id} " + json.dumps(result, sort_keys=True), flush=True)

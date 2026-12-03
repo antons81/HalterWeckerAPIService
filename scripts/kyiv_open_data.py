@@ -329,6 +329,8 @@ class KyivResourceCache:
                 return None
             payload = envelope.get("payload")
             modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            if os.environ.get("HALTEWECKER_UPSTREAM_VERIFICATION") == "1":
+                path.with_suffix(".verification-fallback").touch()
             return payload, modified_at
         except (OSError, TypeError, ValueError):
             return None

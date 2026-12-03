@@ -1,0 +1,446 @@
+"""Verify raw inputs and emit a manifest for the incremental build planner."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from scripts.artifact_provenance import artifact_provenance, canonical_content_provenance
+from scripts.bootstrap_incremental_baseline import (
+    GENERATORS, IMPORTER, NON_SQL_SOURCE_ROLES, accepted_records, digest, fingerprints,
+    source_dependencies, source_role,
+)
+from scripts.disk_budget import free_bytes, run_guarded
+from scripts.external_gtfs import (
+    load_external_cities, matching_external_cities, validate_kyiv_supplemental_catalog,
+)
+from scripts.gtfs_early_validation import validate_timetable
+from scripts.gtfs_source_cache import validate_gtfs_archive
+from scripts.incremental_build_planner import Manifest, Window, load_baseline, read_object
+from scripts.incremental_unified_sqlite import REPO, source_registry
+from scripts.kyiv_open_data import (
+    KyivOpenDataError, KyivResourceCache, build_kyiv_systems_artifact, copy_validated_kyiv_systems_artifact,
+    validate_kyiv_systems_artifact,
+)
+
+GIB = 1024**3
+SYSTEMS = "kyiv-systems"
+CATALOG = "kyiv:supplemental-stop-catalog"
+CUSTOM_INPUTS = ("vbb", "rnv")
+
+
+def configured_inputs(repository: Path) -> dict:
+    registry = source_registry(repository)
+    supplemental = {
+        f"{key}:supplemental-stop-catalog"
+        for key, entry in registry.items() if entry.get("source", {}).get("supplementalStopCatalog")
+    }
+    if supplemental != {CATALOG}:
+        raise ValueError(f"unsupported supplemental configuration: {sorted(supplemental ^ {CATALOG})}")
+    if registry.keys() & NON_SQL_SOURCE_ROLES.keys():
+        raise ValueError("provider registry overlaps a dedicated non-SQL input adapter")
+    return registry | {key: {} for key in NON_SQL_SOURCE_ROLES}
+
+
+def cache_seed(source: Path, destination: Path) -> None:
+    """Copy only cache heads and validators. Never share a writable inode."""
+    for parent in (Path("."), Path("austria")):
+        folder = source / parent
+        if not folder.is_dir():
+            continue
+        for entry in folder.iterdir():
+            if entry.is_symlink() or not entry.is_dir() or entry.name == "austria":
+                continue
+            archive, state = entry / "current.zip", entry / "state.json"
+            if not archive.is_file() or not state.is_file():
+                continue
+            target = destination / parent / entry.name
+            target.mkdir(parents=True)
+            shutil.copyfile(archive, target / archive.name)
+            shutil.copyfile(state, target / state.name)
+            (target / ".lock").touch()
+
+
+def require_online_configuration(args) -> None:
+    required = ("GTFS_URL", "SWISS_GTFS_URL", "NL_GTFS_URL", "VBB_GTFS_URL", "RNV_GTFS_URL", "SWEDEN_GTFS_URL")
+    missing = [key for key in required if not os.environ.get(key)]
+    if missing:
+        raise ValueError(f"online verification requires environment variables: {', '.join(missing)}")
+    if not args.mvo_env or not args.mvo_env.is_file():
+        raise ValueError("online verification requires a readable --mvo-env for Austrian feeds")
+
+
+def collect_online(args, workspace: Path) -> dict:
+    # The existing launchers also run as standalone scripts.
+    sys.path.append(str(REPO / "scripts"))
+    from prepare_custom_gtfs_artifacts import resolve_source
+    from gtfs_source_cache import GTFSArtifactCache
+
+    inputs = workspace / "inputs"
+    inputs.mkdir()
+    cache = workspace / "cache"
+    if args.seed_cache:
+        cache_seed(args.seed_cache, cache)
+    kyiv_cache = workspace / "kyiv-cache"
+    if args.seed_kyiv_cache:
+        kyiv_cache.mkdir()
+        for item in args.seed_kyiv_cache.glob("*.json"):
+            if not item.is_symlink() and item.is_file():
+                shutil.copyfile(item, kyiv_cache / item.name)
+    os.environ["KYIV_OPEN_DATA_CACHE_ROOT"] = str(kyiv_cache)
+    os.environ["HALTEWECKER_KYIV_STALE_CACHE_ROOT"] = str(cache)
+    os.environ["HALTEWECKER_GTFS_EARLY_VALIDATION"] = "1"
+    os.environ["HALTEWECKER_UPSTREAM_VERIFICATION"] = "1"
+    subprocess.run([
+        sys.executable, "-B", str(REPO / "scripts/download_austrian_gtfs.py"),
+        "--env-file", str(args.mvo_env), "--registry", str(REPO / "config/austrian-sources.json"),
+        "--output", str(workspace / "austria"), "--cache-root", str(cache),
+        "--output-json", str(inputs / "austrian-artifacts.json"),
+    ], check=True)
+    prepare = [
+        "--gtfs-url", os.environ["GTFS_URL"], "--swiss-gtfs-url", os.environ["SWISS_GTFS_URL"],
+        "--nl-gtfs-url", os.environ["NL_GTFS_URL"], "--cache-root", str(cache),
+        "--external-sources", str(REPO / "config/external-gtfs-sources.json"),
+        "--release-root", str(inputs), "--output", str(inputs / "gtfs-artifacts.json"),
+    ]
+    if os.environ.get("SWEDEN_GTFS_URL"):
+        prepare.extend(("--external-gtfs-url", f"sweden={os.environ['SWEDEN_GTFS_URL']}"))
+    launcher = str(REPO / "scripts/prepare_gtfs_artifacts.py")
+    previous_argv = sys.argv
+    try:
+        sys.argv = [launcher, *prepare]
+        runpy.run_path(launcher, run_name="__main__")
+    finally:
+        sys.argv = previous_argv
+    custom = {
+        key: resolve_source(GTFSArtifactCache(cache), key, os.environ[f"{key.upper()}_GTFS_URL"])
+        for key in CUSTOM_INPUTS
+    }
+    (inputs / "custom-gtfs-artifacts.json").write_text(json.dumps({"sources": custom}), encoding="utf-8")
+    systems_path = inputs / "kyiv-systems.json"
+    stale_systems = False
+    try:
+        build_kyiv_systems_artifact(
+            repository_root=REPO, output=systems_path, cache_root=workspace / "kyiv-cache",
+        )
+    except KyivOpenDataError:
+        previous = args.baseline / "stop-data/transit/kyiv-systems.json"
+        copy_validated_kyiv_systems_artifact(previous, systems_path)
+        stale_systems = True
+    records = collect_local(inputs)
+    records[SYSTEMS]["artifactSha256"] = artifact_provenance(systems_path)[0]
+    resource_cache = KyivResourceCache(kyiv_cache)
+    systems_specs = read_object(REPO / "config/kyiv-systems-resources.json")["resources"]
+    if stale_systems or any(used_catalog_cache(resource_cache, spec) for spec in systems_specs.values()):
+        records[SYSTEMS]["status"] = "preserved-stale"
+    catalog_spec = configured_inputs(REPO)["kyiv"]["source"]["supplementalStopCatalog"]
+    if used_catalog_cache(resource_cache, catalog_spec):
+        records[CATALOG]["status"] = "preserved-stale"
+    for key, entry in records.items():
+        attach_transport(entry, cache / key)
+        attach_transport(entry, cache / "austria" / key)
+        for component in entry.get("componentSources", []):
+            attach_transport(component, cache / f'{key}-{component["componentID"]}')
+    return records
+
+
+def used_catalog_cache(cache: KyivResourceCache, spec: dict) -> bool:
+    return cache.path_for(spec).with_suffix(".verification-fallback").is_file()
+
+
+def attach_transport(entry: dict, directory: Path) -> None:
+    receipt = directory / "verification.json"
+    if not receipt.is_file():
+        return
+    observed = read_object(receipt)
+    if observed.get("sha256") == entry.get("sha256") and observed.get("status") == entry.get("status"):
+        entry.update(transport(observed), cacheDecision=observed["cacheDecision"])
+        if observed.get("reason"):
+            entry["reason"] = observed["reason"]
+
+
+def collect_local(inputs: Path) -> dict:
+    records = accepted_records(inputs)
+    for source_id, filename in ((SYSTEMS, "kyiv-systems.json"), (CATALOG, "kyiv-supplemental-stop-catalog.json")):
+        path = inputs / filename
+        if path.is_file():
+            records[source_id] = records.get(source_id, {}) | {"path": str(path)}
+    return records
+
+
+def verify_catalog(source_id: str, path: Path, configs: dict) -> tuple[str, int, str]:
+    if source_id == SYSTEMS:
+        systems = validate_kyiv_systems_artifact(path)
+        fields = systems["source"]
+        status = "preserved-stale" if fields.get("provenanceStatus") == "preserved-stale" else "verified"
+        return fields["contentDigest"], fields["contentSize"], status
+    settings = configs["kyiv"]["source"]["supplementalStopCatalog"]
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    validate_kyiv_supplemental_catalog(payload, settings)
+    identity = ":".join(str(settings.get(key, "")) for key in ("resourceID", "downloadURL"))
+    checksum, size = canonical_content_provenance(payload, identity=identity)
+    return checksum, size, "verified"
+
+
+def verify_archive(path: Path, entry: dict) -> tuple[str, int]:
+    checksum, size = artifact_provenance(path) if path.is_dir() else validate_gtfs_archive(path)
+    if entry.get("sha256") != checksum or entry.get("size") != size:
+        raise ValueError("archive receipt checksum or size mismatch")
+    return checksum, size
+
+
+def transport(entry: dict) -> dict:
+    result = {}
+    for key in ("etag", "lastModified"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip() and value.strip().lower() != "none":
+            result[key] = value
+    if entry.get("httpStatus") in (200, 304):
+        result["httpStatus"] = entry["httpStatus"]
+    return result
+
+
+def outage_reason(entry: dict, *, fallback=False) -> str:
+    reason = entry.get("reason", "")
+    match = re.search(r"\bHTTP [45][0-9]{2}\b", reason) if isinstance(reason, str) else None
+    if match:
+        failure = match.group()
+    elif isinstance(reason, str) and "timed out" in reason.lower():
+        failure = "upstream timeout"
+    else:
+        failure = "upstream validation or download failed"
+    disposition = "using verified cache" if fallback else "no suitable verified cache"
+    return f"{failure}; {disposition}"
+
+
+def cache_status(entry: dict) -> str:
+    decisions = {"HTTP 304", "checksum", "downloaded", "remote metadata", "source-version",
+                 "local artifact", "updated", "unchanged", "preserved-stale", "snapshot"}
+    value = entry.get("cacheDecision", entry.get("status"))
+    return value if isinstance(value, str) and value in decisions else "local"
+
+
+def verify_source(key, entry, configs, root, window, previous, dependencies):
+    config = configs[key]
+    options = config.get("source", {})
+    role, expects_sql = source_role(key, config)
+    path = Path(entry["path"])
+    if not path.is_absolute():
+        path = root / path
+    components = {}
+    evidence = None
+    extra_provenance = {}
+    status = "preserved-stale" if entry.get("status") == "preserved-stale" else "verified"
+    if key in (SYSTEMS, CATALOG):
+        if key == SYSTEMS:
+            artifact_sha = artifact_provenance(path)[0]
+            if entry.get("artifactSha256") != artifact_sha:
+                raise ValueError("Kyiv systems file differs from its verified artifact fingerprint")
+            extra_provenance["artifactSha256"] = artifact_sha
+        checksum, size, catalog_status = verify_catalog(key, path, configs)
+        if entry.get("sha256", checksum) != checksum or entry.get("size", size) != size:
+            raise ValueError("catalog provenance mismatch")
+        if catalog_status == "preserved-stale":
+            status = catalog_status
+    else:
+        checksum, size = verify_archive(path, entry)
+        entries = entry.get("componentSources", [])
+        expected = set(config.get("components", []))
+        if {item.get("componentID") for item in entries} != expected or len(entries) != len(expected):
+            raise ValueError("component inventory differs from provider configuration")
+        for item in entries:
+            component_path = root / item["path"]
+            component_checksum, component_size = verify_archive(component_path, item)
+            components[item["componentID"]] = {
+                "sha256": component_checksum, "size": component_size,
+                "status": "preserved-stale" if item.get("status") == "preserved-stale" else "verified",
+                **transport(item),
+                **({"reason": outage_reason(item, fallback=True)} if item.get("status") == "preserved-stale" else {}),
+            }
+        days = (window.end - window.start).days + 1
+        cities = load_external_cities(options, REPO) if options else []
+        evidence = validate_timetable(
+            path, timezone_name=config.get("timezone", "Europe/Zurich" if key == "swiss" else
+                                           "Europe/Amsterdam" if key == "netherlands" else "Europe/Berlin"),
+            cities=cities,
+            find_cities=lambda latitude, longitude, items: matching_external_cities(
+                latitude, longitude, items, exclusive=bool(options.get("exclusiveCityPartition")),
+            ),
+            agency_id=options.get("agencyID") or "",
+            today=window.start, days=days,
+        )
+    scheduled = evidence is not None
+    required = {"validFrom": window.start.isoformat(), "validThrough": window.end.isoformat()} if scheduled else None
+    coverage = required if scheduled and len(evidence["coverageDates"]) == days else None
+    if any(component["status"] == "preserved-stale" for component in components.values()):
+        status = "preserved-stale"
+    changed = previous is None or previous.archive.sha256 != checksum
+    if previous is not None and components:
+        changed |= {name: item["sha256"] for name, item in components.items()} != {
+            name: item.sha256 for name, item in previous.components.items()
+        }
+    reason = (
+        outage_reason(entry, fallback=True) if status == "preserved-stale"
+        else "new-source" if previous is None
+        else "input-checksum-changed" if changed
+        else "configuration-or-build-dependencies-changed" if dependencies != previous.dependencies
+        else "verified-input-checksum-unchanged"
+    )
+    input_fingerprint = digest({
+        "sha256": checksum,
+        "components": {name: item["sha256"] for name, item in components.items()},
+        "dependencies": dependencies,
+    }, "verified-upstream-input")
+    return {
+        "sourceID": key, "sourceRole": role, "expectsSqlTripOwnership": expects_sql,
+        "inputFingerprint": input_fingerprint,
+        "status": status, "sha256": checksum, "size": size, "components": components,
+        "dependencies": dependencies, "configurationFingerprint": dependencies["config"],
+        "requiredWindow": required, "coverage": coverage, "calendarEvidence": evidence,
+        "validation": "passed",
+        "cacheReuseStatus": cache_status(entry),
+        "reason": reason, **extra_provenance, **({} if components else transport(entry)),
+    }
+
+
+def build_manifest(args, workspace: Path) -> dict:
+    release_id, _, previous = load_baseline(args.baseline)
+    if previous is None:
+        raise ValueError("a planner-compatible baseline is required")
+    window = Window.parse({"validFrom": args.valid_from, "validThrough": args.valid_through})
+    if (window.end - window.start).days >= 31:
+        raise ValueError("verification window is limited to 31 days")
+    configs = configured_inputs(REPO)
+    root = args.offline_inputs or workspace / "inputs"
+    if args.offline_inputs:
+        records = collect_local(root)
+    else:
+        require_online_configuration(args)
+        try:
+            records = collect_online(args, workspace)
+        except Exception as error:
+            raise ValueError(f"online collectors failed ({type(error).__name__}); see source status logs") from None
+    extra = records.keys() - configs.keys()
+    missing = configs.keys() - records.keys()
+    if extra or missing:
+        raise ValueError(f"upstream inventory mismatch: unexpected={sorted(extra)} missing={sorted(missing)}")
+    generators = fingerprints(GENERATORS, REPO / "scripts")
+    importers = fingerprints(IMPORTER, REPO / "scripts")
+    sources, skipped = {}, {}
+    for key, entry in sorted(records.items()):
+        if entry.get("status") == "skipped-unavailable":
+            if configs[key].get("source", {}).get("classification") != "optional":
+                raise ValueError(f"{key}: only configured optional inputs may be unavailable")
+            skipped[key] = {
+                "sourceID": key, "sourceRole": source_role(key, configs[key])[0],
+                "status": "skipped-unavailable", "classification": "optional",
+                "validation": "unavailable", "reason": outage_reason(entry),
+            }
+            continue
+        dependencies = source_dependencies(configs[key], REPO, generators, importers, previous.database_schema)
+        try:
+            sources[key] = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
+        except (ValueError, KeyError, OSError, zipfile.BadZipFile) as error:
+            reason = str(error) if isinstance(error, ValueError) else type(error).__name__
+            raise ValueError(f"{key}: verification failed ({reason})") from None
+        sources[key]["provenance"] = {
+            "mode": "offline-replay" if args.offline_inputs else "online-verification",
+            "sourceID": key,
+        }
+        if key in previous.skipped_sources:
+            sources[key]["reason"] = "optional-source-recovered"
+    payload = {
+        "schemaVersion": 1, "baselineReleaseID": release_id,
+        "verifiedAt": datetime.now(timezone.utc).isoformat(),
+        "ownershipVerified": previous.ownership_verified,
+        "ownershipEvidence": "published-baseline-only",
+        "databaseSchemaFingerprint": previous.database_schema,
+        "importerFingerprint": digest(importers, "importer"),
+        "sharedInputsFingerprint": digest({
+            "generators": generators,
+            "sharedConfig": fingerprints(("cities.json", "swiss-cities.json", "city-id-aliases.json"), REPO / "config"),
+        }, "shared-inputs"),
+        "sources": sources, "skippedSources": skipped,
+    }
+    Manifest.parse(payload, baseline=False)
+    return payload
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--offline-inputs", type=Path)
+    mode.add_argument("--online", action="store_true")
+    parser.add_argument("--baseline", required=True, type=Path)
+    parser.add_argument("--valid-from", required=True, help="first requested service date (YYYY-MM-DD)")
+    parser.add_argument("--valid-through", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--workspace-parent", required=True, type=Path)
+    parser.add_argument("--seed-cache", type=Path)
+    parser.add_argument("--seed-kyiv-cache", type=Path)
+    parser.add_argument("--mvo-env", type=Path)
+    parser.add_argument("--maximum-workspace-gib", type=int, default=70, choices=range(1, 71), metavar="1..70")
+    return parser.parse_args(argv)
+
+
+def worker(workspace_name: str, argv: list[str]):
+    workspace = Path(workspace_name)
+    os.environ["HALTEWECKER_GTFS_VALIDATION_WORKSPACE"] = str(workspace)
+    os.environ["TMPDIR"] = str(workspace)
+    os.environ["SQLITE_TMPDIR"] = str(workspace)
+    os.environ["HALTEWECKER_GTFS_FAILURE_EVENT"] = str(workspace / "validation-event.json")
+    args = parse_args(argv)
+    os.environ["HALTEWECKER_UPSTREAM_VALID_FROM"] = args.valid_from
+    os.environ["HALTEWECKER_UPSTREAM_VALID_THROUGH"] = args.valid_through
+    try:
+        payload = build_manifest(args, workspace)
+    except Exception as error:
+        # Existing network exceptions may include credential-bearing URLs.
+        detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+        print(f"upstream verification failed: {detail}", file=sys.stderr)
+        raise SystemExit(1) from None
+    (workspace / "manifest.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def main():
+    args = parse_args()
+    output_path = args.output.resolve()
+    for protected in (args.baseline, args.offline_inputs, args.seed_cache, args.seed_kyiv_cache):
+        if protected is not None and output_path.is_relative_to(protected.resolve()):
+            raise SystemExit("output must be outside baseline, input and seed-cache directories")
+        if protected is not None and args.workspace_parent.resolve().is_relative_to(protected.resolve()):
+            raise SystemExit("workspace must be outside baseline, input and seed-cache directories")
+    if output_path.exists():
+        raise SystemExit("output already exists")
+    with tempfile.TemporaryDirectory(prefix="verified-upstream-", dir=args.workspace_parent) as name:
+        workspace = Path(name)
+        available = free_bytes(workspace)
+        command = [
+            sys.executable, "-B", "-c",
+            "import sys; from scripts.verified_upstream_manifest import worker; worker(sys.argv[1], sys.argv[2:])",
+            name, *sys.argv[1:],
+        ]
+        status = run_guarded(command, workspace, minimum_available_bytes=available - args.maximum_workspace_gib * GIB)
+        if status:
+            raise SystemExit(status)
+        # Exclusive output creation protects previous reports and existing files.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=".upstream-manifest-", dir=args.output.parent,
+        ) as output:
+            output.write((workspace / "manifest.json").read_text(encoding="utf-8"))
+            output.flush()
+            os.link(output.name, args.output)
+
+
+if __name__ == "__main__":
+    main()

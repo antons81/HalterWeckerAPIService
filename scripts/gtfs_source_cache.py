@@ -223,6 +223,23 @@ class GTFSArtifactCache:
             return None
         return payload if isinstance(payload, dict) else None
 
+    def _checked_result(
+        self, source_id, artifact, status, reason, state, *, http_status=None,
+    ) -> ArtifactResult:
+        result = ArtifactResult(source_id, artifact, status, reason, state)
+        if os.environ.get("HALTEWECKER_UPSTREAM_VERIFICATION") == "1":
+            evidence = {
+                "sha256": state.get("sha256"),
+                "etag": state.get("etag"),
+                "lastModified": state.get("lastModified"),
+                "status": status,
+                "cacheDecision": status if status == "preserved-stale" else reason,
+                "httpStatus": http_status,
+                "reason": reason if status == "preserved-stale" else None,
+            }
+            (artifact.parent / "verification.json").write_text(json.dumps(evidence), encoding="utf-8")
+        return result
+
     def state(self, source_id: str) -> dict[str, object] | None:
         """Return persisted provenance without performing a source request."""
         _, state_path, _ = self._paths(source_id)
@@ -547,7 +564,7 @@ class GTFSArtifactCache:
             )
             if not valid:
                 raise UnusableGTFS("previous GTFS cache is missing or unusable")
-            return ArtifactResult(source_id, artifact, "preserved-stale", reason, state)
+            return self._checked_result(source_id, artifact, "preserved-stale", reason, state)
 
     def resolve(
         self,
@@ -669,7 +686,7 @@ class GTFSArtifactCache:
             if valid_cache and source_version is not None and not force_download:
                 previous_version = state.get("sourceVersion") if state else None
                 if previous_version == dict(source_version) and state.get("url") == _state_url(url, state_url):
-                    return ArtifactResult(source_id, artifact, "unchanged", "source-version", state)
+                    return self._checked_result(source_id, artifact, "unchanged", "source-version", state)
 
             if parsed.scheme in ("", "file"):
                 local_path = Path(parsed.path if parsed.scheme == "file" else url)
@@ -716,12 +733,12 @@ class GTFSArtifactCache:
                     if valid_cache and (state or {}).get("url") == _state_url(url, state_url):
                         if _fingerprint_matches(state or {}, metadata):
                             state = self._mark_source_checked(state_path, state or {}, metadata)
-                            return ArtifactResult(source_id, artifact, "unchanged", "remote metadata", state)
+                            return self._checked_result(source_id, artifact, "unchanged", "remote metadata", state)
                 except urllib.error.HTTPError as error:
                     with error:
                         if error.code == 304 and valid_cache:
                             state = self._mark_source_checked(state_path, state or {}, _headers(error))
-                            return ArtifactResult(source_id, artifact, "unchanged", "HTTP 304", state)
+                            return self._checked_result(source_id, artifact, "unchanged", "HTTP 304", state, http_status=304)
                     metadata = {}
                 except (OSError, ValueError):
                     metadata = {}
@@ -781,7 +798,7 @@ class GTFSArtifactCache:
                                         state or {},
                                         response_headers,
                                     )
-                                    return ArtifactResult(source_id, artifact, "unchanged", "HTTP 304", state)
+                                    return self._checked_result(source_id, artifact, "unchanged", "HTTP 304", state, http_status=304)
                                 _copy_http_body(response, output, response_headers)
                             output.flush()
                             os.fsync(output.fileno())
@@ -794,7 +811,7 @@ class GTFSArtifactCache:
                                 state or {},
                                 response_headers,
                             )
-                            return ArtifactResult(source_id, artifact, "unchanged", "checksum", state)
+                            return self._checked_result(source_id, artifact, "unchanged", "checksum", state, http_status=status)
                         new_state = self._state(
                             source_id,
                             _state_url(url, state_url),
@@ -817,7 +834,7 @@ class GTFSArtifactCache:
                             artifact,
                             state_path,
                         )
-                        return ArtifactResult(source_id, artifact, "updated", "downloaded", new_state)
+                        return self._checked_result(source_id, artifact, "updated", "downloaded", new_state, http_status=status)
                     except Exception as error:
                         last_error = error
                         if not _is_transient_error(error) or attempt == retry_attempts:
@@ -832,7 +849,7 @@ class GTFSArtifactCache:
                         time.sleep(min(0.5 * attempt, 2.0))
                 if valid_cache and allow_stale:
                     reason = _error_summary(last_error) if last_error else "download failure"
-                    return ArtifactResult(source_id, artifact, "preserved-stale", reason, state)
+                    return self._checked_result(source_id, artifact, "preserved-stale", reason, state)
                 if last_error is not None:
                     raise last_error
                 raise RuntimeError(f"GTFS download failed for {source_id}")

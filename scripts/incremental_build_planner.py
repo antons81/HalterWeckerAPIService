@@ -401,6 +401,8 @@ def main() -> int:
             raise ValueError("active release pointer must resolve to a unified release")
         release_id, inventory, baseline = load_baseline(release)
         payload = read_object(args.inputs)
+        if payload.get("baselineReleaseID", release_id) != release_id:
+            raise ValueError("verified inputs target a different baseline release")
         candidate = Manifest.parse(payload, baseline=False)
         removals = payload.get("removedSources", [])
         if not isinstance(removals, list):

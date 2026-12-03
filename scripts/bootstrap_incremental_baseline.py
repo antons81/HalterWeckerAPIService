@@ -56,6 +56,22 @@ def fingerprints(paths, root):
     return {name: artifact_provenance(root / name)[0] for name in sorted(paths)}
 
 
+def source_dependencies(config, repository, generator_hashes, importer_hashes, schema_hash):
+    configured = config.get("source", {})
+    city_file = configured.get("cities")
+    city_hash = artifact_provenance(repository / city_file)[0] if city_file else None
+    groups = {
+        "config": [config, city_hash],
+        "namespace": [config.get("identifierPrefix"), config.get("stopPrefix")],
+        "ownership": [OWNERSHIP_SCHEMA_VERSION, config.get("kind")],
+        "stops": [city_hash, generator_hashes],
+        "shapes": [generator_hashes, configured.get("mergeGroup")],
+        "indexes": [schema_hash, importer_hashes],
+        "calendar": [config.get("timezone"), importer_hashes],
+    }
+    return {name: digest(groups[name], name) for name in DEPENDENCIES}
+
+
 def accepted_records(release):
     records = {}
     for name in ("gtfs-artifacts.json", "custom-gtfs-artifacts.json", "austrian-artifacts.json"):
@@ -218,17 +234,7 @@ def make_evidence(release, repository, metadata):
                     raise ValueError(f"duplicate component for {key}")
                 components[component] = archive_fields(item)
             configured = config.get("source", {})
-            city_file = configured.get("cities")
-            city_hash = artifact_provenance(repository / city_file)[0] if city_file else None
-            groups = {
-                "config": [config, city_hash],
-                "namespace": [config.get("identifierPrefix"), config.get("stopPrefix")],
-                "ownership": [OWNERSHIP_SCHEMA_VERSION, config.get("kind")],
-                "stops": [city_hash, generator_hashes],
-                "shapes": [generator_hashes, configured.get("mergeGroup")],
-                "indexes": [schema_hash, importer_hashes],
-                "calendar": [config.get("timezone"), importer_hashes],
-            }
+            dependencies = source_dependencies(config, repository, generator_hashes, importer_hashes, schema_hash)
             scope = bool(owned and window and key in {"cta-chicago", "stm-montreal"}
                          and not config.get("mergeGroup") and not config.get("agencyID"))
             limitations = []
@@ -243,7 +249,7 @@ def make_evidence(release, repository, metadata):
                 limitations.append("scoped-release-artifacts-unproven")
             sources[key] = archive_fields(observed | {"sha256": entry["sha256"]}) | {
                 "components": components,
-                "dependencies": {name: digest(groups[name], name) for name in DEPENDENCIES},
+                "dependencies": dependencies,
                 "publishedWindow": window,
                 "publishedServiceDates": dates,
                 "timezone": config.get("timezone"),
