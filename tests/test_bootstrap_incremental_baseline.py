@@ -12,6 +12,23 @@ from tests.test_incremental_build_planner import sha
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_published_calendar_covers_nonservice_days_without_bridging_unknown_gaps(self):
+        f = fixtures.UnifiedSQLiteTests("test_noop_and_preserved_stale")
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        with sqlite3.connect(f.db) as sql:
+            dates = bootstrap.witness_dates(sql, "cta-chicago")
+            self.assertTrue(dates)
+            window = {"validFrom": dates[0], "validThrough": dates[-1]}
+            sparse_dates = [dates[0], dates[-1]]
+            self.assertEqual(bootstrap.published_window(sql, "cta-chicago", window, sparse_dates), window)
+            sql.execute("DELETE FROM calendar")
+            self.assertEqual(
+                bootstrap.published_window(sql, "cta-chicago", window, sparse_dates),
+                {"validFrom": dates[-1], "validThrough": dates[-1]},
+            )
+            self.assertIsNone(bootstrap.published_window(sql, "cta-chicago", window, []))
+
     def test_manifest_is_consumable_and_leaves_database_unchanged(self):
         f = fixtures.UnifiedSQLiteTests("test_noop_and_preserved_stale")
         self.addCleanup(f.doCleanups)

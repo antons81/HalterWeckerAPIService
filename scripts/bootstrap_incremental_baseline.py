@@ -85,6 +85,57 @@ def contiguous_window(dates):
     return {"validFrom": first.isoformat(), "validThrough": last.isoformat()}
 
 
+def published_window(connection, source, metadata, service_dates):
+    """Distinguish the validity of published rules from days with departures."""
+    if not service_dates or not metadata.get("validFrom") or not metadata.get("validThrough"):
+        return contiguous_window(service_dates)
+    lower = date.fromisoformat(metadata["validFrom"])
+    upper = date.fromisoformat(metadata["validThrough"])
+    if lower > upper:
+        raise ValueError("invalid published SQLite calendar window")
+
+    ranges = connection.execute("""
+        WITH owned_services AS (
+            SELECT DISTINCT key_1 AS service_id
+            FROM provider_entities
+            WHERE provider_id=? AND entity_type IN ('calendar', 'calendar_dates')
+        )
+        SELECT c.start_date, c.end_date
+        FROM owned_services AS owned JOIN calendar AS c USING (service_id)
+        WHERE (c.monday OR c.tuesday OR c.wednesday OR c.thursday OR c.friday OR c.saturday OR c.sunday)
+          AND EXISTS (
+            SELECT 1 FROM trips AS t
+            JOIN provider_entities AS trip_owner ON trip_owner.key_1=t.trip_id
+            WHERE t.service_id=c.service_id AND trip_owner.provider_id=?
+              AND trip_owner.entity_type='trips'
+              AND EXISTS (SELECT 1 FROM stop_times AS st WHERE st.trip_id=t.trip_id)
+        )
+    """, (source, source))
+    # Materialized dates include calendar_dates additions and exclude cancellations.
+    # A range covers off-days too, but isolated exception dates prove only themselves.
+    dates = [day for day in map(date.fromisoformat, service_dates) if lower <= day <= upper]
+    if not dates:
+        return None
+    intervals = [(day, day) for day in dates]
+    for start, end in ranges:
+        first = max(lower, date.fromisoformat(start))
+        last = min(upper, date.fromisoformat(end))
+        if first <= last:
+            intervals.append((first, last))
+
+    merged = []
+    for first, last in sorted(intervals):
+        if merged and (first - merged[-1][1]).days <= 1:
+            merged[-1] = (merged[-1][0], max(last, merged[-1][1]))
+        else:
+            merged.append((first, last))
+    latest_service = dates[-1]
+    for first, last in reversed(merged):
+        if first <= latest_service <= last:
+            return {"validFrom": first.isoformat(), "validThrough": last.isoformat()}
+    return None
+
+
 def archive_fields(entry):
     fields = {"sha256": entry["sha256"],
               "status": "preserved-stale" if entry.get("status") == "preserved-stale" else "verified"}
@@ -136,7 +187,7 @@ def make_evidence(release, repository, metadata):
                 (key,),
             ).fetchone())
             dates = witness_dates(connection, key) if owned else []
-            window = contiguous_window(dates)
+            window = published_window(connection, key, state, dates)
             components = {}
             for item in observed.get("componentSources", []):
                 component = item["componentID"]
