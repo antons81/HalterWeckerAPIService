@@ -142,13 +142,29 @@ def main() -> None:
     parser.add_argument("--minimum-free-gib", type=int, default=20)
     parser.add_argument("--consumer-preflight", action="store_true",
                         help="run existing Docker consumer validation in the local environment")
+    parser.add_argument("--geometry-probes", type=Path, help="Pinned VRR, VBB and VRS consumer expectations")
+    parser.add_argument("--external-geometry-contract", type=Path)
     args = parser.parse_args()
+    if (args.consumer_preflight and not (args.geometry_probes and args.external_geometry_contract)
+            or not args.consumer_preflight and (args.geometry_probes or args.external_geometry_contract)):
+        parser.error("consumer preflight requires both the geometry contract and the consumer probes")
     preflight = None
     if args.consumer_preflight:
+        from scripts.external_geometry_compatibility import planner_evidence
         from scripts.validate_shared_release_consumers import validate_release_pair
 
+        geometry = planner_evidence(read_object(args.external_geometry_contract),
+                                    Manifest.parse(read_object(args.inputs), baseline=False))
+        if not geometry["mountReuseAllowed"]:
+            raise BuildBlocked("external geometry compatibility is unverified or incompatible")
+        probes = json.loads(args.geometry_probes.read_text(encoding="utf-8"))
+
         def preflight(candidate, baseline):
-            return validate_release_pair(candidate, baseline, (), (), "static-departures-api", "routerecall-api")
+            return validate_release_pair(
+                candidate, baseline, (), (), "static-departures-api", "routerecall-api",
+                geometry_probes=probes,
+                expected_geometry_indexes={key: row["indexIdentity"] for key, row in geometry["providers"].items()},
+            )
 
     print(json.dumps(assemble(args.data_root, args.inputs, args.packages,
                              read_object(args.inventory), args.output, args.minimum_free_gib,

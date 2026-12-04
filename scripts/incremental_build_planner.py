@@ -402,6 +402,7 @@ def main() -> int:
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument("--inputs", type=Path, required=True, help="verified candidate input manifest")
     parser.add_argument("--minimum-free-gib", type=int, default=MINIMUM_FREE_GIB)
+    parser.add_argument("--external-geometry-contract", type=Path)
     args = parser.parse_args()
     try:
         root = args.data_root.resolve(strict=True)
@@ -424,6 +425,13 @@ def main() -> int:
         if len(set(removals)) != len(removals):
             raise ValueError("removedSources contains duplicate IDs")
         plan = build_plan(candidate, baseline, inventory, set(removals))
+        geometry_report = {}
+        if args.external_geometry_contract is not None:
+            from scripts.external_geometry_compatibility import planner_evidence
+
+            geometry_report = {"externalGeometry": planner_evidence(
+                read_object(args.external_geometry_contract), candidate,
+            )}
         database = release / "departures.sqlite"
         if database.is_symlink() or not database.is_file() or database.stat().st_size == 0:
             raise ValueError("active release has no local unified database")
@@ -431,9 +439,10 @@ def main() -> int:
                            database.stat().st_size, free_bytes(root), args.minimum_free_gib)
         if pointer.resolve(strict=True) != release:
             raise ValueError("active release changed while planning")
-        ready = not plan["blockers"] and budget["status"] == "PASS"
+        geometry_ready = not geometry_report or geometry_report["externalGeometry"]["mountReuseAllowed"]
+        ready = not plan["blockers"] and budget["status"] == "PASS" and geometry_ready
         print(json.dumps({"stage": "incremental-build-plan", "dryRun": True, "baselineReleaseID": release_id,
-                          "ready": ready, **plan, "disk": budget}, sort_keys=True))
+                          "ready": ready, **plan, **geometry_report, "disk": budget}, sort_keys=True))
         return 0 if ready else 75
     except (OSError, ValueError) as error:
         parser.exit(2, f"incremental build planner: {error}\n")

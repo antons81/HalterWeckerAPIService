@@ -19,6 +19,7 @@ from urllib.request import urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from services.release_activation_requirements import validate_provider_contract, validate_shared_release
 from scripts.static_departures_coverage import validate_city_coverage
+from scripts.external_geometry_compatibility import pin_mounted_indexes, probe_consumer
 
 
 PRODUCTION_CONTROL_CITIES = frozenset({
@@ -268,7 +269,9 @@ def route_consumer_configuration(
 def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
               static_container: str, route_container: str, *, reference: Path | None = None,
               static_image: str | None = None,
-              require_current_schedules: bool = False) -> dict[str, object]:
+              require_current_schedules: bool = False,
+              geometry_probes: list[dict] | None = None,
+              expected_geometry_indexes: dict | None = None) -> dict[str, object]:
     release = release.resolve(strict=True)
     release_manifest = release / "release.json"
     full_database_candidate = not release_manifest.is_file()
@@ -295,7 +298,19 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
             release, require_current_services=require_current_schedules,
         )
     static_image = static_image or docker_json("inspect", static_container)[0]["Image"]
-    route_image = docker_json("inspect", route_container)[0]["Image"]
+    route_state = docker_json("inspect", route_container)[0]
+    route_image = route_state["Image"]
+    gtfs_mount = None
+    initial_gtfs = None
+    if geometry_probes is not None:
+        mounted = [row for row in route_state.get("Mounts", [])
+                   if row.get("Destination") == "/data/routerecall/gtfs-shapes" and row.get("RW") is False]
+        if len(mounted) != 1:
+            raise ValueError("the active RouteRecall image must have one read-only GTFS shapes mount")
+        gtfs_mount = Path(mounted[0]["Source"]).resolve(strict=True)
+        initial_gtfs = pin_mounted_indexes(gtfs_mount)
+        if expected_geometry_indexes is not None and initial_gtfs != expected_geometry_indexes:
+            raise ValueError("the active RouteRecall mounts do not match the verified geometry inputs")
     runtime_contract = image_runtime_contract(static_image, Path(__file__).resolve().parents[1])
     coverage = validate_city_coverage(
         release, runtime, Path(__file__).resolve().parents[1], reference=reference,
@@ -393,6 +408,9 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
             release_relative=relative,
             pointer_relative=pointer_relative,
         )
+        if gtfs_mount is not None:
+            route_mounts.append((gtfs_mount, "/data/routerecall/gtfs-shapes"))
+            route_environment["ROUTERECALL_GTFS_GEOMETRY_ROOT"] = "/data/routerecall/gtfs-shapes"
         _route_name, route = start("routerecall", route_image, 8091,
                                    route_mounts, route_environment)
         root = route + "/routerecall/v1"
@@ -409,6 +427,9 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
             if not payload["pattern"].get("stops"):
                 raise ValueError("Germany pattern has no stops")
             results[-1].update(patternID=pattern, stopCount=len(payload["pattern"]["stops"]))
+        geometry_results = None
+        if geometry_probes is not None:
+            geometry_results = probe_consumer(get, route + "/routerecall", geometry_probes)
         if pointer.resolve() != initial_target or (geometry_root / "current/de/geometry.sqlite").resolve() != initial_geometry:
             raise RuntimeError("production pointers changed during preflight")
         return {"status": "PASS", "releaseID": manifest["releaseID"], "requirements": requirements,
@@ -418,6 +439,7 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
                 "buildProviders": build, "runtimeProviders": runtime, "supportedRuntimeProviders": supported,
                 "staticImage": static_image, "routeImage": route_image, "runtimeContract": runtime_contract,
                 "cityCoverage": candidate_coverage, "controlFlows": control_flows, "coveragePlan": coverage, "results": results,
+                **({"externalGeometryProbes": geometry_results} if geometry_results is not None else {}),
                 "currentUnchanged": str(initial_target), "geometryUnchanged": str(initial_geometry)}
     finally:
         for name in reversed(names):
@@ -425,13 +447,17 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
                            stderr=subprocess.DEVNULL)
             subprocess.run(["docker", "rm", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         pointer_workspace.cleanup()
+        if gtfs_mount is not None and pin_mounted_indexes(gtfs_mount) != initial_gtfs:
+            raise RuntimeError("external GTFS shape generations changed during preflight")
         if pointer.resolve(strict=True) != initial_target or (geometry_root / "current/de/geometry.sqlite").resolve(strict=True) != initial_geometry:
             raise RuntimeError("production pointers changed during preflight")
 
 
 def validate_release_pair(candidate_root: Path, rollback_root: Path, build: tuple[str, ...],
                           runtime: tuple[str, ...], static_container: str, route_container: str,
-                          *, static_image: str | None = None) -> dict:
+                          *, static_image: str | None = None,
+                          geometry_probes: list[dict] | None = None,
+                          expected_geometry_indexes: dict | None = None) -> dict:
     rollback = rollback_root.resolve(strict=True)
     full_database_candidate = not (candidate_root / "release.json").is_file()
     if full_database_candidate:
@@ -441,6 +467,8 @@ def validate_release_pair(candidate_root: Path, rollback_root: Path, build: tupl
             candidate_root, build, runtime, static_container, route_container,
             reference=rollback, static_image=static_image,
             require_current_schedules=False,
+            **({"geometry_probes": geometry_probes, "expected_geometry_indexes": expected_geometry_indexes}
+               if geometry_probes is not None else {}),
         )
         if candidate["staticImage"] != static_image or candidate["routeImage"] != route_image:
             raise ValueError("consumer image changed during full SQLite candidate preflight")
@@ -463,7 +491,9 @@ def validate_release_pair(candidate_root: Path, rollback_root: Path, build: tupl
                                  require_current_schedules=False)
     candidate = preflight(candidate_root, build, runtime, static_container, route_container,
                           reference=rollback, static_image=verified_rollback["staticImage"],
-                          require_current_schedules=False)
+                          require_current_schedules=False,
+                          **({"geometry_probes": geometry_probes, "expected_geometry_indexes": expected_geometry_indexes}
+               if geometry_probes is not None else {}))
     if candidate["staticImage"] != verified_rollback["staticImage"] or candidate["routeImage"] != verified_rollback["routeImage"]:
         raise ValueError("consumer image changed between rollback and candidate preflight")
     for report in (candidate, verified_rollback):
@@ -482,19 +512,21 @@ def main() -> None:
                         help="Verify the recovered rollback with a new image before deploying that image")
     parser.add_argument("--static-container", default="static-departures-api")
     parser.add_argument("--route-container", default="routerecall-api")
+    parser.add_argument("--geometry-probes", type=Path, help="Pinned VRR, VBB and VRS consumer expectations")
     arguments = parser.parse_args()
+    probes = json.loads(arguments.geometry_probes.read_text()) if arguments.geometry_probes else None
     if arguments.reference_only:
         report = preflight(arguments.rollback_release, provider_ids(arguments.build_providers),
                            provider_ids(arguments.runtime_providers), arguments.static_container,
                            arguments.route_container, static_image=arguments.static_image,
-                           require_current_schedules=False)
+                           require_current_schedules=False, geometry_probes=probes)
         del report["coveragePlan"]
         print(json.dumps({"status": "PASS", "verifiedRollback": report}))
         return
     print(json.dumps(validate_release_pair(
         arguments.release, arguments.rollback_release, provider_ids(arguments.build_providers),
         provider_ids(arguments.runtime_providers), arguments.static_container,
-        arguments.route_container, static_image=arguments.static_image,
+        arguments.route_container, static_image=arguments.static_image, geometry_probes=probes,
     )))
 
 
