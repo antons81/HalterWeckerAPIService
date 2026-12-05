@@ -245,6 +245,56 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
             packages.build_nl_route_index(archive, cities, stop_data)
             packages.build_nl_departure_index(archive, cities, stop_data)
             packages.record_input_provenance(stop_data, "netherlands", str(raw), archive)
+        with zipfile.ZipFile(raw) as archive:
+            packages.record_input_provenance(stop_data, "another-generator", str(raw), archive,
+                                             generated_cities={"amsterdam"})
+        # The external stage runs after the Dutch generator even when its configured source is unavailable.
+        from scripts.external_gtfs import process_external_gtfs_sources
+
+        fixture_config = self.release / "config"
+        fixture_config.mkdir()
+        (fixture_config / "cities.json").write_text(json.dumps([{
+            **cities[0], "id": "external-fixture", "packageMode": "external", "externalGTFSProvider": "fixture",
+        }]))
+        registry = fixture_config / "external.json"
+        registry.write_text(json.dumps([{
+            "id": "fixture", "classification": "optional", "cities": "config/cities.json",
+            "timezone": "UTC", "country": "US", "identifierPrefix": "fixture:",
+        }]))
+        stage = dict(repository_root=self.release, sources_path=registry, url_by_provider={}, output=stop_data,
+                     load_gtfs_archive=packages.load_gtfs_archive, environ={})
+        process_external_gtfs_sources(**stage)
+        receipt_path = stop_data / "provenance/input-artifacts.json"
+        first_receipt = receipt_path.read_bytes()
+        process_external_gtfs_sources(**stage)
+        self.assertEqual(receipt_path.read_bytes(), first_receipt)
+        merged = json.loads(first_receipt)
+        self.assertIn("fixture", merged["skipped"])
+        from scripts.artifact_provenance import update_input_provenance
+
+        scoped = self.release / "scoped-generation"
+        shutil.copytree(stop_data, scoped)
+        update_input_provenance(scoped, sources={
+            "fixture:old-catalog": {"sourceID": "fixture:old-catalog"},
+        })
+        process_external_gtfs_sources(**(stage | {"output": scoped, "selected_source_ids": {"fixture"}}))
+        scoped_provenance = json.loads((scoped / "provenance/input-artifacts.json").read_text())
+        self.assertEqual(scoped_provenance, merged)
+        self.assertEqual(merged["sources"]["another-generator"]["generatedCities"], ["amsterdam"])
+        changed_raw = self.release / "new-netherlands.zip"
+        fixtures.make_feed(changed_raw, "Changed", exceptions=True)
+        changed = reuse.file_record(changed_raw)
+        with zipfile.ZipFile(changed_raw) as archive:
+            with self.assertRaisesRegex(ValueError, "conflicting input provenance for netherlands"):
+                packages.record_input_provenance(stop_data, "netherlands", str(changed_raw), archive)
+            fresh_output = self.release / "next-generation"
+            packages.record_input_provenance(fresh_output, "netherlands", str(changed_raw), archive)
+        self.assertEqual(receipt_path.read_bytes(), first_receipt)
+        self.assertFalse(reuse.matches_generator_receipt(release, "netherlands", changed["sha256"]))
+        new_receipts = json.loads((fresh_output / "provenance/input-artifacts.json").read_text())["sources"]
+        self.assertEqual(set(new_receipts), {"netherlands"})
+        self.assertEqual(new_receipts["netherlands"]["sha256"], changed["sha256"])
+
         checksum = reuse.file_record(raw)
         (release / "gtfs-artifacts.json").write_text(json.dumps({"sources": {
             "netherlands": checksum | {"path": str(raw)},
@@ -286,6 +336,23 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         shutil.copytree(stop_data, previous)
         preserve_nl_assets(previous, stop_data, cities_path)
         self.assertFalse(reuse.matches_generator_receipt(release, "netherlands", checksum["sha256"]))
+
+    def test_corrupt_or_conflicting_provenance_does_not_replace_receipts(self):
+        from scripts.artifact_provenance import update_input_provenance
+
+        output = self.release / "stop-data"
+        path = output / "provenance/input-artifacts.json"
+        original = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "accepted and skipped"):
+            update_input_provenance(output, skipped={self.catalog: {"sourceID": self.catalog}})
+        self.assertEqual(path.read_bytes(), original)
+        for malformed in ('{"sources":', '{"sources":{},"sources":{}}', '{"sources":[]}'):
+            with self.subTest(malformed=malformed):
+                path.write_text(malformed)
+                with self.assertRaises(ValueError):
+                    update_input_provenance(output, sources={"new": {"sourceID": "new"}})
+                self.assertEqual(path.read_text(), malformed)
+        self.assertEqual(list(path.parent.glob(".input-artifacts-*")), [])
 
     def test_swiss_generator_writes_index_receipt_and_off_day_coverage(self):
         import sys

@@ -32,9 +32,9 @@ from zoneinfo import ZoneInfo
 import resource
 
 try:
-    from .artifact_provenance import artifact_provenance, provenance_record
+    from .artifact_provenance import artifact_provenance, provenance_record, update_input_provenance
 except ImportError:
-    from artifact_provenance import artifact_provenance, provenance_record
+    from artifact_provenance import artifact_provenance, provenance_record, update_input_provenance
 
 try:
     from .gtfs_source_cache import DEFAULT_CACHE_ROOT, GTFSArtifactCache
@@ -252,15 +252,7 @@ def record_input_provenance(
     if source_path is None or not source_path.exists():
         return
     digest, size = artifact_provenance(source_path)
-    provenance_directory = output / "provenance"
-    provenance_directory.mkdir(parents=True, exist_ok=True)
-    provenance_path = provenance_directory / "input-artifacts.json"
-    try:
-        payload = json.loads(provenance_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        payload = {"sources": {}}
-    sources = payload.setdefault("sources", {})
-    sources[source_id] = provenance_record(
+    record = provenance_record(
         source_id=source_id,
         path=str(source_path) if not isinstance(archive, TemporaryZipArchive) else origin,
         digest=digest,
@@ -268,11 +260,8 @@ def record_input_provenance(
         origin=origin,
     )
     if generated_cities is not None:
-        sources[source_id]["generatedCities"] = sorted(generated_cities)
-    provenance_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+        record["generatedCities"] = sorted(generated_cities)
+    update_input_provenance(output, sources={source_id: record})
 
 
 def _download_to_tempfile(url: str, headers: dict[str, str]) -> Path:

@@ -9,8 +9,10 @@ import shutil
 from pathlib import Path
 
 if __package__:
+    from .artifact_provenance import update_input_provenance
     from .build_stop_packages import load_cities, nl_city_ids, normalized
 else:
+    from artifact_provenance import update_input_provenance
     from build_stop_packages import load_cities, nl_city_ids, normalized
 
 
@@ -22,11 +24,7 @@ def copy_if_present(source: Path, destination: Path) -> None:
 
 def preserve_nl_assets(current: Path, output: Path, cities_path: Path) -> None:
     # Replacing Dutch assets invalidates the current build's input receipt.
-    receipt = output / "provenance/input-artifacts.json"
-    if receipt.is_file():
-        provenance = json.loads(receipt.read_text(encoding="utf-8"))
-        if provenance.get("sources", {}).pop("netherlands", None) is not None:
-            receipt.write_text(json.dumps(provenance, ensure_ascii=False, indent=2), encoding="utf-8")
+    update_input_provenance(output, invalidate="netherlands")
     nl_ids = nl_city_ids(load_cities(cities_path))
     previous_manifest = json.loads((current / "manifest.json").read_text(encoding="utf-8"))
     next_manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))

@@ -95,12 +95,14 @@ try:
         artifact_provenance,
         canonical_content_provenance,
         provenance_record,
+        update_input_provenance,
     )
 except ImportError:
     from artifact_provenance import (
         artifact_provenance,
         canonical_content_provenance,
         provenance_record,
+        update_input_provenance,
     )
 
 try:
@@ -4053,15 +4055,11 @@ def process_external_gtfs_sources(
         package_stops_by_city_id[city_id] = merged_stops
 
     provenance_started = time.monotonic()
-    provenance_directory = output / "provenance"
-    provenance_directory.mkdir(parents=True, exist_ok=True)
-    (provenance_directory / "input-artifacts.json").write_text(
-        json.dumps(
-            {"sources": input_provenance, "skipped": skipped_sources},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    update_input_provenance(
+        output,
+        sources=input_provenance,
+        skipped=skipped_sources,
+        replace_source_ids=frozenset(selected_source_ids_for_build if selected_source_ids is not None else ()),
     )
     print(
         "[ExternalGTFS] stage=merge-provenance "

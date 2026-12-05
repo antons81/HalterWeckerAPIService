@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -113,3 +115,77 @@ def provenance_record(
         "origin": origin,
         "status": status,
     }
+
+
+def _unique_json_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate provenance key: {key}")
+        result[key] = value
+    return result
+
+
+def update_input_provenance(
+    output: Path, *, sources=None, skipped=None, invalidate: str | None = None,
+    replace_source_ids: frozenset[str] = frozenset(),
+) -> None:
+    """Merge receipts within one candidate, with explicit invalidation for fallback."""
+    path = output / "provenance/input-artifacts.json"
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if invalidate is not None:
+            return
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):
+        raise ValueError("input provenance must be a regular file")
+
+    payload = (json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_fields)
+               if mode is not None else {})
+    if not isinstance(payload, dict):
+        raise ValueError("input provenance must be a JSON object")
+
+    for group, incoming in (("sources", sources), ("skipped", skipped)):
+        if incoming is None and group not in payload and not (group == "sources" and invalidate):
+            continue
+        records = payload.setdefault(group, {})
+        if not isinstance(records, dict) or any(
+            not isinstance(value, dict) or value.get("sourceID", key) != key
+            for key, value in records.items()
+        ):
+            raise ValueError(f"invalid input provenance group: {group}")
+        # A scoped build copies its baseline before regenerating selected providers.
+        for key in tuple(records):
+            if key in replace_source_ids or key.partition(":")[0] in replace_source_ids:
+                del records[key]
+        for key, value in (incoming or {}).items():
+            if key in records and records[key] != value:
+                raise ValueError(f"conflicting input provenance for {key}")
+            records[key] = value
+
+    if payload.get("sources", {}).keys() & payload.get("skipped", {}).keys():
+        raise ValueError("a source has both accepted and skipped input provenance")
+    if invalidate is not None and payload["sources"].pop(invalidate, None) is None:
+        return
+
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+    if mode is not None and path.read_text(encoding="utf-8") == encoded:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".input-artifacts-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if mode is not None:
+                os.fchmod(stream.fileno(), stat.S_IMODE(mode))
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
