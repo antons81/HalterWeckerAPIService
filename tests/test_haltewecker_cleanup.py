@@ -2,6 +2,7 @@ import hashlib
 import getpass
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -21,6 +22,22 @@ def write_gtfs(path: Path) -> None:
 
 
 class HalteWeckerCleanupTests(unittest.TestCase):
+    def test_reports_signed_available_space_delta_even_when_pipeline_is_active(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir()
+            result = self.run_cleaner(root, data, pipeline_active=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("reason=pipeline-service-active", result.stdout)
+            match = re.search(
+                r"available_before_bytes=(\d+) available_after_bytes=(\d+) available_delta_bytes=(-?\d+)",
+                result.stdout,
+            )
+            self.assertIsNotNone(match)
+            before, after, delta = map(int, match.groups())
+            self.assertEqual(after - before, delta)
+
     def run_cleaner(
         self, root: Path, data_root: Path, dry_run: bool = True,
         open_paths: tuple[Path, ...] = (),

@@ -5,13 +5,16 @@ Created by Anton Stremovskiy on 01.10.2026.
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.published_artifact_retention import Processes, Retention, identity, physical_accounting
+from scripts.published_artifact_retention import Processes, Retention, identity, physical_accounting, retirement_configuration
 
 
 class PublishedArtifactRetentionTests(unittest.TestCase):
@@ -100,6 +103,106 @@ class PublishedArtifactRetentionTests(unittest.TestCase):
         for file in path.iterdir():
             os.utime(file, (self.now - age * 3600, self.now - age * 3600))
         return path
+
+    def retired_run(self, *, mounts=(), apply=False, processes=None):
+        snapshot = processes or Processes()
+        with patch.object(Processes, "scan", return_value=snapshot):
+            return Retention(
+                self.data, self.cache, now=self.now, processes=snapshot,
+                retired_providers=frozenset({"retired"}), retirement_mounts=lambda: mounts,
+            ).run(dry_run=not apply)
+
+    def test_configured_optional_unavailable_and_composite_sources_cannot_be_retired(self):
+        requested = frozenset({
+            "germany", "poland-pila", "poland-suwalki", "mta-ny-nyct-bus-bronx",
+            "netherlands", "not-configured",
+        })
+        self.assertEqual(retirement_configuration(Path(__file__).resolve().parents[1], requested),
+                         {"not-configured"})
+
+    def test_retired_normalized_and_raw_cache_with_internal_hardlink(self):
+        normalized = self.normalized_entry("latest", provider="retired")
+        raw = self.cache.parent / "retired"
+        raw.mkdir(parents=True)
+        head = raw / "current.zip"
+        head.write_bytes(b"x" * 4096)
+        digest = "a" * 64
+        head_alias = raw / f"{digest}.zip"
+        os.link(head, head_alias)
+        state = raw / "state.json"
+        state.write_text(json.dumps({
+            "validated": True, "artifact": "current.zip", "sha256": digest, "size": 4096,
+        }))
+        (raw / ".lock").touch()
+        for path in (head, state):
+            os.utime(path, (self.now - 86400, self.now - 86400))
+        report = self.retired_run()
+        row = self.row(report, raw)
+        self.assertEqual(row["decision"], "DELETE")
+        self.assertEqual(row["logical_bytes"], 8192 + state.stat().st_size)
+        self.assertEqual(row["reclaimable_bytes"], (head.stat().st_blocks + state.stat().st_blocks) * 512)
+        applied = self.retired_run(apply=True)["applied"]
+        self.assertEqual(applied["skipped"], [])
+        self.assertFalse(head.exists())
+        self.assertFalse(head_alias.exists())
+        self.assertFalse(normalized.exists())
+        self.assertTrue((raw / ".lock").exists())
+
+    def test_retirement_keeps_release_dependencies_mounts_workers_and_uncertain_artifacts(self):
+        path = self.normalized_entry("latest", provider="retired")
+        self.assertEqual(self.row(self.retired_run(mounts=(self.data,)), path)["reason"],
+                         "retirement-docker-mount-reference")
+        self.assertEqual(self.row(self.retired_run(processes=Processes(workspaces=[str(path)])), path)["reason"],
+                         "running-build")
+        self.assertEqual(self.row(self.retired_run(processes=Processes(errors=["incomplete"]), apply=True),
+                                  path)["decision"], "KEEP")
+        (self.data / "rollback").symlink_to(self.active)
+        (self.active / "release.json").write_text(json.dumps({"runtimeDependencies": [{"path": str(path)}]}))
+        self.assertEqual(self.row(self.retired_run(apply=True), path)["reason"], "runtime-path-reference")
+
+    def test_retirement_cli_requires_three_inherited_pipeline_locks(self):
+        path = self.normalized_entry("latest", provider="retired")
+        proc = self.data / "proc"
+        proc.mkdir()
+        script = Path(__file__).resolve().parents[1] / "scripts/published_artifact_retention.py"
+        command = [
+            sys.executable, "-B", str(script), "--data-root", str(self.data),
+            "--proc-root", str(proc), "--docker-bin", "/usr/bin/true",
+            "--retired-provider", "retired", "--apply",
+        ]
+        denied = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn("requires held pipeline locks", denied.stderr)
+        self.assertTrue(path.exists())
+        with ExitStack() as stack:
+            locks = [stack.enter_context((self.data / f"pipeline-{index}.lock").open("wb"))
+                     for index in range(3)]
+            descriptors = tuple(lock.fileno() for lock in locks)
+            for descriptor in descriptors:
+                command.extend(("--pipeline-lock-fd", str(descriptor)))
+            applied = subprocess.run(command, pass_fds=descriptors, capture_output=True, text=True)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertFalse(path.exists())
+
+    def test_retirement_rechecks_configuration_after_planning(self):
+        path = self.normalized_entry("latest", provider="retired")
+        snapshot = Processes()
+        with patch.object(Processes, "scan", return_value=snapshot):
+            report = Retention(
+                self.data, self.cache, now=self.now, processes=snapshot,
+                retired_providers=frozenset({"retired"}), retirement_mounts=lambda: (),
+                recheck_retirement=lambda _: frozenset(),
+            ).run(dry_run=False)
+        self.assertEqual(self.row(report, path)["decision"], "DELETE")
+        self.assertIn({"path": str(path), "reason": "provider-retirement-no-longer-confirmed"},
+                      report["applied"]["skipped"])
+        self.assertTrue(path.exists())
+
+    def test_retirement_keeps_hardlink_outside_the_generation(self):
+        path = self.normalized_entry("latest", provider="retired")
+        os.link(path / "normalized.sqlite", self.active / "other.sqlite")
+        self.assertEqual(self.row(self.retired_run(apply=True), path)["decision"], "KEEP")
+        self.assertTrue(path.exists())
 
     def test_normalized_latest_is_kept_and_old_superseded_is_deleted(self):
         old = self.normalized_entry('old', age=48)

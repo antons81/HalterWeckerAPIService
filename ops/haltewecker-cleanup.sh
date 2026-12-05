@@ -40,6 +40,23 @@ GTFS_ORPHAN_TEMP_MAX_AGE_HOURS="${HALTEWECKER_GTFS_ORPHAN_TEMP_MAX_AGE_HOURS:-24
 PARTITION_MAX_AGE_HOURS="${HALTEWECKER_PARTITION_MAX_AGE_HOURS:-12}"
 RECLAIMABLE_BYTES=0
 
+available_bytes() {
+    python3 -c 'import os, sys; v = os.statvfs(sys.argv[1]); print(v.f_bavail * v.f_frsize)' "$DATA"
+}
+
+report_disk_balance() {
+    local after
+    [[ -z "${ordered_candidates:-}" ]] || rm -f -- "$ordered_candidates"
+    if after="$(available_bytes)" && [[ "$available_before" =~ ^[0-9]+$ ]]; then
+        echo "[CleanupDisk] mode=$DRY_RUN available_before_bytes=$available_before available_after_bytes=$after available_delta_bytes=$((after - available_before)) scope=data-filesystem includes_concurrent_io=true"
+    else
+        echo "[CleanupDisk] status=unavailable scope=data-filesystem"
+    fi
+}
+
+available_before="$(available_bytes || true)"
+trap report_disk_balance EXIT
+
 ttl_seconds_from_hours() {
     local value="$1"
     awk -v hours="$value" 'BEGIN {
@@ -69,6 +86,13 @@ format_size() {
 path_size_bytes() {
     local path="$1"
     du -sb -- "$path" 2>/dev/null | awk '{ print $1 }'
+}
+
+remove_cleanup_path() {
+    local option="$1" path="$2" logical
+    logical="$(path_size_bytes "$path" || true)"
+    rm "$option" -- "$path"
+    echo "[CleanupRemoved] path=$path logical_tree_bytes=${logical:-unknown}"
 }
 
 path_is_strictly_inside() {
@@ -578,7 +602,7 @@ remove_stale_rollback_marker() {
     fi
 
     echo "DELETE $rollback_path reason=stale-rollback-marker"
-    rm -rf -- "$rollback_path"
+    remove_cleanup_path -rf "$rollback_path"
 }
 
 for rollback_path in "$ROLLBACK_ROOT"/*; do
@@ -815,12 +839,11 @@ classify_nonstandard_release() {
         echo "DELETE-CANDIDATE $release_path reason=abandoned-build age=$(format_age_hours "$age_seconds")h size=$(format_size "$bytes")"
     else
         echo "DELETE $release_path reason=abandoned-build age=$(format_age_hours "$age_seconds")h"
-        rm -rf -- "$release_path"
+        remove_cleanup_path -rf "$release_path"
     fi
 }
 
 ordered_candidates="$(mktemp "${TMPDIR:-/tmp}/haltewecker-release-retention.XXXXXX")"
-trap 'rm -f -- "$ordered_candidates"' EXIT
 
 shopt -s nullglob
 release_entries=("$RELEASES"/*)
@@ -957,7 +980,7 @@ for release_path in "${release_entries[@]-}"; do
             emit_would_delete "$release_path" "abandoned-unpublished" "$age_seconds"
         else
             echo "DELETE $release_path reason=abandoned-unpublished age=$(format_age_hours "$age_seconds")h"
-            rm -rf -- "$release_path"
+            remove_cleanup_path -rf "$release_path"
         fi
         continue
     fi
@@ -1053,7 +1076,7 @@ cleanup_unused_artifacts() {
             emit_would_delete "$entry" "unused-$reason" "$age_seconds"
         else
             echo "DELETE $entry reason=unused-$reason age=$(format_age_hours "$age_seconds")h"
-            rm -rf -- "$entry"
+            remove_cleanup_path -rf "$entry"
         fi
     done < <(find "$root" -mindepth 1 -maxdepth 1 -print0)
 }
@@ -1156,7 +1179,7 @@ cleanup_release_scoped_staging() {
             emit_would_delete "$staging_path" "$disposition" "$age_seconds"
         else
             echo "DELETE $staging_path size=$bytes reason=$disposition"
-            rm -f -- "$staging_path"
+            remove_cleanup_path -f "$staging_path"
         fi
     done < <(find "$RELEASES" -mindepth 2 -maxdepth 2 -type f -name 'departures-next.sqlite' -print0)
 }
@@ -1260,7 +1283,7 @@ if [[ -d "$DEPARTURE_RELEASES" ]]; then
             emit_would_delete "$departure_path" "obsolete-unbound-departures-backup" "$departure_age_seconds"
         else
             echo "DELETE $departure_path size=$bytes reason=obsolete-unbound-departures-backup"
-            rm -f -- "$departure_path"
+            remove_cleanup_path -f "$departure_path"
         fi
     done
 else
@@ -1300,7 +1323,7 @@ cleanup_gtfs_cache
 
 cleanup_published_artifacts() {
     local helper="$PIPELINE_REPO/scripts/published_artifact_retention.py"
-    local output="" summary="" reclaimed index physical_reclaimable errors_json
+    local output="" summary="" reclaimed index provider physical_reclaimable errors_json
     local -a preflight_command=()
     if [[ ! -f "$helper" ]]; then
         echo "Published artifact retention skipped reason=helper-missing path=$helper"
@@ -1311,6 +1334,27 @@ cleanup_published_artifacts() {
         --cache-root "$GTFS_CACHE_ROOT/external-departure-partitions"
         --cache-ttl-hours "$PARTITION_MAX_AGE_HOURS"
     )
+    if [[ -n "${HALTEWECKER_CLEANUP_RETIRED_PROVIDERS:-}" ]]; then
+        local -a retired_providers=()
+        local scoped_environment
+        if (( ${#LOCK_FDS[@]} == 3 )) &&
+            scoped_environment="$("$SYSTEMCTL_BIN" show --property=Environment --value haltewecker-stop-data.service)"; then
+            IFS=, read -r -a retired_providers <<< "$HALTEWECKER_CLEANUP_RETIRED_PROVIDERS"
+            command+=(--docker-bin "$DOCKER_BIN")
+            for index in "${LOCK_FDS[@]}"; do
+                command+=(--pipeline-lock-fd "$index")
+            done
+            for provider in "${retired_providers[@]}"; do
+                if [[ "$scoped_environment" == *"$provider"* ]]; then
+                    echo "[ArtifactRetention] retirement-blocked provider=$provider reason=service-environment-reference"
+                else
+                    command+=(--retired-provider "$provider")
+                fi
+            done
+        else
+            echo "[ArtifactRetention] retirement-blocked reason=pipeline-locks-or-service-environment-unavailable"
+        fi
+    fi
     for index in "${!PROTECTED_DEPENDENCY_PATHS[@]}"; do
         command+=(--runtime-path "${PROTECTED_DEPENDENCY_PATHS[$index]}")
     done
@@ -1419,7 +1463,7 @@ for release_path in "${RELEASE_DELETE_PATHS[@]}"; do
         echo "WOULD_DELETE $release_path reason=$release_delete_reason"
     else
         echo "DELETE $release_path reason=$release_delete_reason"
-        rm -rf -- "$release_path"
+        remove_cleanup_path -rf "$release_path"
     fi
 done
 fi

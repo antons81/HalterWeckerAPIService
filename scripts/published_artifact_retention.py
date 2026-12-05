@@ -13,6 +13,9 @@ import fcntl
 import json
 import math
 import os
+import re
+import subprocess
+import sys
 import stat
 import time
 from contextlib import ExitStack
@@ -22,6 +25,39 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 Inode = tuple[int, int]
+
+
+def retirement_configuration(repository: Path, requested: frozenset[str]) -> frozenset[str]:
+    """Require an explicit retirement decision and corroborate it against pipeline inputs."""
+    sys.path.insert(0, str(repository))
+    from scripts.verified_upstream_manifest import configured_inputs
+
+    inputs = configured_inputs(repository)
+    configured = set(inputs)
+    for source, entry in inputs.items():
+        for component in entry.get("components", []):
+            configured.add(f"{source}-{component}")
+    return requested - configured
+
+
+def docker_mount_roots(binary: str) -> tuple[Path, ...]:
+    def docker(*args):
+        return subprocess.check_output((binary, *args), text=True, timeout=30)
+
+    containers = docker("ps", "-aq").split()
+    if not containers:
+        return ()
+    result = docker("inspect", "--format", "{{json .Mounts}}", *containers)
+    rows = result.splitlines()
+    if len(rows) != len(containers):
+        raise ValueError("incomplete Docker mount inventory")
+    return tuple(Path(mount["Source"]).resolve(strict=True)
+                 for row in rows for mount in json.loads(row)
+                 if mount["Type"] in {"bind", "volume"})
+
+
+def overlaps(path: Path, root: Path) -> bool:
+    return path.is_relative_to(root) or root.is_relative_to(path)
 
 
 def physical_accounting(paths: tuple[Path, ...], *, retained_names: frozenset[str] = frozenset()) -> dict:
@@ -321,11 +357,18 @@ class Retention:
     def __init__(self, data_root: Path, cache_root: Path, *, now: float | None = None,
                  proc_root: Path = Path("/proc"), runtime_paths: tuple[Path, ...] = (),
                  processes: Processes | None = None, ttl_hours: float = 12,
-                 filesystem_prefix: str = ""):
+                 filesystem_prefix: str = "", retired_providers: frozenset[str] = frozenset(),
+                 retirement_mounts=None, recheck_retirement=None):
         self.data = data_root.resolve()
         self.cache = cache_root.resolve()
         self.static = self.data / "provider-artifacts" / "static"
         self.transformed = self.cache.parent / "external-build"
+        self.raw_cache = self.cache.parent
+        self.retired_providers = retired_providers
+        self.retirement_mounts = retirement_mounts
+        self.recheck_retirement = recheck_retirement
+        self.mount_roots: tuple[Path, ...] = ()
+        self.retirement_scan_error = False
         self.normalized = self.data / "provider-artifacts" / "normalized"
         self.now = time.time() if now is None else now
         self.proc_root = proc_root
@@ -469,6 +512,24 @@ class Retention:
             safely_scannable = True
             published = max((f.mtime_ns / 1e9 for f in files), default=path.stat().st_mtime)
             observed = max(observed, published)
+            if kind == "raw":
+                manifest = read_object(path / "state.json")
+                digest = manifest.get("sha256")
+                by_name = {item.path.name: item for item in files}
+                head = by_name.get("current.zip")
+                alias = by_name.get(f"{digest}.zip")
+                if (manifest.get("validated") is not True or manifest.get("artifact") != "current.zip"
+                        or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                        or head is None or head.size <= 0 or head.size != manifest.get("size")
+                        or (alias is not None and alias.key != head.key)
+                        or any(item.path.parent != path or
+                               (name not in {"current.zip", "state.json"}
+                                and not re.fullmatch(r"[a-f0-9]{64}\.zip", name))
+                               for name, item in by_name.items())
+                        or len(captured_directories) != 1):
+                    raise ValueError("unrecognized raw cache layout")
+                return Entry(path, provider, kind, manifest, files, published,
+                             captured_directories, True, True, "complete")
             manifest = read_object(path / "manifest.json")
             if manifest.get("providerID") != provider or manifest.get("status") != "complete":
                 raise ValueError("incomplete or provider mismatch")
@@ -536,6 +597,22 @@ class Retention:
                             self.locked_entries.add(path)
                         self.entries.append(self.capture(path, provider.name, kind))
 
+        if self.retired_providers:
+            try:
+                if self.retirement_mounts is None:
+                    raise ValueError("Docker mount inventory is unavailable")
+                self.mount_roots = self.retirement_mounts()
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                self.retirement_scan_error = True
+            for provider in sorted(self.retired_providers):
+                for root in (self.raw_cache, self.raw_cache / "austria"):
+                    path = root / provider
+                    if path.is_dir() and not path.is_symlink():
+                        if not (path / ".lock").is_file() or (path / ".lock").is_symlink():
+                            self.locked_entries.add(path)
+                        self.provider_locks(provider, path)
+                        self.entries.append(self.capture(path, provider, "raw"))
+
     def current_date(self, provider: str):
         try:
             zone = ZoneInfo(self.timezones[provider])
@@ -558,12 +635,30 @@ class Retention:
             elif any(entry.path == p or entry.path.is_relative_to(p) or p.is_relative_to(entry.path)
                      for p in self.runtime_roots):
                 entry.reason = "runtime-path-reference"
-            elif entry.kind in {"cache", "transformed", "normalized"} and any(f.key in self.runtime_inodes for f in entry.files):
+            elif entry.kind in {"cache", "transformed", "normalized", "raw"} and any(f.key in self.runtime_inodes for f in entry.files):
                 entry.reason = "runtime-inode-reference"
             elif entry.kind == "static" and (entry.provider, str(entry.manifest.get("artifactKey", ""))) in self.active_keys:
                 entry.reason = "active-artifact-key"
             elif entry.kind == "static" and (entry.provider, entry.path.name) in self.active_keys:
                 entry.reason = "active-artifact-key"
+            elif (entry.provider in self.retired_providers
+                  and entry.kind in {"raw", "normalized", "transformed"}):
+                # Links to other trees may belong to a protected release or an unscanned consumer.
+                local_links = collections.Counter(item.key for item in entry.files)
+                if self.retirement_scan_error or processes.errors or processes.ignored_unrelated_pids:
+                    entry.reason = "retirement-scan-incomplete"
+                elif any(overlaps(entry.path, mount) for mount in self.mount_roots):
+                    entry.reason = "retirement-docker-mount-reference"
+                elif any(device != self.data.stat().st_dev or os.path.ismount(directory)
+                         for directory, device, _ in entry.directories):
+                    entry.reason = "retirement-filesystem-boundary"
+                elif any(item.links > local_links[item.key] for item in entry.files):
+                    entry.reason = "retirement-external-hardlink"
+                elif not entry.complete or self.now - entry.published < self.ttl:
+                    entry.reason = "retirement-unvalidated-or-too-new"
+                else:
+                    entry.reason = entry.candidate_reason = "retired-provider-unreferenced"
+                    entry.candidate = True
             elif not entry.complete:
                 if entry.kind in {"transformed", "normalized"}:
                     # Only validated superseded generations qualify for these policies.
@@ -632,7 +727,7 @@ class Retention:
                         if entry.kind == "transformed" and entry.provider == provider and entry.complete]
             if complete:
                 latest = max(complete, key=lambda entry: (entry.published, str(entry.path)))
-                if latest.candidate:
+                if latest.candidate and provider not in self.retired_providers:
                     latest.candidate = False
                     latest.candidate_reason = ""
                     latest.reason = "latest-transformed-generation"
@@ -641,7 +736,7 @@ class Retention:
                         if entry.kind == "normalized" and entry.provider == provider and entry.complete]
             if complete:
                 latest = max(complete, key=lambda entry: (entry.published, str(entry.path)))
-                if latest.candidate:
+                if latest.candidate and provider not in self.retired_providers:
                     latest.candidate = False
                     latest.candidate_reason = ""
                     latest.reason = "latest-normalized-generation"
@@ -744,10 +839,19 @@ class Retention:
         # are refreshed before applying the immutable plan.
         fresh = Processes.scan(self.proc_root)
         fresh.filesystem_prefix = self.filesystem_prefix
+        retired = self.retired_providers
+        if retired and self.recheck_retirement is not None:
+            try:
+                retired = self.recheck_retirement(retired)
+            except (OSError, ValueError, TypeError, ImportError) as error:
+                # The ordinary retention policy still applies, but no retirement may proceed.
+                report["retirement_apply_error"] = str(error)
+                retired = frozenset()
         refreshed_state = Retention(
             self.data, self.cache, now=self.now, proc_root=self.proc_root,
             runtime_paths=self.runtime_paths, processes=fresh,
             ttl_hours=self.ttl / 3600, filesystem_prefix=self.filesystem_prefix,
+            retired_providers=retired, retirement_mounts=self.retirement_mounts,
         )
         refreshed_state.acquired_locks = self.acquired_locks.copy()
         for operation in (refreshed_state.references, refreshed_state.collect):
@@ -761,6 +865,7 @@ class Retention:
         self.acquired_locks.update(refreshed_state.acquired_locks)
         removed = collections.Counter()
         released = 0
+        deleted_logical_bytes = 0
         deleted = []
         deleted_directories = []
         skipped = []
@@ -779,11 +884,11 @@ class Retention:
                 current = current_entries.get(entry.path)
                 if refreshed_state.errors or (os.getuid() == 0 and fresh.errors):
                     raise ValueError("filesystem-safety-state-incomplete")
+                if entry.candidate_reason == "retired-provider-unreferenced" and entry.provider not in retired:
+                    raise ValueError("provider-retirement-no-longer-confirmed")
                 if current is None or not current.delete:
                     raise ValueError("candidate-no-longer-eligible")
-                provider_root = {"cache": self.cache, "static": self.static,
-                                 "transformed": self.transformed, "normalized": self.normalized}[entry.kind]
-                provider_directory = provider_root / entry.provider
+                provider_directory = entry.path if entry.kind == "raw" else entry.path.parent
                 lock_paths = {
                     self.cache.parent / entry.provider / ".lock",
                     provider_directory / ".lock",
@@ -820,6 +925,7 @@ class Retention:
                     removed[item.key] += 1
                     released += latest.allocated if latest.links == 1 else 0
                     deleted.append(str(item.path))
+                    deleted_logical_bytes += latest.size
                 for directory, device, inode in sorted(
                     entry.directories, key=lambda value: len(value[0].parts), reverse=True
                 ):
@@ -868,12 +974,13 @@ class Retention:
                     continue
         report["applied"] = dict(deleted=deleted, skipped=skipped,
                                   deleted_directories=deleted_directories,
-                                  retained_directories=retained_directories, reclaimed_bytes=released)
+                                  retained_directories=retained_directories, reclaimed_bytes=released,
+                                  deleted_logical_bytes=deleted_logical_bytes)
         apply_locks.close()
 
     def run(self, *, dry_run: bool = True, physical_roots: tuple[Path, ...] = ()) -> dict:
         with self.stack:
-            if not any(root.exists() for root in (self.cache, self.static, self.transformed, self.normalized)):
+            if not any(root.exists() for root in (self.cache, self.static, self.transformed, self.normalized)) and not self.retired_providers:
                 try:
                     physical = physical_accounting(physical_roots)
                     errors = []
@@ -905,6 +1012,9 @@ def main() -> None:
                         help="Additional candidate tree included in inode-union accounting")
     parser.add_argument("--filesystem-prefix", default="", help="Read-only host filesystem mount prefix")
     parser.add_argument("--cache-ttl-hours", type=float, default=12)
+    parser.add_argument("--retired-provider", action="append", default=[])
+    parser.add_argument("--docker-bin", default="docker")
+    parser.add_argument("--pipeline-lock-fd", type=int, action="append", default=[])
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
@@ -914,9 +1024,32 @@ def main() -> None:
     if args.cache_ttl_hours < 0 or not math.isfinite(args.cache_ttl_hours):
         parser.error("cache TTL must be finite and nonnegative")
     cache = args.cache_root or args.data_root / "cache/gtfs/external-departure-partitions"
+    requested = frozenset(args.retired_provider)
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", source) for source in requested):
+        parser.error("invalid retired provider ID")
+    if requested and args.apply:
+        try:
+            locks = [os.fstat(fd) for fd in args.pipeline_lock_fd]
+            if len(locks) != 3 or len({(lock.st_dev, lock.st_ino) for lock in locks
+                    if stat.S_ISREG(lock.st_mode)}) != 3:
+                raise ValueError("expected three inherited pipeline lock files")
+            for fd in args.pipeline_lock_fd:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, ValueError) as error:
+            parser.error(f"retired-provider cleanup requires held pipeline locks: {error}")
+    repository = Path(__file__).resolve().parents[1]
+
+    def recheck_retirement(providers: frozenset[str]) -> frozenset[str]:
+        return retirement_configuration(repository, providers)
+
+    retired = recheck_retirement(requested) if requested else requested
+    for provider in sorted(requested - retired):
+        print(f"[ArtifactRetention] retirement-blocked provider={provider} reason=source-still-configured")
     report = Retention(args.data_root, cache, proc_root=args.proc_root,
         runtime_paths=tuple(args.runtime_path), ttl_hours=args.cache_ttl_hours,
-        filesystem_prefix=args.filesystem_prefix).run(dry_run=args.dry_run,
+        filesystem_prefix=args.filesystem_prefix, retired_providers=retired,
+        retirement_mounts=lambda: docker_mount_roots(args.docker_bin),
+        recheck_retirement=recheck_retirement).run(dry_run=args.dry_run,
             physical_roots=tuple(args.physical_root))
     for entry in report["entries"]:
         print("[ArtifactRetention] " + json.dumps(entry, separators=(",", ":")))
