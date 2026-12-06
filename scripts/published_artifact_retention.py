@@ -40,24 +40,75 @@ def retirement_configuration(repository: Path, requested: frozenset[str]) -> fro
     return requested - configured
 
 
-def docker_mount_roots(binary: str) -> tuple[Path, ...]:
+@dataclass(frozen=True)
+class DockerMount:
+    source: Path
+    kind: str
+
+    def protects(self, candidate: Path, cache_family: Path) -> bool:
+        # A broad bind exposes the namespace to the container. Actual consumer
+        # references are checked independently by the release graph and proc scan.
+        if self.kind == "bind" and cache_family.is_relative_to(self.source):
+            return False
+        return candidate.is_relative_to(self.source) or self.source.is_relative_to(candidate)
+
+
+def missing_historical_release(source: Path, releases: Path) -> bool:
+    if not source.is_relative_to(releases) or not releases.is_dir():
+        return False
+    relative = source.relative_to(releases)
+    if not relative.parts or not re.fullmatch(r"[0-9]{8}T[0-9]{6}(?:Z|CEST|CET)-[0-9]+", relative.parts[0]):
+        return False
+    if source.resolve(strict=False) != source:
+        return False
+    try:
+        # An absent child of an existing release is still an unresolved dependency.
+        (releases / relative.parts[0]).lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def docker_mounts(binary: str, releases: Path) -> tuple[DockerMount, ...]:
     def docker(*args):
         return subprocess.check_output((binary, *args), text=True, timeout=30)
 
-    containers = docker("ps", "-aq").split()
+    containers = docker("ps", "-aq", "--no-trunc").split()
     if not containers:
         return ()
-    result = docker("inspect", "--format", "{{json .Mounts}}", *containers)
-    rows = result.splitlines()
-    if len(rows) != len(containers):
+    result = docker("inspect", "--type", "container", "--format",
+                    "{{.Id}}\t{{.State.Status}}\t{{json .Mounts}}", *containers)
+    rows = [line.split("\t", 2) for line in result.splitlines()]
+    if (len(rows) != len(containers) or any(len(row) != 3 for row in rows)
+            or {row[0] for row in rows} != set(containers)):
         raise ValueError("incomplete Docker mount inventory")
-    return tuple(Path(mount["Source"]).resolve(strict=True)
-                 for row in rows for mount in json.loads(row)
-                 if mount["Type"] in {"bind", "volume"})
 
-
-def overlaps(path: Path, root: Path) -> bool:
-    return path.is_relative_to(root) or root.is_relative_to(path)
+    mounts = []
+    for _, state, encoded in rows:
+        if state not in {"created", "running", "paused", "restarting", "removing", "exited", "dead"}:
+            raise ValueError("unknown Docker container state")
+        records = json.loads(encoded)
+        if not isinstance(records, list):
+            raise ValueError("invalid Docker mount inventory")
+        for record in records:
+            kind = record["Type"]
+            if kind == "tmpfs":
+                continue
+            if kind not in {"bind", "volume"}:
+                raise ValueError("unknown Docker mount type")
+            source = Path(record["Source"])
+            if not source.is_absolute() or ".." in source.parts:
+                raise ValueError("invalid Docker mount source")
+            try:
+                resolved = source.resolve(strict=True)
+            except FileNotFoundError:
+                if kind == "bind" and state == "exited" and missing_historical_release(source, releases):
+                    continue
+                raise
+            mounts.append(DockerMount(resolved, kind))
+    if set(docker("ps", "-aq", "--no-trunc").split()) != set(containers):
+        raise ValueError("Docker containers changed during mount inventory")
+    return tuple(mounts)
 
 
 def physical_accounting(paths: tuple[Path, ...], *, retained_names: frozenset[str] = frozenset()) -> dict:
@@ -367,7 +418,7 @@ class Retention:
         self.retired_providers = retired_providers
         self.retirement_mounts = retirement_mounts
         self.recheck_retirement = recheck_retirement
-        self.mount_roots: tuple[Path, ...] = ()
+        self.docker_mounts: tuple[DockerMount, ...] = ()
         self.retirement_scan_error = False
         self.normalized = self.data / "provider-artifacts" / "normalized"
         self.now = time.time() if now is None else now
@@ -601,8 +652,8 @@ class Retention:
             try:
                 if self.retirement_mounts is None:
                     raise ValueError("Docker mount inventory is unavailable")
-                self.mount_roots = self.retirement_mounts()
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                self.docker_mounts = self.retirement_mounts()
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
                 self.retirement_scan_error = True
             for provider in sorted(self.retired_providers):
                 for root in (self.raw_cache, self.raw_cache / "austria"):
@@ -645,9 +696,11 @@ class Retention:
                   and entry.kind in {"raw", "normalized", "transformed"}):
                 # Links to other trees may belong to a protected release or an unscanned consumer.
                 local_links = collections.Counter(item.key for item in entry.files)
+                cache_family = {"raw": self.raw_cache, "normalized": self.normalized,
+                                "transformed": self.transformed}[entry.kind]
                 if self.retirement_scan_error or processes.errors or processes.ignored_unrelated_pids:
                     entry.reason = "retirement-scan-incomplete"
-                elif any(overlaps(entry.path, mount) for mount in self.mount_roots):
+                elif any(mount.protects(entry.path, cache_family) for mount in self.docker_mounts):
                     entry.reason = "retirement-docker-mount-reference"
                 elif any(device != self.data.stat().st_dev or os.path.ismount(directory)
                          for directory, device, _ in entry.directories):
@@ -1048,7 +1101,7 @@ def main() -> None:
     report = Retention(args.data_root, cache, proc_root=args.proc_root,
         runtime_paths=tuple(args.runtime_path), ttl_hours=args.cache_ttl_hours,
         filesystem_prefix=args.filesystem_prefix, retired_providers=retired,
-        retirement_mounts=lambda: docker_mount_roots(args.docker_bin),
+        retirement_mounts=lambda: docker_mounts(args.docker_bin, args.data_root.resolve() / "releases"),
         recheck_retirement=recheck_retirement).run(dry_run=args.dry_run,
             physical_roots=tuple(args.physical_root))
     for entry in report["entries"]:

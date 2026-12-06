@@ -14,7 +14,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.published_artifact_retention import Processes, Retention, identity, physical_accounting, retirement_configuration
+from scripts.published_artifact_retention import (
+    DockerMount, Processes, Retention, docker_mounts, identity, physical_accounting, retirement_configuration,
+)
 
 
 class PublishedArtifactRetentionTests(unittest.TestCase):
@@ -109,7 +111,8 @@ class PublishedArtifactRetentionTests(unittest.TestCase):
         with patch.object(Processes, "scan", return_value=snapshot):
             return Retention(
                 self.data, self.cache, now=self.now, processes=snapshot,
-                retired_providers=frozenset({"retired"}), retirement_mounts=lambda: mounts,
+                retired_providers=frozenset({"retired"}),
+                retirement_mounts=lambda: tuple(DockerMount(path, "bind") for path in mounts),
             ).run(dry_run=not apply)
 
     def test_configured_optional_unavailable_and_composite_sources_cannot_be_retired(self):
@@ -150,7 +153,7 @@ class PublishedArtifactRetentionTests(unittest.TestCase):
 
     def test_retirement_keeps_release_dependencies_mounts_workers_and_uncertain_artifacts(self):
         path = self.normalized_entry("latest", provider="retired")
-        self.assertEqual(self.row(self.retired_run(mounts=(self.data,)), path)["reason"],
+        self.assertEqual(self.row(self.retired_run(mounts=(path,)), path)["reason"],
                          "retirement-docker-mount-reference")
         self.assertEqual(self.row(self.retired_run(processes=Processes(workspaces=[str(path)])), path)["reason"],
                          "running-build")
@@ -159,6 +162,126 @@ class PublishedArtifactRetentionTests(unittest.TestCase):
         (self.data / "rollback").symlink_to(self.active)
         (self.active / "release.json").write_text(json.dumps({"runtimeDependencies": [{"path": str(path)}]}))
         self.assertEqual(self.row(self.retired_run(apply=True), path)["reason"], "runtime-path-reference")
+
+    def mount_inventory(self, containers):
+        records = [
+            (f"{index:064x}", status, [{"Type": "bind", "Source": str(path)} for path in paths])
+            for index, (status, paths) in enumerate(containers, start=1)
+        ]
+        listed = "\n".join(container for container, _, _ in records)
+        inspected = "\n".join(
+            f"{container}\t{state}\t{json.dumps(mounts)}" for container, state, mounts in records
+        )
+        with patch("scripts.published_artifact_retention.subprocess.check_output",
+                   side_effect=(listed, inspected, listed)):
+            return docker_mounts("docker", self.data / "releases")
+
+    def test_retirement_keeps_cache_when_docker_inventory_changes(self):
+        path = self.normalized_entry("latest", provider="retired")
+        container = "a" * 64
+        added = "b" * 64
+        with patch("scripts.published_artifact_retention.subprocess.check_output",
+                   side_effect=(container, f"{container}\trunning\t[]", f"{container}\n{added}")):
+            report = Retention(
+                self.data, self.cache, now=self.now, processes=Processes(),
+                retired_providers=frozenset({"retired"}),
+                retirement_mounts=lambda: docker_mounts("docker", self.data / "releases"),
+            ).run()
+        self.assertEqual(self.row(report, path)["reason"], "retirement-scan-incomplete")
+
+    def test_retirement_on_shared_runtime_mounts_with_six_historical_containers(self):
+        releases = self.data / "releases"
+        releases.mkdir()
+        shapes = self.data / "routerecall" / "shapes"
+        osm = self.data / "routerecall" / "osm"
+        for path in (shapes, osm):
+            path.mkdir(parents=True)
+        retired = self.normalized_entry("latest", provider="retired")
+        retired_transformed = self.transformed_entry("latest")
+        target = retired_transformed.parent.parent / "retired" / retired_transformed.name
+        target.parent.mkdir()
+        retired_transformed.rename(target)
+        manifest = target / "manifest.json"
+        payload = json.loads(manifest.read_text())
+        manifest.write_text(json.dumps(payload | {"providerID": "retired"}))
+        os.utime(manifest, (self.now - 86400, self.now - 86400))
+        active = self.normalized_entry("latest", provider="germany")
+        optional = self.normalized_entry("latest", provider="poland-pila")
+        layouts = [
+            ("running", (self.data, self.active)),
+            ("running", (self.data, self.active, shapes, osm)),
+            ("running", (self.data.anchor,)),
+        ] + [
+            ("exited", (releases / f"2026101{index}T223508Z-{index}", shapes, osm))
+            for index in range(6)
+        ]
+        mounts = self.mount_inventory(layouts)
+        self.assertEqual(len(mounts), 19)
+        snapshot = Processes()
+        with patch.object(Processes, "scan", return_value=snapshot):
+            report = Retention(
+                self.data, self.cache, now=self.now, processes=snapshot,
+                retired_providers=frozenset({"retired"}), retirement_mounts=lambda: mounts,
+            ).run(dry_run=False)
+        self.assertEqual(self.row(report, retired)["decision"], "DELETE")
+        self.assertEqual(self.row(report, target)["decision"], "DELETE")
+        self.assertEqual(report["applied"]["skipped"], [])
+        self.assertFalse(retired.exists())
+        self.assertFalse(target.exists())
+        self.assertTrue(active.exists())
+        self.assertTrue(optional.exists())
+
+    def test_retirement_blocks_nested_mount_provider_mount_and_open_file_under_shared_mount(self):
+        path = self.normalized_entry("latest", provider="retired")
+        main = path / "normalized.sqlite"
+        for candidate in (main, path.parent):
+            with self.subTest(candidate=candidate):
+                report = self.retired_run(mounts=(self.data, candidate))
+                self.assertEqual(self.row(report, path)["reason"], "retirement-docker-mount-reference")
+        report = self.retired_run(mounts=(self.data,), processes=Processes(inodes={identity(main)}))
+        self.assertEqual(self.row(report, path)["reason"], "open-fd-or-mmap")
+
+    def test_retirement_rejects_unresolved_mounts_except_absent_stopped_release(self):
+        releases = self.data / "releases"
+        releases.mkdir()
+        retired = self.normalized_entry("latest", provider="retired")
+        existing = releases / "20261018T131556Z-6608"
+        existing.mkdir()
+        dangling = releases / "20261018T131557Z-6609"
+        dangling.symlink_to(self.data / "missing-target")
+        for state, path in (
+            ("running", releases / "20261018T131555Z-6607"),
+            ("paused", releases / "20261018T131555Z-6607"),
+            ("exited", existing / "absent-child"),
+            ("exited", dangling),
+            ("exited", retired / "absent-file"),
+            ("exited", releases / "unrecognized-name"),
+            ("exited", Path("relative-path")),
+        ):
+            with self.subTest(state=state, path=path):
+                report = Retention(
+                    self.data, self.cache, now=self.now, processes=Processes(),
+                    retired_providers=frozenset({"retired"}),
+                    retirement_mounts=lambda: self.mount_inventory([(state, (path,))]),
+                ).run()
+                self.assertEqual(self.row(report, retired)["reason"], "retirement-scan-incomplete")
+        with patch.object(Path, "resolve", autospec=True, side_effect=PermissionError("unreadable")):
+            with self.assertRaises(PermissionError):
+                self.mount_inventory([("exited", (releases / "20261018T131555Z-6607",))])
+
+    def test_retirement_rechecks_new_direct_mount_before_removal(self):
+        path = self.normalized_entry("latest", provider="retired")
+        snapshot = Processes()
+        inventory = iter(((DockerMount(self.data, "bind"),), (DockerMount(path, "bind"),)))
+        with patch.object(Processes, "scan", return_value=snapshot):
+            report = Retention(
+                self.data, self.cache, now=self.now, processes=snapshot,
+                retired_providers=frozenset({"retired"}), retirement_mounts=lambda: next(inventory),
+            ).run(dry_run=False)
+        self.assertEqual(self.row(report, path)["decision"], "DELETE")
+        self.assertEqual(report["applied"]["skipped"],
+                         [{"path": str(path), "reason": "candidate-no-longer-eligible"}])
+        self.assertTrue(path.exists())
 
     def test_retirement_cli_requires_three_inherited_pipeline_locks(self):
         path = self.normalized_entry("latest", provider="retired")
