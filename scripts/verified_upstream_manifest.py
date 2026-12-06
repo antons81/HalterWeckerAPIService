@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import json
 import os
 import re
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,7 +23,7 @@ from scripts.bootstrap_incremental_baseline import (
     GENERATORS, IMPORTER, NON_SQL_SOURCE_ROLES, accepted_records, digest, fingerprints,
     source_dependencies, source_role,
 )
-from scripts.disk_budget import free_bytes, run_guarded
+from scripts.disk_budget import free_bytes, run_guarded, supervised_worker
 from scripts.external_gtfs import (
     load_external_cities, matching_external_cities, validate_kyiv_supplemental_catalog,
 )
@@ -45,6 +48,10 @@ GIB = 1024**3
 SYSTEMS = "kyiv-systems"
 CATALOG = "kyiv:supplemental-stop-catalog"
 CUSTOM_INPUTS = ("vbb", "rnv")
+WORKSPACE_PREFIX = "verified-upstream-"
+WORKSPACE_MARKER = ".verified-upstream-workspace.json"
+WORKSPACE_LOCK = ".verified-upstream-workspace.lock"
+WORKSPACE_SCHEMA_VERSION = 1
 
 
 def configured_inputs(repository: Path) -> dict:
@@ -529,7 +536,87 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def worker(workspace_name: str, argv: list[str]):
+def acquire_workspace_lock(workspace: Path) -> int:
+    lock_path = workspace / WORKSPACE_LOCK
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        marker_path = workspace / WORKSPACE_MARKER
+        marker_fd = os.open(marker_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | nofollow, 0o600)
+        with os.fdopen(marker_fd, "w", encoding="utf-8") as marker:
+            json.dump({
+                "schemaVersion": WORKSPACE_SCHEMA_VERSION,
+                "workspaceName": workspace.name,
+                "ownerPID": os.getpid(),
+            }, marker, sort_keys=True)
+            marker.flush()
+            os.fsync(marker.fileno())
+        return lock_fd
+    except BaseException:
+        os.close(lock_fd)
+        raise
+
+
+def cleanup_orphaned_workspaces(parent: Path) -> tuple[str, ...]:
+    """Remove only this tool's marked workspaces whose advisory lock is free."""
+    parent = parent.resolve()
+    removed = []
+    for workspace in parent.iterdir():
+        try:
+            workspace_stat = workspace.lstat()
+        except OSError:
+            continue
+        if (not workspace.name.startswith(WORKSPACE_PREFIX)
+                or not stat.S_ISDIR(workspace_stat.st_mode)
+                or workspace.is_symlink()):
+            continue
+
+        marker_path = workspace / WORKSPACE_MARKER
+        lock_path = workspace / WORKSPACE_LOCK
+        try:
+            marker_stat = marker_path.lstat()
+            lock_stat = lock_path.lstat()
+            if (not stat.S_ISREG(marker_stat.st_mode)
+                    or not stat.S_ISREG(lock_stat.st_mode)
+                    or marker_stat.st_size > 4096):
+                continue
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if (not isinstance(marker, dict)
+                or marker.get("schemaVersion") != WORKSPACE_SCHEMA_VERSION
+                or marker.get("workspaceName") != workspace.name
+                or not isinstance(marker.get("ownerPID"), int)
+                or marker["ownerPID"] <= 0):
+            continue
+
+        lock_fd = None
+        try:
+            lock_fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                continue
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
+            current_stat = workspace.lstat()
+            if (not stat.S_ISDIR(current_stat.st_mode)
+                    or (current_stat.st_dev, current_stat.st_ino)
+                    != (workspace_stat.st_dev, workspace_stat.st_ino)
+                    or workspace.parent.resolve() != parent):
+                continue
+            shutil.rmtree(workspace)
+            removed.append(workspace.name)
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+    return tuple(removed)
+
+
+def worker(workspace_name: str, argv: list[str], supervisor_pid: int | None = None):
     workspace = Path(workspace_name)
     os.environ["HALTEWECKER_GTFS_VALIDATION_WORKSPACE"] = str(workspace)
     os.environ["TMPDIR"] = str(workspace)
@@ -539,13 +626,15 @@ def worker(workspace_name: str, argv: list[str]):
     os.environ["HALTEWECKER_UPSTREAM_VALID_FROM"] = args.valid_from
     os.environ["HALTEWECKER_UPSTREAM_VALID_THROUGH"] = args.valid_through
     try:
-        payload = build_manifest(args, workspace)
+        owner_pid = os.getppid() if supervisor_pid is None else supervisor_pid
+        with supervised_worker(owner_pid):
+            payload = build_manifest(args, workspace)
+            (workspace / "manifest.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except Exception as error:
         # Existing network exceptions may include credential-bearing URLs.
         detail = str(error) if isinstance(error, ValueError) else type(error).__name__
         print(f"upstream verification failed: {detail}", file=sys.stderr)
         raise SystemExit(1) from None
-    (workspace / "manifest.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 def main():
@@ -558,15 +647,27 @@ def main():
             raise SystemExit("workspace must be outside baseline, input and seed-cache directories")
     if output_path.exists():
         raise SystemExit("output already exists")
-    with tempfile.TemporaryDirectory(prefix="verified-upstream-", dir=args.workspace_parent) as name:
+    removed = cleanup_orphaned_workspaces(args.workspace_parent)
+    for workspace_name in removed:
+        print(f"[VerifiedUpstreamWorkspaceCleanup] removed={workspace_name}", flush=True)
+    with tempfile.TemporaryDirectory(prefix=WORKSPACE_PREFIX, dir=args.workspace_parent) as name:
         workspace = Path(name)
+        lock_fd = acquire_workspace_lock(workspace)
         available = free_bytes(workspace)
         command = [
             sys.executable, "-B", "-c",
-            "import sys; from scripts.verified_upstream_manifest import worker; worker(sys.argv[1], sys.argv[2:])",
-            name, *sys.argv[1:],
+            "import sys; from scripts.verified_upstream_manifest import worker; worker(sys.argv[1], sys.argv[3:], int(sys.argv[2]))",
+            name, str(os.getpid()), *sys.argv[1:],
         ]
-        status = run_guarded(command, workspace, minimum_available_bytes=available - args.maximum_workspace_gib * GIB)
+        try:
+            status = run_guarded(
+                command,
+                workspace,
+                minimum_available_bytes=available - args.maximum_workspace_gib * GIB,
+                pass_fds=(lock_fd,),
+            )
+        finally:
+            os.close(lock_fd)
         if status:
             raise SystemExit(status)
         # Exclusive output creation protects previous reports and existing files.

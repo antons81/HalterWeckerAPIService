@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 import urllib.error
 import zipfile
@@ -314,3 +315,123 @@ class VerifiedUpstreamTests(unittest.TestCase):
         self.assertIn("kyiv-systems", failed.stderr)
         self.assertFalse(second_output.exists())
         self.assertEqual(list(workspace.iterdir()), [])
+
+    def test_sigkill_orphan_cleanup_preserves_active_and_unknown_workspaces(self):
+        parent = self.root / "workspace-parent"
+        parent.mkdir()
+
+        def create_owned_workspace(name):
+            path = parent / name
+            path.mkdir(mode=0o700)
+            lock_fd = builder.acquire_workspace_lock(path)
+            (path / "spill.bin").write_bytes(b"temporary spill")
+            return path, lock_fd
+
+        stale, stale_lock = create_owned_workspace("verified-upstream-stale")
+        os.close(stale_lock)
+        active, active_lock = create_owned_workspace("verified-upstream-active")
+        unknown = parent / "verified-upstream-unknown"
+        unknown.mkdir()
+        (unknown / "user-file.bin").write_bytes(b"keep")
+
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            pass_fds=(active_lock,),
+        )
+        os.close(active_lock)
+        try:
+            removed = builder.cleanup_orphaned_workspaces(parent)
+            self.assertEqual(removed, (stale.name,))
+            self.assertFalse(stale.exists())
+            self.assertTrue(active.is_dir())
+            self.assertTrue(unknown.is_dir())
+        finally:
+            process.kill()
+            process.wait(timeout=5)
+
+        self.assertEqual(builder.cleanup_orphaned_workspaces(parent), (active.name,))
+        self.assertFalse(active.exists())
+        self.assertTrue((unknown / "user-file.bin").is_file())
+
+    def test_disk_guard_passes_workspace_lock_to_worker_process(self):
+        workspace = self.root / "verified-upstream-lock-test"
+        workspace.mkdir(mode=0o700)
+        lock_fd = builder.acquire_workspace_lock(workspace)
+        try:
+            command = [
+                sys.executable,
+                "-c",
+                "import os,sys; os.fstat(int(sys.argv[1]))",
+                str(lock_fd),
+            ]
+            status = builder.run_guarded(command, workspace, pass_fds=(lock_fd,))
+            self.assertEqual(status, 0)
+        finally:
+            os.close(lock_fd)
+
+    def test_worker_stops_after_supervisor_sigkill_and_workspace_is_reaped(self):
+        parent = self.root / "supervisor-workspaces"
+        parent.mkdir()
+        supervisor_code = r'''import os, subprocess, sys, time
+from pathlib import Path
+from scripts.verified_upstream_manifest import acquire_workspace_lock
+parent = Path(sys.argv[1])
+workspace = parent / "verified-upstream-supervised"
+workspace.mkdir(mode=0o700)
+lock_fd = acquire_workspace_lock(workspace)
+child_code = r"""import sys, time
+from pathlib import Path
+from scripts.disk_budget import supervised_worker
+supervisor_pid = int(sys.argv[1])
+workspace = Path(sys.argv[2])
+with supervised_worker(supervisor_pid):
+    (workspace / "worker-started").write_text("ready")
+    while True: time.sleep(1)
+"""
+child = subprocess.Popen([sys.executable, "-c", child_code, str(os.getpid()), str(workspace)],
+                         pass_fds=(lock_fd,))
+os.close(lock_fd)
+(parent / "child.pid").write_text(str(child.pid))
+(parent / "supervisor-ready").write_text("ready")
+while True: time.sleep(1)
+'''
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(builder.REPO)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        supervisor = subprocess.Popen([sys.executable, "-c", supervisor_code, str(parent)],
+                                      cwd=builder.REPO, env=env)
+        workspace = parent / "verified-upstream-supervised"
+        child_pid_path = parent / "child.pid"
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not child_pid_path.is_file():
+                if supervisor.poll() is not None:
+                    self.fail("supervisor exited before launching its worker")
+                time.sleep(0.05)
+            self.assertTrue(child_pid_path.is_file())
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not (workspace / "worker-started").is_file():
+                time.sleep(0.05)
+            self.assertTrue((workspace / "worker-started").is_file())
+            supervisor.kill()
+            supervisor.wait(timeout=5)
+
+            deadline = time.monotonic() + 10
+            removed = ()
+            while time.monotonic() < deadline and not removed:
+                removed = builder.cleanup_orphaned_workspaces(parent)
+                if not removed:
+                    time.sleep(0.05)
+            self.assertEqual(removed, (workspace.name,))
+            self.assertFalse(workspace.exists())
+        finally:
+            if supervisor.poll() is None:
+                supervisor.kill()
+                supervisor.wait(timeout=5)
+            if workspace.exists():
+                try:
+                    child_pid = int(child_pid_path.read_text())
+                    os.kill(child_pid, 9)
+                except (OSError, ValueError):
+                    pass
+                builder.cleanup_orphaned_workspaces(parent)
