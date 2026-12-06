@@ -122,6 +122,7 @@ class Source:
     coverage: Window | None
     operations: frozenset[str] | None = None
     live_recurring_fingerprint: str | None = None
+    semantic_fingerprints: dict | None = None
 
     @classmethod
     def parse(cls, payload: dict, *, baseline: bool) -> Source:
@@ -159,8 +160,12 @@ class Source:
             provenance = object_value(payload.get("provenance", {}), "source provenance")
             if not baseline and provenance.get("mode") == "online-verification" and archive.status == "verified":
                 live_recurring = recurring
+        semantic_fingerprints = payload.get("semanticFingerprints")
+        if semantic_fingerprints is not None and not isinstance(semantic_fingerprints, dict):
+            raise ValueError("semantic fingerprints must be an object when present")
         return cls(archive, components, dependencies, window, coverage,
-                   frozenset(operations) if operations is not None else None, live_recurring)
+                   frozenset(operations) if operations is not None else None, live_recurring,
+                   semantic_fingerprints)
 
     def archives(self) -> dict[str, Archive]:
         return {"archive": self.archive, **{f"component:{key}": value for key, value in self.components.items()}}

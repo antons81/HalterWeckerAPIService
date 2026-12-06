@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import zipfile
 from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
@@ -17,6 +18,14 @@ from scripts.artifact_provenance import artifact_provenance, canonical_content_p
 from scripts.incremental_build_planner import DEPENDENCIES, Manifest, read_object
 from scripts.incremental_unified_sqlite import assert_sealed, open_readonly, schema, source_registry
 from scripts.static_departures_ownership import OWNERSHIP_SCHEMA_VERSION, has_ownership_schema
+from scripts.normalized_provider_artifact import (
+    SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+    combine_semantic_fingerprints,
+    fingerprint_gtfs_directory,
+    unverified_semantic_fingerprints,
+)
+from scripts.gtfs_source_cache import validate_gtfs_archive
+from scripts.disk_budget import free_bytes, guard_threshold_bytes
 from scripts.validate_release_consistency import validate_release
 
 IMPORTER = ("import_static_departures_database.py", "build_german_departure_index.py",
@@ -187,6 +196,97 @@ def archive_fields(entry):
     return fields
 
 
+def _published_input_path(entry, source_id, release):
+    candidates = []
+    for field in ("path", "immutablePath"):
+        value = entry.get(field)
+        if isinstance(value, str) and value.strip():
+            path = Path(value)
+            candidates.append(path if path.is_absolute() else release / path)
+    candidates.append(release / "source-bundles" / f"{source_id}.zip")
+    for candidate in candidates:
+        if candidate.is_file() or candidate.is_dir():
+            return candidate
+    return None
+
+
+def _fingerprint_published_input(entry, source_id, release):
+    """Fingerprint only an input whose recorded digest still matches its bytes."""
+    path = _published_input_path(entry, source_id, release)
+    expected_sha = entry.get("sha256")
+    expected_size = entry.get("size")
+    if path is None or not isinstance(expected_sha, str):
+        return None
+    with tempfile.TemporaryDirectory(prefix=".semantic-fingerprint-", dir=release) as scratch:
+        temporary_root = Path(scratch)
+        temporary_budget = max(0, free_bytes(release) - guard_threshold_bytes(20))
+        if path.is_dir():
+            observed_sha, observed_size = artifact_provenance(path)
+            if observed_sha != expected_sha or (isinstance(expected_size, int) and observed_size != expected_size):
+                return None
+            semantic = fingerprint_gtfs_directory(
+                path, raw_artifact_sha256=observed_sha, temporary_root=temporary_root,
+                maximum_temporary_bytes=temporary_budget,
+            )
+        else:
+            observed_sha, observed_size, semantic = validate_gtfs_archive(
+                path, include_semantic_fingerprints=True,
+                semantic_temporary_root=temporary_root,
+                max_semantic_temporary_bytes=temporary_budget,
+            )
+            if observed_sha != expected_sha or (isinstance(expected_size, int) and observed_size != expected_size):
+                return None
+    return observed_sha, observed_size, semantic
+
+
+def source_semantic_evidence(source_id, entry, observed, config, dependencies, release):
+    expected_sha = entry.get("sha256")
+    dependency_fingerprint = digest(dependencies, "semantic-provider-dependencies")
+    try:
+        primary = _fingerprint_published_input(observed, source_id, release)
+        if primary is None:
+            return unverified_semantic_fingerprints(
+                expected_sha, dependencies,
+                "published raw input is missing or does not match its provenance",
+            )
+        components = {}
+        raw_components = observed.get("componentSources", [])
+        expected_components = set(config.get("components", []))
+        component_ids = {item.get("componentID") for item in raw_components if isinstance(item, dict)}
+        if component_ids != expected_components or len(raw_components) != len(expected_components):
+            if expected_components or raw_components:
+                return unverified_semantic_fingerprints(
+                    expected_sha, dependencies,
+                    "composite input components are missing or differ from configuration",
+                )
+        else:
+            for item in raw_components:
+                component_id = item["componentID"]
+                result = _fingerprint_published_input(item, f"{source_id}-{component_id}", release)
+                if result is None:
+                    return unverified_semantic_fingerprints(
+                        expected_sha, dependencies,
+                        "a composite input component is missing or fails provenance verification",
+                    )
+                component_sha, component_size, component_semantic = result
+                components[component_id] = component_semantic | {
+                    "rawZipSHA256": component_sha,
+                    "size": component_size,
+                }
+        semantic = combine_semantic_fingerprints(
+            primary[2], components,
+            provider_dependencies_fingerprint=dependency_fingerprint,
+        )
+        if semantic.get("status") != "verified":
+            semantic["status"] = "unverified"
+        return semantic
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+        return unverified_semantic_fingerprints(
+            expected_sha, dependencies,
+            "published input could not be fingerprinted and verified",
+        )
+
+
 def make_evidence(release, repository, metadata):
     raw = accepted_records(release)
     provenance = dict(metadata.get("sourceArtifacts", {}))
@@ -252,8 +352,14 @@ def make_evidence(release, repository, metadata):
                 limitations.append("no-contiguous-published-calendar-witness")
             if not scope:
                 limitations.append("scoped-release-artifacts-unproven")
+            raw_input = entry | observed
+            semantic_evidence = source_semantic_evidence(
+                key, {"sha256": entry["sha256"]} | observed,
+                raw_input, config, dependencies, release,
+            )
             sources[key] = archive_fields(observed | {"sha256": entry["sha256"]}) | {
                 "components": components,
+                "semanticFingerprints": semantic_evidence,
                 "dependencies": dependencies,
                 "publishedWindow": window,
                 "publishedServiceDates": dates,
@@ -294,6 +400,7 @@ def make_evidence(release, repository, metadata):
 
     result = {
         "schemaVersion": 1,
+        "semanticFingerprintSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
         "skippedSources": metadata.get("skippedSources", {}),
         "importerFingerprint": digest(importer_hashes, "importer"),
         "databaseSchemaFingerprint": schema_hash,

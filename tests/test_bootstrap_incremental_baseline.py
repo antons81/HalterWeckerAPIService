@@ -1,8 +1,12 @@
 """Check bootstrap evidence against a canonical SQLite schema fixture."""
 
 import json
+import hashlib
 import sqlite3
+import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 
 from scripts import bootstrap_incremental_baseline as bootstrap
 from scripts.artifact_provenance import directory_artifact_provenance, stop_data_artifact_provenance
@@ -12,6 +16,80 @@ from tests.test_incremental_build_planner import sha
 
 
 class BootstrapTests(unittest.TestCase):
+    def _write_feed(self, path):
+        files = {
+            "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\ns1,Stop,52.5,13.4\n",
+            "routes.txt": "route_id,route_type\nr1,3\n",
+            "trips.txt": "route_id,service_id,trip_id\nr1,svc,t1\n",
+            "stop_times.txt": "trip_id,stop_id,stop_sequence,departure_time\nt1,s1,1,08:00:00\n",
+            "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nsvc,1,1,1,1,1,0,0,20261201,20261231\n",
+        }
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, value in files.items():
+                archive.writestr(name, value)
+
+    def test_baseline_fingerprint_requires_matching_published_input_provenance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            release = root / "release"
+            release.mkdir()
+            feed = root / "input.zip"
+            self._write_feed(feed)
+            checksum = hashlib.sha256(feed.read_bytes()).hexdigest()
+            size = feed.stat().st_size
+            entry = {"sha256": checksum, "size": size, "path": str(feed)}
+            dependencies = {key: sha(key) for key in bootstrap.DEPENDENCIES}
+            config = {"components": []}
+            verified = bootstrap.source_semantic_evidence(
+                "sample", entry, entry, config, dependencies, release,
+            )
+            self.assertEqual(verified["status"], "verified")
+            self.assertEqual(verified["rawZipSHA256"], checksum)
+            self.assertEqual(verified["schemaVersion"], 1)
+            self.assertEqual(list(release.iterdir()), [])
+
+            mismatched = bootstrap.source_semantic_evidence(
+                "sample", entry | {"sha256": sha("wrong")},
+                entry | {"sha256": sha("wrong")}, config, dependencies, release,
+            )
+            self.assertEqual(mismatched["status"], "unverified")
+
+    def test_composite_baseline_fingerprints_require_all_configured_components(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            release = root / "release"
+            release.mkdir()
+            primary = root / "bundle.zip"
+            north = root / "north.zip"
+            south = root / "south.zip"
+            for path in (primary, north, south):
+                self._write_feed(path)
+            def record(path, component_id=None):
+                value = {
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "size": path.stat().st_size,
+                    "path": str(path),
+                }
+                if component_id:
+                    value["componentID"] = component_id
+                return value
+
+            entry = record(primary) | {
+                "componentSources": [record(north, "north"), record(south, "south")],
+            }
+            dependencies = {key: sha(key) for key in bootstrap.DEPENDENCIES}
+            complete = bootstrap.source_semantic_evidence(
+                "compound", entry, entry, {"components": ["north", "south"]},
+                dependencies, release,
+            )
+            self.assertEqual(complete["status"], "verified")
+            self.assertEqual(set(complete["components"]), {"north", "south"})
+            incomplete = bootstrap.source_semantic_evidence(
+                "compound", entry, entry | {"componentSources": entry["componentSources"][:1]},
+                {"components": ["north", "south"]}, dependencies, release,
+            )
+            self.assertEqual(incomplete["status"], "unverified")
+
     def test_package_inputs_are_not_missing_sql_imports(self):
         for key in ("kyiv-systems", "netherlands", "rnv", "swiss", "vbb"):
             with self.subTest(source=key):
@@ -73,6 +151,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(before, fixtures.content(f.db))
         self.assertEqual(before_files, set(f.release.iterdir()))
         encoded = json.loads(metadata_path.read_text())["incrementalBuild"]
+        self.assertEqual(encoded["semanticFingerprintSchemaVersion"], 1)
         self.assertEqual(encoded["artifactDigests"]["departures.sqlite"]["sha256"], before)
         self.assertEqual(encoded["artifactDigests"]["stop-data"]["sha256"], expected_stop_digest)
         runtime_manifest.write_text('{"cities":[{"id":"wien"}]}')
@@ -80,6 +159,7 @@ class BootstrapTests(unittest.TestCase):
         (stop_data / "manifest.json").write_text("{}")
         self.assertNotEqual(stop_data_artifact_provenance(stop_data)[0], expected_stop_digest)
         self.assertEqual(encoded["sources"]["vor"]["status"], "preserved-stale")
+        self.assertEqual(encoded["sources"]["vor"]["semanticFingerprints"]["status"], "unverified")
         self.assertFalse(encoded["sources"]["kyiv:supplemental-stop-catalog"]["sqlOwnershipWitness"])
         _, inventory, baseline = load_baseline(f.release)
         for item in encoded["sources"].values():

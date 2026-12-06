@@ -177,16 +177,42 @@ def _copy_http_body(response: object, output: object, headers: Mapping[str, str]
 def validate_gtfs_archive(
     path: Path,
     validator: Callable[[Path], None] | None = None,
-) -> tuple[str, int]:
+    *,
+    include_semantic_fingerprints: bool = False,
+    semantic_temporary_root: Path | None = None,
+    max_semantic_temporary_bytes: int | None = None,
+) -> tuple[str, int] | tuple[str, int, dict[str, object]]:
     if not path.is_file() or path.stat().st_size == 0:
         raise GTFSArchiveError("GTFS artifact is missing or empty")
     with zipfile.ZipFile(path) as archive:
-        try:
-            bad_member = archive.testzip()
-        except (zlib.error, NotImplementedError, RuntimeError) as error:
-            raise GTFSArchiveError("GTFS artifact cannot decode a ZIP member") from error
-        if bad_member is not None:
-            raise GTFSArchiveError("GTFS artifact has a corrupt ZIP member")
+        semantic_fingerprints = None
+        if include_semantic_fingerprints:
+            try:
+                try:
+                    from .normalized_provider_artifact import (
+                        SemanticFingerprintError,
+                        fingerprint_gtfs_archive,
+                    )
+                except ImportError:
+                    from normalized_provider_artifact import (
+                        SemanticFingerprintError,
+                        fingerprint_gtfs_archive,
+                    )
+                semantic_fingerprints = fingerprint_gtfs_archive(
+                    archive,
+                    raw_zip_sha256="pending",
+                    temporary_root=semantic_temporary_root,
+                    maximum_temporary_bytes=max_semantic_temporary_bytes,
+                )
+            except (SemanticFingerprintError, zlib.error, NotImplementedError, RuntimeError) as error:
+                raise GTFSArchiveError("GTFS artifact cannot be fingerprinted safely") from error
+        else:
+            try:
+                bad_member = archive.testzip()
+            except (zlib.error, NotImplementedError, RuntimeError) as error:
+                raise GTFSArchiveError("GTFS artifact cannot decode a ZIP member") from error
+            if bad_member is not None:
+                raise GTFSArchiveError("GTFS artifact has a corrupt ZIP member")
         names = set(archive.namelist())
         missing = REQUIRED_GTFS_FILES - names
         if missing:
@@ -203,6 +229,9 @@ def validate_gtfs_archive(
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest_builder.update(chunk)
     digest = digest_builder.hexdigest()
+    if semantic_fingerprints is not None:
+        semantic_fingerprints["rawZipSHA256"] = digest
+        return digest, path.stat().st_size, semantic_fingerprints
     return digest, path.stat().st_size
 
 

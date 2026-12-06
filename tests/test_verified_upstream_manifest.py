@@ -90,6 +90,13 @@ class VerifiedUpstreamTests(unittest.TestCase):
         entry = self.receipt(httpStatus=304)
         with self.assertRaisesRegex(ValueError, "checksum"):
             self.verify(entry | {"sha256": sha("unrelated")})
+        with self.assertRaises((ValueError, OSError)):
+            self.verify({
+                "path": str(self.root / "missing.zip"),
+                "sha256": sha("missing"),
+                "size": 1,
+                "httpStatus": 304,
+            })
         path = Path(entry["path"])
         path.write_bytes(b"not a zip")
         with self.assertRaises(zipfile.BadZipFile):
@@ -282,6 +289,21 @@ class VerifiedUpstreamTests(unittest.TestCase):
         manifest = Manifest.parse(json.loads(output.read_text()), baseline=False)
         self.assertEqual(manifest.sources.keys() | manifest.skipped_sources.keys(), inventory.keys())
         self.assertEqual(len(manifest.sources), 113)
+        payload = json.loads(output.read_text())
+        self.assertEqual(payload["semanticFingerprintSchemaVersion"], 1)
+        for source_id, record in payload["sources"].items():
+            with self.subTest(source_id=source_id):
+                self.assertEqual(record["semanticFingerprints"]["schemaVersion"], 1)
+                self.assertIn(record["semanticFingerprints"]["status"], {"verified", "unverified"})
+                self.assertIn(record["semanticChange"]["classification"], {
+                    "ZIP_REPACK_ONLY", "SEMANTICALLY_UNCHANGED", "METADATA_ONLY",
+                    "CALENDAR_ONLY", "SCHEDULE_CHANGED", "STRUCTURE_CHANGED",
+                    "SOURCE_ADDED_OR_REMOVED", "UNVERIFIED",
+                })
+        for source_id, record in payload["skippedSources"].items():
+            with self.subTest(skipped_source_id=source_id):
+                self.assertEqual(record["semanticFingerprints"]["status"], "unverified")
+                self.assertEqual(record["semanticChange"]["classification"], "UNVERIFIED")
         self.assertEqual(list(workspace.iterdir()), [])
         self.assertFalse(any(self.root.rglob("*.sqlite")))
         (inputs / "kyiv-systems.json").write_text((inputs / "kyiv-systems.json").read_text() + "\n")

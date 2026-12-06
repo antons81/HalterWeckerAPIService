@@ -1,4 +1,5 @@
 import json
+import hashlib
 import shutil
 import sys
 import tempfile
@@ -310,6 +311,7 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             )
             self.assertEqual(resolved.resolution_status, "HIT_COMPATIBLE")
 
+
             with mock.patch.object(
                 NormalizedProviderContext,
                 "from_archive",
@@ -466,6 +468,167 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             self.assertIn("stage=normalized-provider-artifact status=HIT", warm_log)
             self.assertIn("raw SHA index matched", warm_log)
 
+
+class UniversalSemanticFingerprintTests(unittest.TestCase):
+    def setUp(self):
+        self.files = {
+            "agency.txt": "agency_id,agency_name,agency_timezone\nA1,Agency,Europe/Berlin\n",
+            "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\nS1,Station,52.5,13.4\n",
+            "routes.txt": "route_id,agency_id,route_type,route_short_name\nR1,A1,3,1\n",
+            "trips.txt": "route_id,service_id,trip_id,shape_id\nR1,WK,T1,SH1\n",
+            "stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n",
+            "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nWK,1,1,1,1,1,0,0,20261201,20261231\n",
+            "calendar_dates.txt": "service_id,date,exception_type\nWK,20261225,2\n",
+            "shapes.txt": "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH1,52.5,13.4,1\n",
+            "frequencies.txt": "trip_id,start_time,end_time,headway_secs,exact_times\nT1,08:00:00,10:00:00,600,0\n",
+            "transfers.txt": "from_stop_id,to_stop_id,transfer_type\nS1,S1,2\n",
+            "pathways.txt": "pathway_id,from_stop_id,to_stop_id,pathway_mode\nP1,S1,S1,1\n",
+            "feed_info.txt": "feed_publisher_name,feed_publisher_url,feed_lang,feed_version\nAgency,https://example.test,en,1\n",
+        }
+
+    def _write(self, path, *, overrides=None, order=None, compression=zipfile.ZIP_STORED, stamp=(2020, 1, 1, 0, 0, 0)):
+        files = self.files | (overrides or {})
+        names = order or tuple(files)
+        with zipfile.ZipFile(path, "w", compression=compression) as archive:
+            for name in names:
+                info = zipfile.ZipInfo(name, date_time=stamp)
+                info.compress_type = compression
+                archive.writestr(info, files[name])
+
+    def _fingerprint(self, path):
+        checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+        with zipfile.ZipFile(path) as archive:
+            return artifact.fingerprint_gtfs_archive(archive, raw_zip_sha256=checksum)
+
+    def _classify(self, previous, current):
+        return artifact.classify_semantic_change(
+            previous, current, dependencies_unchanged=True,
+        )["classification"]
+
+    def test_zip_order_compression_and_timestamps_are_provenance_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first, second = root / "first.zip", root / "second.zip"
+            order = tuple(self.files)
+            self._write(first, order=order)
+            self._write(second, order=tuple(reversed(order)), compression=zipfile.ZIP_DEFLATED,
+                         stamp=(2026, 12, 1, 1, 2, 0))
+            before, after = self._fingerprint(first), self._fingerprint(second)
+            self.assertNotEqual(before["rawZipSHA256"], after["rawZipSHA256"])
+            self.assertEqual(before["contentFingerprint"], after["contentFingerprint"])
+            self.assertEqual(self._classify(before, after), "ZIP_REPACK_ONLY")
+
+    def test_csv_row_order_is_ignored_but_duplicate_rows_are_preserved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first, reordered, duplicate = (root / name for name in ("first.zip", "reordered.zip", "duplicate.zip"))
+            times = (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n"
+            )
+            header, rows = times.split("\n", 1)
+            first_row, second_row = rows.splitlines()
+            self._write(first, overrides={"stop_times.txt": times})
+            self._write(reordered, overrides={"stop_times.txt": header + "\n" + second_row + "\n" + first_row + "\n"})
+            before, same = self._fingerprint(first), self._fingerprint(reordered)
+            self.assertEqual(before["scheduleFingerprint"], same["scheduleFingerprint"])
+            self.assertEqual(self._classify(before, same), "SEMANTICALLY_UNCHANGED")
+            duplicate_row = first_row + "\n" + second_row + "\n" + first_row + "\n"
+            self._write(duplicate, overrides={"stop_times.txt": header + "\n" + duplicate_row})
+            changed = self._fingerprint(duplicate)
+            self.assertNotEqual(before["scheduleFingerprint"], changed["scheduleFingerprint"])
+            self.assertEqual(self._classify(before, changed), "SCHEDULE_CHANGED")
+
+    def test_calendar_schedule_geometry_metadata_and_frequency_domains(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_path = root / "base.zip"
+            self._write(base_path)
+            base = self._fingerprint(base_path)
+            cases = (
+                ("calendar", "calendar_dates.txt", self.files["calendar_dates.txt"].replace("20261225,2", "20261226,1"), "CALENDAR_ONLY"),
+                ("schedule", "frequencies.txt", self.files["frequencies.txt"].replace(",600,", ",300,"), "SCHEDULE_CHANGED"),
+                ("geometry", "shapes.txt", self.files["shapes.txt"].replace("52.5", "52.6"), "STRUCTURE_CHANGED"),
+                ("metadata", "feed_info.txt", self.files["feed_info.txt"].replace(",1\n", ",2\n"), "METADATA_ONLY"),
+            )
+            for name, filename, content, classification in cases:
+                with self.subTest(name=name):
+                    path = root / f"{name}.zip"
+                    self._write(path, overrides={filename: content})
+                    self.assertEqual(self._classify(base, self._fingerprint(path)), classification)
+
+    def test_unknown_tables_columns_and_corrupt_archives_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / "base.zip"
+            unknown_table = root / "unknown-table.zip"
+            unknown_column = root / "unknown-column.zip"
+            corrupt = root / "corrupt.zip"
+            self._write(base)
+            self._write(unknown_table, overrides={"agency_extensions.txt": "agency_id,x\nA1,1\n"})
+            self._write(unknown_column, overrides={
+                "stop_times.txt": self.files["stop_times.txt"].replace(
+                    "stop_sequence\n", "stop_sequence,provider_flag\n"
+                ).replace(",1\n", ",1,yes\n")
+            })
+            corrupt.write_bytes(b"not a zip")
+            self.assertEqual(self._fingerprint(unknown_table)["status"], "unverified")
+            self.assertEqual(self._fingerprint(unknown_column)["status"], "unverified")
+            with self.assertRaises(zipfile.BadZipFile):
+                from scripts.gtfs_source_cache import validate_gtfs_archive
+                validate_gtfs_archive(corrupt, include_semantic_fingerprints=True)
+            with mock.patch.object(artifact, "SEMANTIC_FINGERPRINT_CHUNK_ROWS", 1):
+                with zipfile.ZipFile(base) as archive:
+                    with self.assertRaises(artifact.SemanticFingerprintError):
+                        artifact.fingerprint_gtfs_archive(
+                            archive, raw_zip_sha256="0" * 64, maximum_temporary_bytes=0,
+                        )
+            old_baseline = {"rawZipSHA256": self._fingerprint(base)["rawZipSHA256"]}
+            self.assertEqual(self._classify(old_baseline, self._fingerprint(base)), "UNVERIFIED")
+
+    def test_composite_inputs_and_source_presence_are_explicit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first, second = root / "first.zip", root / "second.zip"
+            self._write(first)
+            self._write(second, overrides={"stop_times.txt": self.files["stop_times.txt"].replace("08:00:00", "08:01:00")})
+            a, b = self._fingerprint(first), self._fingerprint(second)
+            composed_a = artifact.combine_semantic_fingerprints(
+                a, {"north": a}, provider_dependencies_fingerprint="d" * 64,
+            )
+            composed_b = artifact.combine_semantic_fingerprints(
+                a, {"north": b}, provider_dependencies_fingerprint="d" * 64,
+            )
+            self.assertEqual(self._classify(composed_a, composed_b), "SCHEDULE_CHANGED")
+            self.assertEqual(artifact.classify_source_presence(False, True)["classification"],
+                             "SOURCE_ADDED_OR_REMOVED")
+            self.assertEqual(artifact.classify_source_presence(True, False)["classification"],
+                             "SOURCE_ADDED_OR_REMOVED")
+
+    def test_directory_backed_snapshot_and_unknown_sidecar_are_fingerprinted_safely(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "feed.zip"
+            directory = root / "snapshot"
+            directory.mkdir()
+            self._write(feed)
+            with zipfile.ZipFile(feed) as archive:
+                for name in archive.namelist():
+                    (directory / name).write_bytes(archive.read(name))
+            sha = hashlib.sha256(b"snapshot").hexdigest()
+            snapshot = artifact.fingerprint_gtfs_directory(
+                directory, raw_artifact_sha256=sha,
+            )
+            self.assertEqual(snapshot["status"], "verified")
+            self.assertIn("rawArtifactSHA256", snapshot)
+            (directory / "generator-input.json").write_text('{"mode":"unknown"}')
+            with_sidecar = artifact.fingerprint_gtfs_directory(
+                directory, raw_artifact_sha256=sha,
+            )
+            self.assertEqual(with_sidecar["status"], "unverified")
+            self.assertIn("generator-input.json", {
+                item["name"] for item in with_sidecar["unsupportedDependencies"]
+            })
 
 if __name__ == "__main__":
     unittest.main()

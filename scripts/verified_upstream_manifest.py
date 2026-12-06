@@ -28,6 +28,14 @@ from scripts.gtfs_early_validation import validate_timetable
 from scripts.gtfs_source_cache import validate_gtfs_archive
 from scripts.incremental_build_planner import Manifest, Window, load_baseline, read_object
 from scripts.incremental_unified_sqlite import REPO, source_registry
+from scripts.normalized_provider_artifact import (
+    SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+    combine_semantic_fingerprints,
+    classify_semantic_change,
+    classify_source_presence,
+    fingerprint_gtfs_directory,
+    unverified_semantic_fingerprints,
+)
 from scripts.kyiv_open_data import (
     KyivOpenDataError, KyivResourceCache, build_kyiv_systems_artifact, copy_validated_kyiv_systems_artifact,
     recurring_schedule_fingerprint, validate_kyiv_systems_artifact,
@@ -192,11 +200,69 @@ def verify_catalog(source_id: str, path: Path, configs: dict) -> tuple[str, int,
     return checksum, size, "verified"
 
 
-def verify_archive(path: Path, entry: dict) -> tuple[str, int]:
-    checksum, size = artifact_provenance(path) if path.is_dir() else validate_gtfs_archive(path)
+def verify_archive(
+    path: Path,
+    entry: dict,
+    *,
+    include_semantic_fingerprints: bool = False,
+) -> tuple[str, int] | tuple[str, int, dict[str, object]]:
+    semantic = None
+    if path.is_dir():
+        checksum, size = artifact_provenance(path)
+        if include_semantic_fingerprints:
+            semantic = fingerprint_gtfs_directory(
+                path, raw_artifact_sha256=checksum,
+            )
+    elif include_semantic_fingerprints:
+        checksum, size, semantic = validate_gtfs_archive(
+            path, include_semantic_fingerprints=True,
+        )
+    else:
+        checksum, size = validate_gtfs_archive(path)
     if entry.get("sha256") != checksum or entry.get("size") != size:
         raise ValueError("archive receipt checksum or size mismatch")
+    if semantic is not None:
+        return checksum, size, semantic
     return checksum, size
+
+
+def semantic_input_path(value: object, root: Path) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("verified source has no raw input path")
+    path = Path(value)
+    return path if path.is_absolute() else root / path
+
+
+def compose_semantic_fingerprints(
+    primary: dict[str, object],
+    components: dict[str, dict[str, object]],
+    dependencies: dict[str, str],
+) -> dict[str, object]:
+    return combine_semantic_fingerprints(
+        primary,
+        components,
+        provider_dependencies_fingerprint=digest(
+            dependencies, "semantic-provider-dependencies",
+        ),
+    )
+
+
+def semantic_change(previous, current: dict[str, object], dependencies: dict[str, str]):
+    if previous is None:
+        return classify_source_presence(False, True)
+    previous_fingerprints = previous.semantic_fingerprints
+    if not isinstance(previous_fingerprints, dict):
+        return {"classification": "UNVERIFIED", "changedGroups": [],
+                "reason": "published baseline has no semantic fingerprint evidence"}
+    dependencies_unchanged = (
+        previous.dependencies == dependencies
+        and previous_fingerprints.get("providerDependenciesFingerprint")
+        == current.get("providerDependenciesFingerprint")
+    )
+    return classify_semantic_change(
+        previous_fingerprints, current,
+        dependencies_unchanged=dependencies_unchanged,
+    )
 
 
 def transport(entry: dict) -> dict:
@@ -238,6 +304,7 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
     if not path.is_absolute():
         path = root / path
     components = {}
+    current_semantics = None
     evidence = None
     extra_provenance = {}
     status = "preserved-stale" if entry.get("status") == "preserved-stale" else "verified"
@@ -258,18 +325,60 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
             raise ValueError("catalog provenance mismatch")
         if catalog_status == "preserved-stale":
             status = catalog_status
+        if key == CATALOG:
+            empty = digest([], "empty semantic group")
+            current_semantics = {
+                "schemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+                "status": "verified",
+                "rawArtifactSHA256": checksum,
+                "rawArchiveFingerprint": checksum,
+                "memberSetFingerprint": checksum,
+                "contentFingerprint": checksum,
+                "structureFingerprint": checksum,
+                "scheduleFingerprint": empty,
+                "calendarFingerprint": empty,
+                "geometryFingerprint": empty,
+                "metadataFingerprint": empty,
+                "providerSpecificFingerprint": empty,
+                "providerDependenciesFingerprint": digest(
+                    dependencies, "semantic-provider-dependencies",
+                ),
+                "components": {},
+                "files": [],
+                "unsupportedDependencies": [],
+                "semanticKind": "canonical-stop-catalog",
+            }
+        else:
+            current_semantics = unverified_semantic_fingerprints(
+                checksum, dependencies,
+                "recurring Kyiv systems require a provider-specific structural contract",
+            ) | {
+                "semanticKind": "RECURRING_SCHEDULE",
+                "scheduleFingerprint": extra_provenance["scheduleFingerprint"],
+            }
     else:
-        checksum, size = verify_archive(path, entry)
+        checksum, size, primary_semantics = verify_archive(
+            path, entry, include_semantic_fingerprints=True,
+        )
         entries = entry.get("componentSources", [])
         expected = set(config.get("components", []))
         if {item.get("componentID") for item in entries} != expected or len(entries) != len(expected):
             raise ValueError("component inventory differs from provider configuration")
+        component_semantics_by_id = {}
         for item in entries:
-            component_path = root / item["path"]
-            component_checksum, component_size = verify_archive(component_path, item)
+            component_path = semantic_input_path(item.get("path"), root)
+            component_checksum, component_size, component_semantics = verify_archive(
+                component_path, item, include_semantic_fingerprints=True,
+            )
+            component_semantics = compose_semantic_fingerprints(
+                component_semantics, {}, dependencies,
+            )
+            component_semantics.pop("components", None)
+            component_semantics_by_id[item["componentID"]] = component_semantics
             components[item["componentID"]] = {
                 "sha256": component_checksum, "size": component_size,
                 "status": "preserved-stale" if item.get("status") == "preserved-stale" else "verified",
+                "semanticFingerprints": component_semantics,
                 **transport(item),
                 **({"reason": outage_reason(item, fallback=True)} if item.get("status") == "preserved-stale" else {}),
             }
@@ -284,6 +393,9 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
             ),
             agency_id=options.get("agencyID") or "",
             today=window.start, days=days,
+        )
+        current_semantics = compose_semantic_fingerprints(
+            primary_semantics, component_semantics_by_id, dependencies,
         )
     scheduled = evidence is not None and key != "rnv"
     required = {"validFrom": window.start.isoformat(), "validThrough": window.end.isoformat()} if scheduled else None
@@ -307,11 +419,14 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         "components": {name: item["sha256"] for name, item in components.items()},
         "dependencies": dependencies,
     }, "verified-upstream-input")
+    change_classification = semantic_change(previous, current_semantics, dependencies)
     return {
         "sourceID": key, "sourceRole": role, "expectsSqlTripOwnership": expects_sql,
         "inputFingerprint": input_fingerprint,
         "status": status, "sha256": checksum, "size": size, "components": components,
         "dependencies": dependencies, "configurationFingerprint": dependencies["config"],
+        "semanticFingerprints": current_semantics,
+        "semanticChange": change_classification,
         "requiredWindow": required, "coverage": coverage, "calendarEvidence": evidence,
         "validation": "passed",
         "cacheReuseStatus": cache_status(entry),
@@ -351,6 +466,18 @@ def build_manifest(args, workspace: Path) -> dict:
                 "sourceID": key, "sourceRole": source_role(key, configs[key])[0],
                 "status": "skipped-unavailable", "classification": "optional",
                 "validation": "unavailable", "reason": outage_reason(entry),
+                "semanticFingerprints": {
+                    "schemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+                    "status": "unverified",
+                    "unsupportedDependencies": [{
+                        "name": "source", "reason": "no verified input was available",
+                    }],
+                },
+                "semanticChange": {
+                    "classification": "UNVERIFIED",
+                    "changedGroups": [],
+                    "reason": "source unavailable; no current input can be compared",
+                },
             }
             continue
         dependencies = source_dependencies(
@@ -369,6 +496,7 @@ def build_manifest(args, workspace: Path) -> dict:
             sources[key]["reason"] = "optional-source-recovered"
     payload = {
         "schemaVersion": 1, "baselineReleaseID": release_id,
+        "semanticFingerprintSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
         "verifiedAt": datetime.now(timezone.utc).isoformat(),
         "ownershipVerified": previous.ownership_verified,
         "ownershipEvidence": "published-baseline-only",
