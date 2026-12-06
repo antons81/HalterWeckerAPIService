@@ -49,6 +49,7 @@ SAFE_SOURCE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 HASH_ZIP_NAME = re.compile(r"^[0-9a-f]{64}\.zip$")
 DOWNLOAD_TEMP_NAME = re.compile(r"^\.download-[^/]+\.zip$")
 DEFAULT_ORPHAN_TEMP_MAX_AGE_SECONDS = 24 * 60 * 60
+SEMANTIC_EVIDENCE_STATE_SCHEMA_VERSION = 1
 TRANSIENT_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 TRANSIENT_ERRNOS = {
     error_number
@@ -273,6 +274,135 @@ class GTFSArtifactCache:
         """Return persisted provenance without performing a source request."""
         _, state_path, _ = self._paths(source_id)
         return self._read_state(state_path)
+
+    @staticmethod
+    def _compact_semantic_fingerprints(value: object) -> dict[str, object] | None:
+        if not isinstance(value, dict):
+            return None
+        schema_version = value.get("schemaVersion")
+        status = value.get("status")
+        if type(schema_version) is not int or status not in {"verified", "unverified"}:
+            return None
+        fields = (
+            "memberSetFingerprint",
+            "contentFingerprint",
+            "structureFingerprint",
+            "scheduleFingerprint",
+            "calendarFingerprint",
+            "geometryFingerprint",
+            "metadataFingerprint",
+            "providerSpecificFingerprint",
+        )
+        compact: dict[str, object] = {
+            "schemaVersion": schema_version,
+            "status": status,
+        }
+        for field in fields:
+            fingerprint = value.get(field)
+            if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+                return None
+            compact[field] = fingerprint
+        unsupported = value.get("unsupportedDependencies", [])
+        if not isinstance(unsupported, list):
+            return None
+        compact["unsupportedDependencies"] = unsupported
+        return compact
+
+    def semantic_fingerprints(
+        self,
+        source_id: str,
+        archive_path: Path,
+        *,
+        raw_sha256: str,
+        archive_size: int,
+        temporary_root: Path | None = None,
+        maximum_temporary_bytes: int | None = None,
+    ) -> tuple[dict[str, object], str]:
+        """Return semantic evidence bound to a validated raw cache archive.
+
+        Only compact fingerprints are persisted in the existing source state.
+        The evidence describes archive contents; callers must still bind their
+        own provider configuration and output dependency contract into keys.
+        """
+        if not re.fullmatch(r"[0-9a-f]{64}", raw_sha256) or archive_size <= 0:
+            raise ValueError("semantic evidence requires a valid raw digest and size")
+        try:
+            from .normalized_provider_artifact import (
+                SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+                fingerprint_gtfs_archive,
+            )
+        except ImportError:
+            from normalized_provider_artifact import (
+                SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+                fingerprint_gtfs_archive,
+            )
+
+        artifact, state_path, lock_path = self._paths(source_id)
+        try:
+            cache_archive = archive_path.samefile(artifact)
+        except OSError:
+            cache_archive = False
+
+        def compute() -> dict[str, object]:
+            with zipfile.ZipFile(archive_path) as archive:
+                computed = fingerprint_gtfs_archive(
+                    archive,
+                    raw_zip_sha256=raw_sha256,
+                    temporary_root=temporary_root,
+                    maximum_temporary_bytes=maximum_temporary_bytes,
+                )
+            compact = self._compact_semantic_fingerprints(computed)
+            if (
+                compact is None
+                or compact["schemaVersion"] != SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+            ):
+                raise ValueError("semantic fingerprint evidence is incomplete")
+            return compact
+
+        if not cache_archive:
+            return compute(), "computed-ephemeral"
+
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            state = self._read_state(state_path)
+            cache_state_matches = (
+                cache_archive
+                and state is not None
+                and state.get("validated") is True
+                and state.get("artifact") == "current.zip"
+                and state.get("sha256") == raw_sha256
+                and state.get("size") == archive_size
+                and artifact.is_file()
+                and not artifact.is_symlink()
+            )
+            if cache_state_matches:
+                stored = state.get("semanticEvidence")
+                if isinstance(stored, dict):
+                    compact = self._compact_semantic_fingerprints(stored.get("fingerprints"))
+                    if (
+                        stored.get("evidenceSchemaVersion") == SEMANTIC_EVIDENCE_STATE_SCHEMA_VERSION
+                        and stored.get("rawZipSHA256") == raw_sha256
+                        and stored.get("archiveSize") == archive_size
+                        and compact is not None
+                        and compact["schemaVersion"] == SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+                        and stored.get("semanticFingerprintSchemaVersion")
+                        == SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+                    ):
+                        return compact, "state-hit"
+            compact = compute()
+
+            if cache_state_matches and state is not None:
+                updated = dict(state)
+                updated["semanticEvidence"] = {
+                    "evidenceSchemaVersion": SEMANTIC_EVIDENCE_STATE_SCHEMA_VERSION,
+                    "rawZipSHA256": raw_sha256,
+                    "archiveSize": archive_size,
+                    "semanticFingerprintSchemaVersion": compact["schemaVersion"],
+                    "fingerprints": compact,
+                }
+                self._write_state(state_path, updated)
+            return compact, "computed-and-stored" if cache_state_matches else "computed-ephemeral"
 
     def _state_artifact_is_valid(
         self,

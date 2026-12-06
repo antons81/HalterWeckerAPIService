@@ -21,13 +21,20 @@ from external_build_cache import (
     CacheKey,
     CacheKeyUnavailable,
     ExternalBuildCache,
+    DeparturePartitionCache,
     cache_provider_allowed,
     code_fingerprint,
     COMPATIBLE_LEGACY_BUILDER_FINGERPRINTS,
     semantic_builder_fingerprint,
+    semantic_group_fingerprint,
     legacy_builder_fingerprint,
     projection_fingerprint,
     legacy_provider_config_fingerprint,
+    DEPARTURE_CALENDAR_CONTRACT,
+    DEPARTURE_CALENDAR_GROUPS,
+    DEPARTURE_STRUCTURAL_CONTRACT,
+    DEPARTURE_STRUCTURAL_GROUPS,
+    departure_partition_key,
 )
 from external_staging import ExternalDepartureStage, NormalizedProviderContext
 from external_gtfs import load_external_gtfs_sources, process_external_gtfs_sources
@@ -124,6 +131,8 @@ def _write_headsign_window_feed(
             "stop_id,stop_name,stop_lat,stop_lon,parent_station,location_type\n"
             f"platform,Platform,{stop_lat:.6f},{stop_lon:.6f},,0\n",
         )
+
+
         archive.writestr(
             "routes.txt",
             "route_id,route_short_name,route_long_name,route_type\n"
@@ -147,6 +156,35 @@ def _write_headsign_window_feed(
             f"S1,{first_date},1\n"
             f"S2,{second_date},1\n",
         )
+
+
+def _semantic_cache_key(
+    root: Path,
+    feed: Path,
+    source: dict[str, object],
+    *,
+    provider_id: str,
+    city_id: str,
+    repository_root: Path = REPOSITORY_ROOT,
+    supplemental_input_digests: dict[str, str] | None = None,
+) -> CacheKey:
+    raw_sha256, archive_size = artifact_provenance(feed)
+    evidence, _status = GTFSArtifactCache(root / "gtfs-cache").semantic_fingerprints(
+        provider_id,
+        feed,
+        raw_sha256=raw_sha256,
+        archive_size=archive_size,
+        maximum_temporary_bytes=64 * 1024 * 1024,
+    )
+    return external_gtfs.cache_key(
+        repository_root=repository_root,
+        provider_id=provider_id,
+        raw_sha256=raw_sha256,
+        source=source,
+        city_id=city_id,
+        supplemental_input_digests=supplemental_input_digests,
+        semantic_fingerprints=evidence,
+    )
 
 
 def _write_route_field_feed(
@@ -440,6 +478,8 @@ class ExternalBuildCacheTests(unittest.TestCase):
             "external_gtfs.py",
             "external_staging.py",
             "gtfs_csv.py",
+            "gtfs_stop_metadata.py",
+            "gtfs_agency.py",
             "build_stop_packages.py",
             "external_build_cache.py",
         ):
@@ -654,12 +694,11 @@ class ExternalBuildCacheTests(unittest.TestCase):
             _write_feed(feed)
             self._build_once(root, feed)
             source = self._source(feed)
-            raw_sha256, _size = artifact_provenance(feed)
-            key = external_gtfs.cache_key(
-                repository_root=REPOSITORY_ROOT,
+            key = _semantic_cache_key(
+                root,
+                feed,
+                source,
                 provider_id="cta-chicago",
-                raw_sha256=raw_sha256,
-                source=source,
                 city_id="chicago",
             )
             cache = ExternalBuildCache(
@@ -684,6 +723,8 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "scripts/external_gtfs.py",
                 "scripts/external_staging.py",
                 "scripts/gtfs_csv.py",
+                "scripts/gtfs_stop_metadata.py",
+                "scripts/gtfs_agency.py",
                 "scripts/build_stop_packages.py",
             ):
                 destination = root / relative
@@ -708,6 +749,9 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "scripts/external_gtfs.py",
                 "scripts/external_staging.py",
                 "scripts/gtfs_csv.py",
+                "scripts/gtfs_stop_metadata.py",
+                "scripts/gtfs_agency.py",
+                "scripts/build_stop_packages.py",
             ):
                 destination = root / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -716,6 +760,310 @@ class ExternalBuildCacheTests(unittest.TestCase):
             staging = root / "scripts/external_staging.py"
             staging.write_bytes(staging.read_bytes() + b"\n# semantic fixture change\n")
             self.assertNotEqual(semantic_builder_fingerprint(root), semantic_before)
+
+    def test_transitive_line_name_dependency_changes_semantic_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for relative in (
+                "scripts/external_gtfs.py",
+                "scripts/external_staging.py",
+                "scripts/gtfs_csv.py",
+                "scripts/gtfs_stop_metadata.py",
+                "scripts/gtfs_agency.py",
+                "scripts/build_stop_packages.py",
+            ):
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPOSITORY_ROOT / relative, destination)
+
+            semantic_before = semantic_builder_fingerprint(root)
+            build_stop_packages = root / "scripts/build_stop_packages.py"
+            source = build_stop_packages.read_text(encoding="utf-8")
+            original = 'for key in ("route_short_name", "route_long_name"):'
+            self.assertIn(original, source)
+            build_stop_packages.write_text(
+                source.replace(original, 'for key in ("route_short_name",):', 1),
+                encoding="utf-8",
+            )
+
+            self.assertNotEqual(semantic_builder_fingerprint(root), semantic_before)
+
+    def test_provenance_writer_change_does_not_invalidate_builder_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for relative in (
+                "scripts/external_gtfs.py",
+                "scripts/external_staging.py",
+                "scripts/gtfs_csv.py",
+                "scripts/gtfs_stop_metadata.py",
+                "scripts/gtfs_agency.py",
+                "scripts/build_stop_packages.py",
+            ):
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPOSITORY_ROOT / relative, destination)
+
+            external_gtfs_path = root / "scripts/external_gtfs.py"
+            source = external_gtfs_path.read_text(encoding="utf-8")
+            provenance_writer = (
+                "    update_input_provenance(\n"
+                "        output,\n"
+                "        sources=input_provenance,\n"
+                "        skipped=skipped_sources,\n"
+                "        replace_source_ids=frozenset(selected_source_ids_for_build if selected_source_ids is not None else ()),\n"
+                "    )\n"
+            )
+            self.assertIn(provenance_writer, source)
+            original_builder = semantic_builder_fingerprint(root)
+            external_gtfs_path.write_text(
+                source.replace(
+                    provenance_writer,
+                    "    input_provenance.clear()\n",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(semantic_builder_fingerprint(root), original_builder)
+            self.assertNotEqual(code_fingerprint(root), code_fingerprint(REPOSITORY_ROOT))
+
+    def test_zip_repack_with_same_semantics_reuses_static_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first_feed = root / "cta-first.zip"
+            repacked_feed = root / "cta-repacked.zip"
+            _write_feed(first_feed)
+            with zipfile.ZipFile(first_feed) as source_archive:
+                members = [
+                    (name, source_archive.read(name))
+                    for name in source_archive.namelist()
+                ]
+            with zipfile.ZipFile(
+                repacked_feed,
+                "w",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=9,
+            ) as destination_archive:
+                for index, (name, payload) in enumerate(reversed(members)):
+                    member = zipfile.ZipInfo(
+                        name,
+                        date_time=(2025 + index, 2, 3, 4, 5, 6),
+                    )
+                    member.compress_type = zipfile.ZIP_DEFLATED
+                    destination_archive.writestr(member, payload)
+
+            source = self._source(first_feed)
+            first_key = _semantic_cache_key(
+                root,
+                first_feed,
+                source,
+                provider_id="cta-chicago",
+                city_id="chicago",
+            )
+            repacked_source = self._source(repacked_feed)
+            second_key = _semantic_cache_key(
+                root,
+                repacked_feed,
+                repacked_source,
+                provider_id="cta-chicago",
+                city_id="chicago",
+            )
+            self.assertNotEqual(first_key.raw_sha256, second_key.raw_sha256)
+            self.assertEqual(first_key.value, second_key.value)
+
+            first_output, _ = self._run(root, first_feed, source, output_name="first")
+            with mock.patch(
+                "external_gtfs.build_external_stop_packages",
+                wraps=external_gtfs.build_external_stop_packages,
+            ) as stop_builder:
+                second_output, logs = self._run(
+                    root,
+                    repacked_feed,
+                    repacked_source,
+                    output_name="repacked",
+                )
+
+            self.assertEqual(stop_builder.call_count, 0)
+            self.assertIn("stage=build-cache status=HIT", logs)
+            for relative in (
+                "stops/chicago.json",
+                "routes/chicago.json",
+                "trips/chicago.json",
+            ):
+                first_path = first_output / relative
+                second_path = second_output / relative
+                if first_path.is_file():
+                    self.assertEqual(first_path.read_bytes(), second_path.read_bytes())
+            manifest = json.loads(
+                (self._cache_directory(root) / "manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(manifest["rawGTFSsha256"], first_key.raw_sha256)
+            self.assertEqual(manifest["inputFingerprintMode"], "semantic")
+            provenance = json.loads(
+                (second_output / "provenance/input-artifacts.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(
+                provenance["sources"]["cta-chicago"]["sha256"],
+                second_key.raw_sha256,
+            )
+
+    def test_semantic_cache_keys_follow_output_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_feed = root / "base.zip"
+            calendar_feed = root / "calendar.zip"
+            schedule_feed = root / "schedule.zip"
+            geometry_feed = root / "geometry.zip"
+            _write_feed(base_feed, active_date="20261206")
+            _write_feed(calendar_feed, active_date="20261207")
+            _write_feed(schedule_feed, active_date="20261206", marker="2")
+            _write_feed(geometry_feed, active_date="20261206")
+            with zipfile.ZipFile(geometry_feed, "a") as archive:
+                archive.writestr(
+                    "shapes.txt",
+                    "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n"
+                    "shape-1,41.8800,-87.6300,1\n",
+                )
+
+            source = self._source(base_feed)
+            base_key = _semantic_cache_key(
+                root, base_feed, source, provider_id="cta-chicago", city_id="chicago"
+            )
+            calendar_key = _semantic_cache_key(
+                root,
+                calendar_feed,
+                self._source(calendar_feed),
+                provider_id="cta-chicago",
+                city_id="chicago",
+            )
+            schedule_key = _semantic_cache_key(
+                root,
+                schedule_feed,
+                self._source(schedule_feed),
+                provider_id="cta-chicago",
+                city_id="chicago",
+            )
+            geometry_key = _semantic_cache_key(
+                root,
+                geometry_feed,
+                self._source(geometry_feed),
+                provider_id="cta-chicago",
+                city_id="chicago",
+            )
+
+            self.assertEqual(base_key.value, calendar_key.value)
+            self.assertEqual(base_key.value, geometry_key.value)
+            self.assertNotEqual(base_key.value, schedule_key.value)
+
+            def departure_key(key: CacheKey, feed: Path):
+                evidence, _status = GTFSArtifactCache(
+                    root / "gtfs-cache"
+                ).semantic_fingerprints(
+                    "cta-chicago",
+                    feed,
+                    raw_sha256=key.raw_sha256,
+                    archive_size=feed.stat().st_size,
+                    maximum_temporary_bytes=64 * 1024 * 1024,
+                )
+                structural = semantic_group_fingerprint(
+                    evidence,
+                    groups=DEPARTURE_STRUCTURAL_GROUPS,
+                    dependency_contract=DEPARTURE_STRUCTURAL_CONTRACT,
+                )
+                calendar = semantic_group_fingerprint(
+                    evidence,
+                    groups=DEPARTURE_CALENDAR_GROUPS,
+                    dependency_contract=DEPARTURE_CALENDAR_CONTRACT,
+                )
+                self.assertIsNotNone(structural)
+                self.assertIsNotNone(calendar)
+                return departure_partition_key(
+                    repository_root=REPOSITORY_ROOT,
+                    provider_id="cta-chicago",
+                    city_id="chicago",
+                    service_date="20261206",
+                    raw_sha256=key.raw_sha256,
+                    structural_input_key=str(structural),
+                    stop_set_digest="a" * 64,
+                    calendar_fingerprint=str(calendar),
+                    source={"timezone": "America/Chicago", "departurePackageDays": 3},
+                    input_fingerprint_mode="semantic",
+                )
+
+            base_departure = departure_key(base_key, base_feed)
+            calendar_departure = departure_key(calendar_key, calendar_feed)
+            geometry_departure = departure_key(geometry_key, geometry_feed)
+            schedule_departure = departure_key(schedule_key, schedule_feed)
+            self.assertNotEqual(
+                base_departure.value,
+                calendar_departure.value,
+            )
+            self.assertEqual(
+                base_departure.value,
+                geometry_departure.value,
+            )
+            self.assertNotEqual(
+                base_departure.value,
+                schedule_departure.value,
+            )
+
+            partition = root / "partition.json"
+            partition.write_text('{"stops":{}}', encoding="utf-8")
+            departure_cache = DeparturePartitionCache(
+                root / "departure-cache", "cta-chicago"
+            )
+            departure_cache.persist(base_departure, partition)
+            self.assertEqual(departure_cache.lookup(geometry_departure).status, "HIT")
+            self.assertEqual(departure_cache.lookup(calendar_departure).status, "MISS")
+            self.assertEqual(departure_cache.lookup(schedule_departure).status, "MISS")
+
+    def test_unverified_semantics_fall_back_to_raw_sha_key(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first_feed = root / "first.zip"
+            second_feed = root / "second.zip"
+            _write_feed(first_feed, marker="1")
+            _write_feed(second_feed, marker="2")
+            first_sha, first_size = artifact_provenance(first_feed)
+            second_sha, second_size = artifact_provenance(second_feed)
+            cache = GTFSArtifactCache(root / "gtfs-cache")
+            first_evidence, _status = cache.semantic_fingerprints(
+                "cta-chicago",
+                first_feed,
+                raw_sha256=first_sha,
+                archive_size=first_size,
+            )
+            second_evidence, _status = cache.semantic_fingerprints(
+                "cta-chicago",
+                second_feed,
+                raw_sha256=second_sha,
+                archive_size=second_size,
+            )
+            first_evidence["unsupportedDependencies"] = [{"name": "fixture", "reason": "unknown"}]
+            second_evidence["unsupportedDependencies"] = [{"name": "fixture", "reason": "unknown"}]
+            first_key = external_gtfs.cache_key(
+                repository_root=REPOSITORY_ROOT,
+                provider_id="cta-chicago",
+                raw_sha256=first_sha,
+                source=self._source(first_feed),
+                city_id="chicago",
+                semantic_fingerprints=first_evidence,
+            )
+            second_key = external_gtfs.cache_key(
+                repository_root=REPOSITORY_ROOT,
+                provider_id="cta-chicago",
+                raw_sha256=second_sha,
+                source=self._source(second_feed),
+                city_id="chicago",
+                semantic_fingerprints=second_evidence,
+            )
+
+            self.assertEqual(first_key.input_fingerprint_mode, "raw-sha256")
+            self.assertNotEqual(first_key.value, second_key.value)
 
     def test_explicit_legacy_fingerprint_is_hit_compatible(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -736,11 +1084,11 @@ class ExternalBuildCacheTests(unittest.TestCase):
             manifest.pop("semanticFingerprint", None)
             manifest.pop("codeFingerprint", None)
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            current_key = external_gtfs.cache_key(
-                repository_root=REPOSITORY_ROOT,
+            current_key = _semantic_cache_key(
+                root,
+                feed,
+                source,
                 provider_id="cta-chicago",
-                raw_sha256=artifact_provenance(feed)[0],
-                source=source,
                 city_id="chicago",
             )
             cache = ExternalBuildCache(
@@ -770,20 +1118,20 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "external_build_cache.builder_fingerprint",
                 return_value=old_fingerprint,
             ):
-                old_key = external_gtfs.cache_key(
-                    repository_root=REPOSITORY_ROOT,
+                old_key = _semantic_cache_key(
+                    legacy_root,
+                    feed,
+                    source,
                     provider_id="cta-chicago",
-                    raw_sha256=raw_sha256,
-                    source=source,
                     city_id="chicago",
                 )
                 self._build_once(legacy_root, feed)
 
-            current_key = external_gtfs.cache_key(
-                repository_root=REPOSITORY_ROOT,
+            current_key = _semantic_cache_key(
+                legacy_root,
+                feed,
+                source,
                 provider_id="cta-chicago",
-                raw_sha256=raw_sha256,
-                source=source,
                 city_id="chicago",
             )
             legacy_directory = self._cache_directory(legacy_root)
@@ -1818,6 +2166,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             root = Path(temporary)
             feed = root / "cta.zip"
             _write_feed(feed)
+            source = self._source(feed)
             with (
                 mock.patch(
                     "external_build_cache.provider_config_fingerprint",
@@ -1829,11 +2178,50 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 ),
             ):
                 self._build_once(root, feed)
+                legacy_key = _semantic_cache_key(
+                    root,
+                    feed,
+                    source,
+                    provider_id="cta-chicago",
+                    city_id="chicago",
+                )
+
+            cache = ExternalBuildCache(
+                root / "gtfs-cache" / "external-build",
+                provider_id="cta-chicago",
+                city_id="chicago",
+                include_trip_index=bool(source.get("buildTripIndex", True)),
+            )
+            previous_directory = self._cache_directory(root)
+            legacy_directory = cache.root / legacy_key.legacy_value
+            manifest_path = previous_directory / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest.update(
+                {
+                    "cacheSchemaVersion": 3,
+                    "key": legacy_key.legacy_value,
+                    "providerConfigFingerprint": legacy_key.legacy_provider_config_fingerprint,
+                    "builderFingerprint": legacy_key.legacy_builder_fingerprint,
+                }
+            )
+            for field in (
+                "inputFingerprintMode",
+                "inputFingerprintSchemaVersion",
+                "inputDependencyContract",
+                "inputFingerprint",
+                "semanticSchemaVersion",
+                "semanticFingerprint",
+                "codeFingerprint",
+            ):
+                manifest.pop(field, None)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            previous_directory.rename(legacy_directory)
+
             with mock.patch(
                 "external_gtfs.build_external_stop_packages",
                 wraps=external_gtfs.build_external_stop_packages,
             ) as stops:
-                _output, logs = self._run(root, feed, self._source(feed), output_name="migrated")
+                _output, logs = self._run(root, feed, source, output_name="migrated")
             self.assertEqual(stops.call_count, 0)
             self.assertIn(
                 "validated legacy manifest after fingerprint boundary change",
@@ -2759,6 +3147,91 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 logs,
             )
 
+    def test_tampered_semantic_input_fingerprint_blocks_cache_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "cta.zip"
+            _write_feed(feed)
+            self._build_once(root, feed)
+            manifest_path = self._cache_directory(root) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["inputFingerprint"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            with mock.patch(
+                "external_gtfs.build_external_stop_packages",
+                wraps=external_gtfs.build_external_stop_packages,
+            ) as stops:
+                _output, logs = self._run(
+                    root,
+                    feed,
+                    self._source(feed),
+                    output_name="tampered-semantic-input",
+                )
+
+            self.assertEqual(stops.call_count, 1)
+            self.assertIn(
+                "stage=build-cache status=INVALID reason=input fingerprint mismatch",
+                logs,
+            )
+
+    def test_semantic_cache_requires_valid_raw_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "cta.zip"
+            _write_feed(feed)
+            self._build_once(root, feed)
+            manifest_path = self._cache_directory(root) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["rawGTFSsha256"] = "invalid"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            with mock.patch(
+                "external_gtfs.build_external_stop_packages",
+                wraps=external_gtfs.build_external_stop_packages,
+            ) as stops:
+                _output, logs = self._run(
+                    root,
+                    feed,
+                    self._source(feed),
+                    output_name="invalid-raw-provenance",
+                )
+
+            self.assertEqual(stops.call_count, 1)
+            self.assertIn(
+                "stage=build-cache status=INVALID reason=raw GTFS provenance is invalid",
+                logs,
+            )
+
+    def test_semantic_departure_manifest_retains_raw_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "partition.json"
+            source.write_text('{"stops":{}}', encoding="utf-8")
+            key = departure_partition_key(
+                repository_root=REPOSITORY_ROOT,
+                provider_id="fixture",
+                city_id="fixture-city",
+                service_date="20261206",
+                raw_sha256="a" * 64,
+                structural_input_key="structural-semantic-fingerprint",
+                stop_set_digest="b" * 64,
+                calendar_fingerprint="calendar-semantic-fingerprint",
+                source={"timezone": "UTC", "departurePackageDays": 3},
+                input_fingerprint_mode="semantic",
+            )
+            cache = DeparturePartitionCache(root / "cache", "fixture")
+            cache.persist(key, source)
+            manifest_path = cache._directory(key) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(manifest["rawGTFSsha256"], "a" * 64)
+            self.assertEqual(cache.probe(key).status, "HIT")
+
+            manifest["rawGTFSsha256"] = "invalid"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(cache.probe(key).status, "INVALID")
+
     def test_date_change_hits_immutable_cache_and_rebuilds_departures(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -3140,6 +3613,8 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "external_gtfs.py",
                 "external_staging.py",
                 "gtfs_csv.py",
+                "gtfs_stop_metadata.py",
+                "gtfs_agency.py",
                 "build_stop_packages.py",
                 "external_build_cache.py",
             ):

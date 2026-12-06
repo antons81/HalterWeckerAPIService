@@ -27,6 +27,11 @@ except ImportError:
     from gtfs_source_cache import GTFSArtifactCache, REQUIRED_GTFS_FILES
 
 try:
+    from .disk_budget import free_bytes, guard_threshold_bytes
+except ImportError:
+    from disk_budget import free_bytes, guard_threshold_bytes
+
+try:
     from .dynamic_resource_resolver import resolve_gtfs_resource
 except ImportError:
     from dynamic_resource_resolver import resolve_gtfs_resource
@@ -143,6 +148,11 @@ try:
         departure_provider_allowed,
         departure_partition_key,
         departure_stop_set_digest,
+        DEPARTURE_CALENDAR_CONTRACT,
+        DEPARTURE_CALENDAR_GROUPS,
+        DEPARTURE_STRUCTURAL_CONTRACT,
+        DEPARTURE_STRUCTURAL_GROUPS,
+        semantic_group_fingerprint,
     )
 except ImportError:
     from external_build_cache import (
@@ -162,10 +172,22 @@ except ImportError:
         departure_provider_allowed,
         departure_partition_key,
         departure_stop_set_digest,
+        DEPARTURE_CALENDAR_CONTRACT,
+        DEPARTURE_CALENDAR_GROUPS,
+        DEPARTURE_STRUCTURAL_CONTRACT,
+        DEPARTURE_STRUCTURAL_GROUPS,
+        semantic_group_fingerprint,
     )
 
 
 LOGGER = logging.getLogger(__name__)
+GIB = 1024 ** 3
+
+
+def _semantic_fingerprint_temporary_budget() -> int:
+    temporary_root = Path(tempfile.gettempdir())
+    available = free_bytes(temporary_root)
+    return max(0, min(70 * GIB, available - guard_threshold_bytes(25)))
 
 
 # Sweden's legacy trip index applies headsigns collected from all provider
@@ -2939,6 +2961,7 @@ def _build_external_departure_partitions(
     structural_input_key: str,
     gtfs_cache: GTFSArtifactCache | None,
     environ: dict[str, str] | None,
+    semantic_fingerprints: dict[str, object] | None = None,
     sqlite_only: bool = False,
     now: datetime | None = None,
 ) -> None:
@@ -2975,6 +2998,30 @@ def _build_external_departure_partitions(
             provider_id,
         )
 
+    structural_semantics = semantic_group_fingerprint(
+        semantic_fingerprints,
+        groups=DEPARTURE_STRUCTURAL_GROUPS,
+        dependency_contract=DEPARTURE_STRUCTURAL_CONTRACT,
+    )
+    calendar_semantics = semantic_group_fingerprint(
+        semantic_fingerprints,
+        groups=DEPARTURE_CALENDAR_GROUPS,
+        dependency_contract=DEPARTURE_CALENDAR_CONTRACT,
+    )
+    semantic_partition_key = (
+        structural_semantics is not None and calendar_semantics is not None
+    )
+    effective_structural_key = (
+        structural_semantics
+        if semantic_partition_key
+        else (structural_input_key or str(raw_artifact_digest or ""))
+    )
+    effective_calendar_fingerprint = (
+        calendar_semantics
+        if semantic_partition_key
+        else str(raw_artifact_digest or "")
+    )
+
     if sqlite_only and cache is None:
         print(
             f"[StopData] source={provider_id} stage=departures-json "
@@ -3007,10 +3054,13 @@ def _build_external_departure_partitions(
                 city_id=city_id,
                 service_date=service_date,
                 raw_sha256=str(raw_artifact_digest),
-                structural_input_key=structural_input_key,
+                structural_input_key=effective_structural_key,
                 stop_set_digest=stop_set_digests[city_id],
-                calendar_fingerprint=str(raw_artifact_digest),
+                calendar_fingerprint=effective_calendar_fingerprint,
                 source=source,
+                input_fingerprint_mode=(
+                    "semantic" if semantic_partition_key else "raw-sha256"
+                ),
             )
             lookup = cache.lookup(key)
             keys[(city_id, service_date)] = key
@@ -3277,8 +3327,10 @@ def process_external_gtfs_sources(
 
         raw_artifact_digest: str | None = None
         raw_artifact_size: int | None = None
+        source_archive_path: Path | None = None
         raw_sha_started = time.monotonic()
         if Path(url).is_file() or Path(url).is_dir():
+            source_archive_path = Path(url) if Path(url).is_file() else None
             raw_artifact_digest, raw_artifact_size = artifact_provenance(Path(url))
             input_provenance[source_id] = provenance_record(
                 source_id=source_id,
@@ -3385,6 +3437,7 @@ def process_external_gtfs_sources(
                     else None
                 ),
             )
+            source_archive_path = result.path
             archive = load_gtfs_archive(str(result.path))
             raw_artifact_digest, raw_artifact_size = artifact_provenance(result.path)
             input_provenance[source_id] = provenance_record(
@@ -3409,6 +3462,52 @@ def process_external_gtfs_sources(
             flush=True,
         )
         archive = agency_scoped_archive(archive, source.get("agencyID"))
+        semantic_fingerprints: dict[str, object] | None = None
+        semantic_evidence_status = "not-requested"
+
+        def get_semantic_fingerprints() -> dict[str, object] | None:
+            nonlocal semantic_fingerprints, semantic_evidence_status
+            if semantic_evidence_status != "not-requested":
+                return semantic_fingerprints
+            semantic_evidence_status = "unavailable"
+            if (
+                gtfs_cache is None
+                or source_archive_path is None
+                or raw_artifact_digest is None
+                or raw_artifact_size is None
+                or not source_archive_path.is_file()
+                or not zipfile.is_zipfile(source_archive_path)
+            ):
+                return None
+            started = time.monotonic()
+            try:
+                semantic_fingerprints, cache_status = gtfs_cache.semantic_fingerprints(
+                    source_id,
+                    source_archive_path,
+                    raw_sha256=raw_artifact_digest,
+                    archive_size=raw_artifact_size,
+                    maximum_temporary_bytes=_semantic_fingerprint_temporary_budget(),
+                )
+                semantic_evidence_status = cache_status
+                fingerprint_status = semantic_fingerprints.get("status")
+                if fingerprint_status != "verified":
+                    semantic_evidence_status = "unverified"
+                print(
+                    f"[ExternalGTFS] source={source_id} stage=semantic-fingerprint "
+                    f"status={semantic_evidence_status} evidence={fingerprint_status} "
+                    f"duration={time.monotonic() - started:.4f}s",
+                    flush=True,
+                )
+            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+                semantic_fingerprints = None
+                semantic_evidence_status = f"unavailable:{type(error).__name__}"
+                print(
+                    f"[ExternalGTFS] source={source_id} stage=semantic-fingerprint "
+                    f"status=unavailable reason={type(error).__name__}; using raw SHA keys",
+                    flush=True,
+                )
+            return semantic_fingerprints
+
         supplemental_catalog_configuration = source.get("supplementalStopCatalog")
         supplemental_stop_catalog: object | None = None
         supplemental_input_digests: dict[str, str] = {}
@@ -3505,6 +3604,7 @@ def process_external_gtfs_sources(
                         city_ids=tuple(str(city["id"]) for city in cities),
                         merge_group_members=merge_group_members,
                         supplemental_input_digests=supplemental_input_digests,
+                        semantic_fingerprints=get_semantic_fingerprints(),
                     )
                     build_cache = ExternalBuildCache(
                         Path(gtfs_cache.root) / "external-build",
@@ -3532,6 +3632,7 @@ def process_external_gtfs_sources(
                         f"status={build_cache_lookup.status} reason={build_cache_lookup.reason} "
                         f"duration={time.monotonic() - lookup_started:.4f}s "
                         f"key={build_cache_key.value[:12]} rawSHA={raw_artifact_digest[:12]} "
+                        f"inputMode={build_cache_key.input_fingerprint_mode} "
                         f"providerConfig={build_cache_key.provider_config_fingerprint[:12]} "
                         f"builder={build_cache_key.builder_fingerprint[:12]} "
                         f"lookupMode={'exact-only' if exact_cache_only else 'legacy-compatible'} "
@@ -3778,6 +3879,13 @@ def process_external_gtfs_sources(
                             ),
                             gtfs_cache=gtfs_cache,
                             environ=environ,
+                            semantic_fingerprints=(
+                                get_semantic_fingerprints()
+                                if departure_cache_enabled(environ)
+                                and departure_provider_allowed(source_id, environ)
+                                and gtfs_cache is not None
+                                else None
+                            ),
                             sqlite_only=sqlite_only_departures,
                         ),
                     )

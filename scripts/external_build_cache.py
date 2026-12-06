@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import ast
 import hashlib
 import json
 import os
@@ -15,11 +16,14 @@ from pathlib import Path
 
 try:
     from .artifact_provenance import artifact_provenance
+    from .normalized_provider_artifact import SEMANTIC_FINGERPRINT_SCHEMA_VERSION
 except ImportError:
     from artifact_provenance import artifact_provenance
+    from normalized_provider_artifact import SEMANTIC_FINGERPRINT_SCHEMA_VERSION
 
 
-CACHE_SCHEMA_VERSION = 3
+CACHE_SCHEMA_VERSION = 4
+LEGACY_CACHE_SCHEMA_VERSION = 3
 CTA_PROVIDER_ID = "cta-chicago"
 FEATURE_GATE = "HALTEWECKER_EXTERNAL_BUILD_CACHE"
 PROVIDER_ALLOWLIST = "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"
@@ -70,6 +74,18 @@ IMMUTABLE_OUTPUT_CONFIG_KEYS = (
     "supplementalStopCatalog",
 )
 SEMANTIC_FINGERPRINT_SCHEMA = "external-gtfs-v1"
+SEMANTIC_INPUT_SCHEMA_VERSION = SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+EXTERNAL_STATIC_OUTPUT_CONTRACT = "external-static-output-v1"
+EXTERNAL_STATIC_OUTPUT_GROUPS = (
+    "structure",
+    "schedule",
+    "metadata",
+    "providerSpecific",
+)
+DEPARTURE_STRUCTURAL_CONTRACT = "external-departure-structure-v1"
+DEPARTURE_STRUCTURAL_GROUPS = EXTERNAL_STATIC_OUTPUT_GROUPS
+DEPARTURE_CALENDAR_CONTRACT = "external-departure-calendar-v1"
+DEPARTURE_CALENDAR_GROUPS = ("calendar",)
 COMPATIBLE_LEGACY_BUILDER_FINGERPRINTS = {
     SEMANTIC_FINGERPRINT_SCHEMA: frozenset(
         {
@@ -81,9 +97,26 @@ BUILDER_INPUTS = (
     "scripts/external_gtfs.py",
     "scripts/external_staging.py",
     "scripts/gtfs_csv.py",
+    "scripts/gtfs_stop_metadata.py",
 )
 CODE_FINGERPRINT_INPUTS = (*BUILDER_INPUTS, "scripts/build_stop_packages.py")
-LEGACY_BUILDER_INPUTS = (*BUILDER_INPUTS, "scripts/external_build_cache.py")
+LEGACY_BUILDER_INPUTS = (
+    "scripts/external_gtfs.py",
+    "scripts/external_staging.py",
+    "scripts/gtfs_csv.py",
+    "scripts/external_build_cache.py",
+)
+EXTERNAL_STATIC_BUILDERS = (
+    "build_external_stop_packages",
+    "build_external_route_index",
+    "build_external_trip_index",
+    "build_external_lines",
+    "load_external_cities",
+)
+EXTERNAL_DEPARTURE_BUILDERS = (
+    "build_external_departure_index_bounded",
+    "_build_external_departure_partitions",
+)
 
 
 def expected_artifacts(
@@ -158,6 +191,9 @@ class CacheKey:
     semantic_fingerprint: str = ""
     code_fingerprint: str = ""
     compatibility_values: tuple[tuple[str, str], ...] = ()
+    input_fingerprint: str = ""
+    input_fingerprint_mode: str = "raw-sha256"
+    input_fingerprint_schema_version: int = 0
 
 
 @dataclass(frozen=True)
@@ -176,9 +212,9 @@ class CacheRestore:
     package_stops_by_city_id: dict[str, list[dict[str, object]]] | None = None
 
 
-DEPARTURE_CACHE_SCHEMA_VERSION = 2
+DEPARTURE_CACHE_SCHEMA_VERSION = 3
 DEPARTURE_OUTPUT_SCHEMA_VERSION = 2
-DEPARTURE_CACHE_LAYER = "external-departure-partition-v2"
+DEPARTURE_CACHE_LAYER = "external-departure-partition-v3"
 DEPARTURE_CACHE_FEATURE_GATE = "HALTEWECKER_EXTERNAL_DEPARTURE_CACHE"
 DEPARTURE_CACHE_PROVIDER_ALLOWLIST = "HALTEWECKER_EXTERNAL_DEPARTURE_CACHE_PROVIDERS"
 
@@ -195,6 +231,7 @@ class DeparturePartitionKey:
     calendar_fingerprint: str
     builder_fingerprint: str
     config_fingerprint: str
+    input_fingerprint_mode: str = "raw-sha256"
 
 
 @dataclass(frozen=True)
@@ -240,9 +277,9 @@ def departure_config_fingerprint(source: Mapping[str, object]) -> str:
 
 
 def departure_builder_fingerprint(repository_root: Path) -> str:
-    return _file_fingerprint(
+    return _generator_fingerprint(
         repository_root,
-        (*BUILDER_INPUTS, "scripts/external_build_cache.py"),
+        ("build_external_departure_index_bounded", "build_external_trip_index"),
     )
 
 
@@ -279,15 +316,14 @@ def departure_partition_key(
     stop_set_digest: str,
     calendar_fingerprint: str,
     source: Mapping[str, object],
+    input_fingerprint_mode: str = "raw-sha256",
 ) -> DeparturePartitionKey:
     if not provider_id or not city_id or not service_date:
         raise CacheKeyUnavailable("departure partition identity is incomplete")
-    if (
-        len(raw_sha256) != 64
-        or len(stop_set_digest) != 64
-        or not calendar_fingerprint
-    ):
+    if len(raw_sha256) != 64 or len(stop_set_digest) != 64 or not calendar_fingerprint:
         raise CacheKeyUnavailable("departure partition provenance is incomplete")
+    if input_fingerprint_mode not in {"raw-sha256", "semantic"}:
+        raise CacheKeyUnavailable("departure input fingerprint mode is invalid")
     builder = departure_builder_fingerprint(repository_root)
     config = departure_config_fingerprint(source)
     payload = {
@@ -297,7 +333,11 @@ def departure_partition_key(
         "providerID": provider_id,
         "cityID": city_id,
         "serviceDate": service_date,
-        "rawGTFSsha256": raw_sha256,
+        "inputFingerprintMode": input_fingerprint_mode,
+        "inputFingerprintSchemaVersion": (
+            SEMANTIC_INPUT_SCHEMA_VERSION if input_fingerprint_mode == "semantic" else 0
+        ),
+        "rawGTFSsha256": raw_sha256 if input_fingerprint_mode == "raw-sha256" else None,
         "structuralInputKey": structural_input_key,
         "stopSetDigest": stop_set_digest,
         "calendarFingerprint": calendar_fingerprint,
@@ -315,6 +355,7 @@ def departure_partition_key(
         calendar_fingerprint=calendar_fingerprint,
         builder_fingerprint=builder,
         config_fingerprint=config,
+        input_fingerprint_mode=input_fingerprint_mode,
     )
 
 
@@ -407,18 +448,43 @@ class DeparturePartitionCache:
             "cityID": key.city_id,
             "serviceDate": key.service_date,
             "key": key.value,
-            "rawGTFSsha256": key.raw_sha256,
+            "inputFingerprintMode": key.input_fingerprint_mode,
+            "inputFingerprintSchemaVersion": (
+                SEMANTIC_INPUT_SCHEMA_VERSION
+                if key.input_fingerprint_mode == "semantic"
+                else 0
+            ),
             "structuralInputKey": key.structural_input_key,
             "stopSetDigest": key.stop_set_digest,
             "calendarFingerprint": key.calendar_fingerprint,
             "builderFingerprint": key.builder_fingerprint,
             "departureConfigFingerprint": key.config_fingerprint,
         }
+        if key.input_fingerprint_mode == "raw-sha256":
+            expected["rawGTFSsha256"] = key.raw_sha256
         if not isinstance(manifest, dict):
             return self._invalid_lookup(
                 key, directory,
                 f"partition manifest mismatch: path={manifest_path} "
                 f"expected=object actual={type(manifest).__name__}",
+                remove_invalid=remove_invalid,
+            )
+        raw_provenance = manifest.get("rawGTFSsha256")
+        if not _is_sha256(raw_provenance):
+            return self._invalid_lookup(
+                key,
+                directory,
+                "partition manifest raw GTFS provenance is invalid",
+                remove_invalid=remove_invalid,
+            )
+        if (
+            key.input_fingerprint_mode == "raw-sha256"
+            and raw_provenance != key.raw_sha256
+        ):
+            return self._invalid_lookup(
+                key,
+                directory,
+                "partition manifest raw GTFS digest mismatch",
                 remove_invalid=remove_invalid,
             )
         mismatches = [
@@ -467,6 +533,12 @@ class DeparturePartitionCache:
                 "serviceDate": key.service_date,
                 "key": key.value,
                 "rawGTFSsha256": key.raw_sha256,
+                "inputFingerprintMode": key.input_fingerprint_mode,
+                "inputFingerprintSchemaVersion": (
+                    SEMANTIC_INPUT_SCHEMA_VERSION
+                    if key.input_fingerprint_mode == "semantic"
+                    else 0
+                ),
                 "structuralInputKey": key.structural_input_key,
                 "stopSetDigest": key.stop_set_digest,
                 "calendarFingerprint": key.calendar_fingerprint,
@@ -628,8 +700,195 @@ def _file_fingerprint(repository_root: Path, relative_paths: tuple[str, ...]) ->
     return digest.hexdigest()
 
 
+def _defined_names(node: ast.AST) -> set[str]:
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        return {
+            child.id
+            for target in targets
+            for child in ast.walk(target)
+            if isinstance(child, ast.Name)
+        }
+    return set()
+
+
+def _symbol_dependency_payload(
+    path: Path,
+    entrypoints: tuple[str, ...],
+) -> list[dict[str, str]]:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, UnicodeDecodeError, SyntaxError) as error:
+        raise CacheKeyUnavailable(f"generator source cannot be parsed: {path.name}") from error
+
+    symbols: dict[str, ast.AST] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            symbols[node.name] = node
+        else:
+            for name in _defined_names(node):
+                symbols[name] = node
+    missing = sorted(set(entrypoints) - set(symbols))
+    if missing:
+        raise CacheKeyUnavailable(
+            f"generator entrypoints are missing: {', '.join(missing)}"
+        )
+
+    included: dict[str, ast.AST] = {}
+    pending = list(entrypoints)
+    while pending:
+        name = pending.pop()
+        if name in included:
+            continue
+        node = symbols[name]
+        included[name] = node
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                if child.func.id in {"eval", "exec", "__import__", "getattr"}:
+                    raise CacheKeyUnavailable(
+                        f"dynamic generator dependency is unsupported: {child.func.id}"
+                    )
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                if child.id in symbols and child.id not in included:
+                    pending.append(child.id)
+
+    return [
+        {
+            "name": name,
+            "ast": ast.dump(included[name], annotate_fields=True, include_attributes=False),
+        }
+        for name in sorted(included)
+    ]
+
+
+def _callsite_dependency_payload(
+    path: Path,
+    builder_names: tuple[str, ...],
+) -> list[dict[str, object]]:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, UnicodeDecodeError, SyntaxError) as error:
+        raise CacheKeyUnavailable(f"generator call sites cannot be parsed: {path.name}") from error
+
+    process = next(
+        (
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "process_external_gtfs_sources"
+        ),
+        None,
+    )
+    if process is None:
+        raise CacheKeyUnavailable("external GTFS source orchestration is missing")
+
+    parent_by_node = {
+        child: parent
+        for parent in ast.walk(process)
+        for child in ast.iter_child_nodes(parent)
+    }
+    builder_name_set = set(builder_names)
+    calls: list[dict[str, object]] = []
+    for node in ast.walk(process):
+        if not isinstance(node, ast.Call):
+            continue
+        referenced_names = {
+            child.id for child in ast.walk(node) if isinstance(child, ast.Name)
+        }
+        matched = sorted(referenced_names & builder_name_set)
+        if not matched:
+            continue
+        controls: list[str] = []
+        parent = parent_by_node.get(node)
+        while parent is not None and parent is not process:
+            if isinstance(parent, ast.If):
+                controls.append(ast.dump(parent.test, annotate_fields=True, include_attributes=False))
+            elif isinstance(parent, (ast.For, ast.AsyncFor, ast.While)):
+                expression = parent.iter if isinstance(parent, (ast.For, ast.AsyncFor)) else parent.test
+                controls.append(ast.dump(expression, annotate_fields=True, include_attributes=False))
+            parent = parent_by_node.get(parent)
+        calls.append({
+            "builders": matched,
+            "call": ast.dump(node, annotate_fields=True, include_attributes=False),
+            "controls": controls,
+        })
+    if not calls:
+        raise CacheKeyUnavailable("external output builder call sites are missing")
+    return sorted(calls, key=lambda item: (tuple(item["builders"]), str(item["call"])))
+
+
+def _generator_fingerprint(
+    repository_root: Path,
+    entrypoints: tuple[str, ...],
+    *,
+    callsite_names: tuple[str, ...] = (),
+) -> str:
+    external_gtfs = repository_root / "scripts/external_gtfs.py"
+    payload: dict[str, object] = {
+        "fingerprintContract": "external-generator-dependency-ast-v1",
+        "externalGTFS": _symbol_dependency_payload(external_gtfs, entrypoints),
+        "buildStopPackageSymbols": _symbol_dependency_payload(
+            repository_root / "scripts/build_stop_packages.py",
+            (
+                "build_lines_by_stop_id_noncanonical",
+                "distance_meters",
+                "load_gtfs_archive",
+                "line_names",
+                "normalized",
+            ),
+        ),
+        "supportingFilesSHA256": _file_fingerprint(
+            repository_root,
+            (
+                "scripts/external_staging.py",
+                "scripts/gtfs_csv.py",
+                "scripts/gtfs_stop_metadata.py",
+                "scripts/gtfs_agency.py",
+            ),
+        ),
+    }
+    if callsite_names:
+        payload["orchestrationCallSites"] = _callsite_dependency_payload(
+            external_gtfs,
+            callsite_names,
+        )
+    return _sha256_json(payload)
+
+
+def semantic_group_fingerprint(
+    semantic_fingerprints: Mapping[str, object] | None,
+    *,
+    groups: tuple[str, ...],
+    dependency_contract: str,
+) -> str | None:
+    """Return a conservative fingerprint for a reviewed GTFS dependency set."""
+    if not isinstance(semantic_fingerprints, Mapping):
+        return None
+    if (
+        semantic_fingerprints.get("schemaVersion") != SEMANTIC_INPUT_SCHEMA_VERSION
+        or semantic_fingerprints.get("status") != "verified"
+        or semantic_fingerprints.get("unsupportedDependencies") != []
+        or not dependency_contract
+    ):
+        return None
+    values: dict[str, str] = {}
+    for group in groups:
+        value = semantic_fingerprints.get(f"{group}Fingerprint")
+        if not isinstance(value, str) or len(value) != 64:
+            return None
+        values[group] = value
+    return _sha256_json({
+        "schemaVersion": SEMANTIC_INPUT_SCHEMA_VERSION,
+        "dependencyContract": dependency_contract,
+        "groups": values,
+    })
+
+
 def semantic_builder_fingerprint(repository_root: Path) -> str:
-    return _file_fingerprint(repository_root, BUILDER_INPUTS)
+    return _generator_fingerprint(
+        repository_root,
+        EXTERNAL_STATIC_BUILDERS,
+        callsite_names=EXTERNAL_STATIC_BUILDERS[:4],
+    )
 
 
 def builder_fingerprint(repository_root: Path) -> str:
@@ -677,6 +936,7 @@ def cache_key(
     city_ids: tuple[str, ...] | None = None,
     merge_group_members: tuple[str, ...] = (),
     supplemental_input_digests: Mapping[str, str] | None = None,
+    semantic_fingerprints: Mapping[str, object] | None = None,
 ) -> CacheKey:
     if not raw_sha256 or len(raw_sha256) != 64:
         raise CacheKeyUnavailable("raw GTFS SHA256 is unavailable")
@@ -699,18 +959,36 @@ def cache_key(
     supplemental_fingerprint = _supplemental_inputs_fingerprint(
         supplemental_input_digests
     )
+    semantic_input = semantic_group_fingerprint(
+        semantic_fingerprints,
+        groups=EXTERNAL_STATIC_OUTPUT_GROUPS,
+        dependency_contract=EXTERNAL_STATIC_OUTPUT_CONTRACT,
+    )
+    input_fingerprint_mode = "semantic" if semantic_input is not None else "raw-sha256"
+    input_fingerprint = semantic_input or raw_sha256
+    input_fingerprint_schema_version = (
+        SEMANTIC_INPUT_SCHEMA_VERSION if semantic_input is not None else 0
+    )
     def payload_for(
         provider_config: str,
         builder: str,
+        *,
+        input_value: str = input_fingerprint,
+        input_mode: str = input_fingerprint_mode,
+        input_schema: int = input_fingerprint_schema_version,
+        cache_schema: int = CACHE_SCHEMA_VERSION,
     ) -> dict[str, object]:
         return {
-            "cacheSchemaVersion": CACHE_SCHEMA_VERSION,
+            "cacheSchemaVersion": cache_schema,
             "builderFamily": BUILDER_FAMILY,
             "cacheLayer": TRANSFORMED_CACHE_LAYER,
             "providerID": provider_id,
             "cityID": city_id,
             "cityIDs": list(normalized_city_ids),
-            "rawGTFSsha256": raw_sha256,
+            "inputFingerprintMode": input_mode,
+            "inputFingerprintSchemaVersion": input_schema,
+            "inputDependencyContract": EXTERNAL_STATIC_OUTPUT_CONTRACT,
+            "inputFingerprint": input_value,
             "providerConfigFingerprint": provider_config,
             "cityConfigFingerprint": cities_fingerprint,
             "builderFingerprint": builder,
@@ -730,7 +1008,20 @@ def cache_key(
         projection_fingerprint=projection,
         city_ids=normalized_city_ids,
         legacy_value=_sha256_json(
-            payload_for(legacy_provider_fingerprint, legacy_build_fingerprint)
+            {
+                "cacheSchemaVersion": LEGACY_CACHE_SCHEMA_VERSION,
+                "builderFamily": BUILDER_FAMILY,
+                "cacheLayer": TRANSFORMED_CACHE_LAYER,
+                "providerID": provider_id,
+                "cityID": city_id,
+                "cityIDs": list(normalized_city_ids),
+                "rawGTFSsha256": raw_sha256,
+                "providerConfigFingerprint": legacy_provider_fingerprint,
+                "cityConfigFingerprint": cities_fingerprint,
+                "builderFingerprint": legacy_build_fingerprint,
+                "projectionFingerprint": projection,
+                "supplementalInputsFingerprint": supplemental_fingerprint,
+            }
         ),
         legacy_provider_config_fingerprint=legacy_provider_fingerprint,
         legacy_builder_fingerprint=legacy_build_fingerprint,
@@ -747,6 +1038,9 @@ def cache_key(
             )
             if compatible_builder != semantic_fingerprint
         ),
+        input_fingerprint=input_fingerprint,
+        input_fingerprint_mode=input_fingerprint_mode,
+        input_fingerprint_schema_version=input_fingerprint_schema_version,
     )
 
 
@@ -757,6 +1051,14 @@ def _safe_relative_path(value: object) -> Path | None:
     if ".." in path.parts:
         return None
     return path
+
+
+def _is_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
 
 
 def _immutable_trip_index_base_is_valid(path: Path) -> bool:
@@ -788,7 +1090,13 @@ def _manifest_matches(
 ) -> tuple[bool, str]:
     if not isinstance(manifest, dict):
         return False, "manifest is not an object"
-    if manifest.get("cacheSchemaVersion") != CACHE_SCHEMA_VERSION:
+    manifest_schema = manifest.get("cacheSchemaVersion")
+    accepted_schemas = (
+        {LEGACY_CACHE_SCHEMA_VERSION, CACHE_SCHEMA_VERSION}
+        if compatibility
+        else {CACHE_SCHEMA_VERSION}
+    )
+    if manifest_schema not in accepted_schemas:
         return False, "cache schema mismatch"
     if manifest.get("cacheLayer") != TRANSFORMED_CACHE_LAYER:
         return False, "cache layer mismatch"
@@ -798,7 +1106,13 @@ def _manifest_matches(
         return False, "provider mismatch"
     if manifest.get("key") != expected.value:
         return False, "cache key mismatch"
-    if manifest.get("rawGTFSsha256") != expected.raw_sha256:
+    raw_provenance = manifest.get("rawGTFSsha256")
+    if not _is_sha256(raw_provenance):
+        return False, "raw GTFS provenance is invalid"
+    if (
+        (compatibility or expected.input_fingerprint_mode == "raw-sha256")
+        and raw_provenance != expected.raw_sha256
+    ):
         return False, "raw GTFS digest mismatch"
     if (
         manifest.get("providerConfigFingerprint")
@@ -812,13 +1126,27 @@ def _manifest_matches(
     if compatibility:
         if manifest.get("semanticFingerprint") not in (None, expected.semantic_fingerprint):
             return False, "semantic fingerprint mismatch"
+        if manifest_schema == CACHE_SCHEMA_VERSION and (
+            manifest.get("inputFingerprintMode") != expected.input_fingerprint_mode
+            or manifest.get("inputFingerprintSchemaVersion")
+            != expected.input_fingerprint_schema_version
+            or manifest.get("inputDependencyContract") != EXTERNAL_STATIC_OUTPUT_CONTRACT
+            or manifest.get("inputFingerprint") != expected.input_fingerprint
+        ):
+            return False, "input fingerprint mismatch"
     else:
+        if manifest.get("inputFingerprintMode") != expected.input_fingerprint_mode:
+            return False, "input fingerprint mode mismatch"
+        if manifest.get("inputFingerprintSchemaVersion") != expected.input_fingerprint_schema_version:
+            return False, "input fingerprint schema mismatch"
+        if manifest.get("inputDependencyContract") != EXTERNAL_STATIC_OUTPUT_CONTRACT:
+            return False, "input dependency contract mismatch"
+        if manifest.get("inputFingerprint") != expected.input_fingerprint:
+            return False, "input fingerprint mismatch"
         if manifest.get("semanticSchemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA:
             return False, "semantic fingerprint schema mismatch"
         if manifest.get("semanticFingerprint") != expected.semantic_fingerprint:
             return False, "semantic fingerprint mismatch"
-        if manifest.get("codeFingerprint") != expected.code_fingerprint:
-            return False, "code fingerprint mismatch"
     if manifest.get("projectionFingerprint") != expected.projection_fingerprint:
         return False, "projection fingerprint mismatch"
     expected_city_ids = expected.city_ids or (
@@ -1004,7 +1332,16 @@ class ExternalBuildCache:
                 payload = json.loads(source.read_text(encoding="utf-8"))
                 if (
                     not isinstance(payload, dict)
-                    or payload.get("schemaVersion") != CACHE_SCHEMA_VERSION
+                    or payload.get("schemaVersion") not in {
+                        CACHE_SCHEMA_VERSION,
+                        *(
+                            (LEGACY_CACHE_SCHEMA_VERSION,)
+                            if isinstance(lookup.manifest, dict)
+                            and lookup.manifest.get("cacheSchemaVersion")
+                            == LEGACY_CACHE_SCHEMA_VERSION
+                            else ()
+                        ),
+                    }
                 ):
                     raise ValueError("cached line membership is invalid")
                 value = payload.get("linesByStopID")
@@ -1126,6 +1463,10 @@ class ExternalBuildCache:
                 "providerConfigFingerprint": key.provider_config_fingerprint,
                 "cityConfigFingerprint": key.city_config_fingerprint,
                 "builderFingerprint": key.builder_fingerprint,
+                "inputFingerprintMode": key.input_fingerprint_mode,
+                "inputFingerprintSchemaVersion": key.input_fingerprint_schema_version,
+                "inputDependencyContract": EXTERNAL_STATIC_OUTPUT_CONTRACT,
+                "inputFingerprint": key.input_fingerprint,
                 "semanticSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA,
                 "semanticFingerprint": key.semantic_fingerprint,
                 "codeFingerprint": key.code_fingerprint,

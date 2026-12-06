@@ -13,7 +13,11 @@ import zipfile
 from pathlib import Path
 
 from build_stop_packages import load_gtfs_archive
-from external_build_cache import BUILDER_INPUTS, TRANSFORMED_CACHE_PROVIDER_IDS
+from external_build_cache import (
+    CODE_FINGERPRINT_INPUTS,
+    LEGACY_BUILDER_INPUTS,
+    TRANSFORMED_CACHE_PROVIDER_IDS,
+)
 from external_gtfs import load_external_gtfs_sources, process_external_gtfs_sources
 from gtfs_source_cache import GTFSArtifactCache
 
@@ -266,7 +270,16 @@ def main() -> int:
         runtime_repository_root = root / "repository"
         (runtime_repository_root / "scripts").mkdir(parents=True)
         (runtime_repository_root / "config").mkdir()
-        for relative_script in BUILDER_INPUTS:
+        benchmark_inputs = tuple(
+            dict.fromkeys(
+                (
+                    *CODE_FINGERPRINT_INPUTS,
+                    *LEGACY_BUILDER_INPUTS,
+                    "scripts/gtfs_agency.py",
+                )
+            )
+        )
+        for relative_script in benchmark_inputs:
             source_path = repository_root / relative_script
             destination = runtime_repository_root / relative_script
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -287,13 +300,15 @@ def main() -> int:
             for provider_id in provider_ids
         ]
 
-    print("provider | confidence | C1.2 HIT | D1 HIT | HIT delta | D1 full saving")
+    print(
+        "provider | confidence | C1.2 MISS | D1 MISS | C1.2 HIT | D1 HIT | HIT delta"
+    )
     for row in rows:
         print(
             f"{row['provider']} | {row['confidence']} | "
+            f"{row['baseline_full']:.4f}s | {row['d1_full']:.4f}s | "
             f"{row['baseline_hit']:.4f}s | {row['d1_hit']:.4f}s | "
-            f"{row['c12_hit_to_d1_hit_saving']:.4f}s | "
-            f"{row['d1_unique_full_saving']:.4f}s"
+            f"{row['c12_hit_to_d1_hit_saving']:.4f}s"
         )
     print(
         "totals | fixture-derived | "

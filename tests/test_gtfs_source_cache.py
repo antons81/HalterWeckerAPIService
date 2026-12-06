@@ -1,5 +1,6 @@
 import io
 import gzip
+import hashlib
 import json
 import os
 import subprocess
@@ -17,6 +18,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from gtfs_source_cache import GTFSArtifactCache, default_cache_root
 from gtfs_source_cache import ArtifactResult
+import normalized_provider_artifact
 from external_gtfs import validate_kyiv_gtfs_archive
 from download_austrian_gtfs import download_source
 
@@ -135,6 +137,70 @@ class GTFSCacheRootTests(unittest.TestCase):
 
 
 class GTFSArtifactCacheTests(unittest.TestCase):
+    def test_semantic_fingerprints_are_bound_to_cached_archive_and_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.zip"
+            write_gtfs(source)
+            cache = GTFSArtifactCache(root / "cache")
+            cached = cache.resolve("fixture", str(source))
+            raw_sha256 = str(cached.state["sha256"])
+            archive_size = int(cached.state["size"])
+
+            with patch(
+                "normalized_provider_artifact.fingerprint_gtfs_archive",
+                wraps=normalized_provider_artifact.fingerprint_gtfs_archive,
+            ) as fingerprint:
+                evidence, status = cache.semantic_fingerprints(
+                    "fixture",
+                    cached.path,
+                    raw_sha256=raw_sha256,
+                    archive_size=archive_size,
+                )
+                self.assertEqual(status, "computed-and-stored")
+                self.assertEqual(evidence["schemaVersion"], 1)
+                fingerprint.assert_called_once()
+
+                reused, reuse_status = cache.semantic_fingerprints(
+                    "fixture",
+                    cached.path,
+                    raw_sha256=raw_sha256,
+                    archive_size=archive_size,
+                )
+
+            self.assertEqual(reuse_status, "state-hit")
+            self.assertEqual(reused, evidence)
+            fingerprint.assert_called_once()
+            state = json.loads(
+                (root / "cache" / "fixture" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(
+                state["semanticEvidence"]["rawZipSHA256"], raw_sha256
+            )
+            self.assertEqual(
+                state["semanticEvidence"]["archiveSize"], archive_size
+            )
+
+    def test_semantic_evidence_does_not_create_cache_for_ephemeral_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.zip"
+            write_gtfs(source)
+            raw_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+            cache_root = root / "cache"
+            evidence, status = GTFSArtifactCache(cache_root).semantic_fingerprints(
+                "fixture",
+                source,
+                raw_sha256=raw_sha256,
+                archive_size=source.stat().st_size,
+            )
+
+            self.assertEqual(status, "computed-ephemeral")
+            self.assertEqual(evidence["schemaVersion"], 1)
+            self.assertFalse(cache_root.exists())
+
     def test_gzip_content_encoding_is_decoded_before_cache_validation(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
