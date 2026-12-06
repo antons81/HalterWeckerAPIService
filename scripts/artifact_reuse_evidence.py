@@ -9,7 +9,13 @@ from datetime import date
 from pathlib import Path
 
 from scripts.artifact_provenance import file_artifact_provenance
-from scripts.incremental_build_planner import Manifest, Operation, Window, read_object
+from scripts.incremental_build_planner import (
+    Manifest,
+    Operation,
+    Window,
+    read_object,
+    semantic_change as classify_source_semantic_change,
+)
 from scripts.release_state import read_state, verify_candidate_stop_data
 
 # These roles use dedicated artifacts instead of a scoped SQLite import adapter.
@@ -172,7 +178,12 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
         current = candidate.sources.get(key)
         if previous is None or current is None or previous.dependencies != current.dependencies:
             continue
-        if not current.content_matches(previous):
+        semantic = classify_source_semantic_change(current, previous)
+        raw_matches = current.content_matches(previous)
+        semantic_repack_matches = semantic.get("classification") in {
+            "ZIP_REPACK_ONLY", "SEMANTICALLY_UNCHANGED",
+        }
+        if not raw_matches and not semantic_repack_matches:
             continue
         checksum = previous.archive.sha256
         window = None

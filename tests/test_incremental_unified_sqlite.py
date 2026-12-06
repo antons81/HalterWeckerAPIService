@@ -99,7 +99,18 @@ class UnifiedSQLiteTests(unittest.TestCase):
     def save_baseline(self, release=None, sources=None):
         release = release or self.release
         sources = sources or self.sources
-        published = {name: entry | {"publishedWindow": entry["requiredWindow"]} for name, entry in sources.items()}
+        published = {}
+        for name, entry in sources.items():
+            capabilities = ["REUSE", "CALENDAR_ONLY"]
+            ownership = name in {"cta-chicago", "stm-montreal"}
+            if ownership:
+                capabilities.append("SCOPED_UPDATE")
+            published[name] = entry | {
+                "publishedWindow": entry["requiredWindow"],
+                "operations": capabilities,
+                "expectsSqlTripOwnership": ownership,
+                "sqlOwnershipWitness": ownership,
+            }
         (release / "release-metadata.json").write_text(json.dumps({
             "releaseID": release.name,
             "sourceArtifacts": {name: {"sha256": entry["sha256"]} for name, entry in sources.items()},
@@ -169,15 +180,14 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.assertEqual(result["sqliteWork"]["cta-chicago"], "REUSE")
         self.assert_discarded()
 
-    def test_multiple_sizes_and_full_equivalence(self):
+    def test_multiple_supported_sizes_and_full_equivalence(self):
         self.set_feed("cta-chicago", 3, "small")
-        self.set_feed("germany", 2500, "large")
-        self.set_feed("vor", 5, "vienna", exceptions=True)
+        self.set_feed("stm-montreal", 2500, "large")
         self.write_inputs()
         report = self.build()
         self.assertEqual(report["status"], "DETACHED_READY")
         self.assertEqual(report["metrics"]["rows"], {
-            "reused_stop_times": 4, "deleted_stop_times": 12, "inserted_stop_times": 5016,
+            "reused_stop_times": 8, "deleted_stop_times": 8, "inserted_stop_times": 5006,
         })
         detached = self.output / stage.DATABASE
         self.assertEqual(detached.stat().st_nlink, 1)
@@ -210,7 +220,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
         value = departure_instant("2026-10-25", "24:10:00", "Europe/Vienna")
         self.assertEqual(value.replace(tzinfo=None), datetime(2026, 10, 26, 0, 10))
 
-    def test_add_remove_preserves_common_city_and_shared_stop(self):
+    def test_unproven_remove_blocks_without_mutating_active_database(self):
         # A second owner of one stop and one city survives removal of the first.
         with closing(sqlite3.connect(self.db)) as db, db:
             stop = self.registry["cta-chicago"]["stopPrefix"] + "s1"
@@ -220,10 +230,9 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.baseline_sha = content(self.db)
         del self.sources["cta-chicago"]
         self.write_inputs(removedSources=["cta-chicago"])
-        report = self.build()
-        self.assertEqual(report["plan"]["sources"]["cta-chicago"]["operation"], "REMOVE_SOURCE")
-        with closing(stage.open_readonly(self.output / stage.DATABASE)) as db:
-            self.assertEqual(db.execute("SELECT stop_id FROM city_stops WHERE city_id='chicago'").fetchall(), [(stop,)])
+        with self.assertRaisesRegex(stage.BuildBlocked, "removal-not-proven-by-bootstrap"):
+            stage.execute(self.args)
+        self.assert_discarded()
 
     def test_add_source(self):
         saved = self.sources.pop("cta-chicago")

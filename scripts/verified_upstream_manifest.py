@@ -504,6 +504,10 @@ def build_manifest(args, workspace: Path) -> dict:
     payload = {
         "schemaVersion": 1, "baselineReleaseID": release_id,
         "semanticFingerprintSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+        "requiredCalendarWindow": {
+            "validFrom": window.start.isoformat(),
+            "validThrough": window.end.isoformat(),
+        },
         "verifiedAt": datetime.now(timezone.utc).isoformat(),
         "ownershipVerified": previous.ownership_verified,
         "ownershipEvidence": "published-baseline-only",

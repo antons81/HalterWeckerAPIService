@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from scripts import artifact_reuse_evidence as reuse
 from scripts.incremental_build_planner import Manifest, Operation, build_plan
-from tests.test_incremental_build_planner import evidence, source, window
+from tests.test_incremental_build_planner import evidence, source, window, with_semantics
 
 
 class ArtifactReuseEvidenceTests(unittest.TestCase):
@@ -53,6 +53,28 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
     def test_changed_source_and_missing_window_still_block(self):
         for plan in (self.plan(change="new ZIP"), self.plan(proves_window=False)):
             self.assertEqual(plan["operation"], Operation.FULL_REBUILD)
+
+    def test_published_reuse_proof_accepts_verified_semantically_equivalent_repack(self):
+        old = Manifest.parse(evidence({
+            self.catalog: source(baseline=True, publishedWindow=None, operations=[]),
+            "netherlands": with_semantics(source(
+                "original-zip", baseline=True, publishedWindow=None, operations=[],
+            ), content="same members"),
+        }), baseline=True)
+        new = Manifest.parse(evidence({
+            self.catalog: source(requiredWindow=None),
+            "netherlands": with_semantics(source("repacked-zip", requiredWindow=window()),
+                                           content="same members"),
+        }), baseline=False)
+        required = new.sources["netherlands"].window
+        with patch.object(reuse, "verify_output_seals"), patch.object(
+            reuse, "matches_generator_receipt", return_value=True,
+        ), patch.object(reuse, "dutch_window", return_value=required):
+            verified = reuse.verified_baseline(self.release, old, new, self.release)
+        decision = build_plan(new, verified, set(old.sources), set())
+        self.assertEqual(decision["operation"], Operation.NOOP)
+        self.assertEqual(decision["sources"]["netherlands"]["semanticClassification"], "ZIP_REPACK_ONLY")
+        self.assertEqual(decision["sources"]["netherlands"]["permittedOperation"], Operation.REUSE)
 
     def test_changed_generator_or_configuration_cannot_recover_reuse(self):
         for changed in ("config", "stops", "shapes"):
@@ -115,6 +137,12 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
             self.assertEqual(result["operation"], expected)
             self.assertEqual(result["sources"]["germany"]["operation"], Operation.PRESERVED_STALE)
             self.assertEqual(set(result["skippedSources"]), set(skipped))
+            self.assertEqual(len(result["sources"]) + len(result["skippedSources"]), 115)
+            for entry in (*result["sources"].values(), *result["skippedSources"].values()):
+                for field in ("rawSHAChanged", "semanticClassification", "changedDependencyGroups",
+                              "proposedOperation", "permittedOperation", "calendarCoverage",
+                              "ownershipEvidence", "artifactDependencyEvidence", "geometryCompatibility"):
+                    self.assertIn(field, entry)
         new_entries["vbb"]["dependencies"]["stops"] = source("incompatible generator")["sha256"]
         new = Manifest.parse(evidence(new_entries, skippedSources=skipped), baseline=False)
         self.assertEqual(build_plan(new, old, set(old_entries), set())["operation"], Operation.FULL_REBUILD)

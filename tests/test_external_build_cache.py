@@ -480,6 +480,11 @@ class ExternalBuildCacheTests(unittest.TestCase):
             "gtfs_csv.py",
             "gtfs_stop_metadata.py",
             "gtfs_agency.py",
+            "dynamic_resource_resolver.py",
+            "gtfs_source_cache.py",
+            "kyiv_open_data.py",
+            "normalized_provider_artifact.py",
+            "provider_artifact_capabilities.py",
             "build_stop_packages.py",
             "external_build_cache.py",
         ):
@@ -725,6 +730,11 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "scripts/gtfs_csv.py",
                 "scripts/gtfs_stop_metadata.py",
                 "scripts/gtfs_agency.py",
+                "scripts/dynamic_resource_resolver.py",
+                "scripts/gtfs_source_cache.py",
+                "scripts/kyiv_open_data.py",
+                "scripts/normalized_provider_artifact.py",
+                "scripts/provider_artifact_capabilities.py",
                 "scripts/build_stop_packages.py",
             ):
                 destination = root / relative
@@ -751,6 +761,11 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "scripts/gtfs_csv.py",
                 "scripts/gtfs_stop_metadata.py",
                 "scripts/gtfs_agency.py",
+                "scripts/dynamic_resource_resolver.py",
+                "scripts/gtfs_source_cache.py",
+                "scripts/kyiv_open_data.py",
+                "scripts/normalized_provider_artifact.py",
+                "scripts/provider_artifact_capabilities.py",
                 "scripts/build_stop_packages.py",
             ):
                 destination = root / relative
@@ -770,6 +785,11 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "scripts/gtfs_csv.py",
                 "scripts/gtfs_stop_metadata.py",
                 "scripts/gtfs_agency.py",
+                "scripts/dynamic_resource_resolver.py",
+                "scripts/gtfs_source_cache.py",
+                "scripts/kyiv_open_data.py",
+                "scripts/normalized_provider_artifact.py",
+                "scripts/provider_artifact_capabilities.py",
                 "scripts/build_stop_packages.py",
             ):
                 destination = root / relative
@@ -788,6 +808,56 @@ class ExternalBuildCacheTests(unittest.TestCase):
 
             self.assertNotEqual(semantic_builder_fingerprint(root), semantic_before)
 
+    def test_imported_stop_package_helpers_are_transitive_builder_dependencies(self) -> None:
+        for marker, replacement in (
+            ("yield from normalized_dict_reader(text)", "yield from iter(())"),
+            ("return list(normalized_dict_reader(text))", "return []"),
+            ("raise ValueError(\"City configuration must contain a non-empty JSON array.\")",
+             "raise ValueError(\"City configuration is empty.\")"),
+            ("json.dumps(stops, ensure_ascii=False, separators=(\",\", \":\"))",
+             "json.dumps(stops, ensure_ascii=False)"),
+        ):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                for relative in (
+                    "scripts/external_gtfs.py", "scripts/external_staging.py", "scripts/gtfs_csv.py",
+                    "scripts/gtfs_stop_metadata.py", "scripts/gtfs_agency.py",
+                    "scripts/dynamic_resource_resolver.py", "scripts/gtfs_source_cache.py",
+                    "scripts/kyiv_open_data.py", "scripts/normalized_provider_artifact.py",
+                    "scripts/provider_artifact_capabilities.py", "scripts/build_stop_packages.py",
+                ):
+                    destination = root / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(REPOSITORY_ROOT / relative, destination)
+                before = semantic_builder_fingerprint(root)
+                helper = root / "scripts/build_stop_packages.py"
+                text = helper.read_text(encoding="utf-8")
+                self.assertIn(marker, text)
+                helper.write_text(text.replace(marker, replacement, 1), encoding="utf-8")
+                self.assertNotEqual(semantic_builder_fingerprint(root), before)
+
+    def test_dynamic_dependency_in_transitive_helper_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for relative in (
+                "scripts/external_gtfs.py", "scripts/external_staging.py", "scripts/gtfs_csv.py",
+                "scripts/gtfs_stop_metadata.py", "scripts/gtfs_agency.py",
+                "scripts/dynamic_resource_resolver.py", "scripts/gtfs_source_cache.py",
+                "scripts/kyiv_open_data.py", "scripts/normalized_provider_artifact.py",
+                "scripts/provider_artifact_capabilities.py", "scripts/build_stop_packages.py",
+            ):
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPOSITORY_ROOT / relative, destination)
+            helper = root / "scripts/build_stop_packages.py"
+            text = helper.read_text(encoding="utf-8")
+            marker = "def line_names(route: dict[str, str]) -> list[str]:"
+            self.assertIn(marker, text)
+            helper.write_text(text.replace(marker, marker + "\n    getattr(route, 'route_id', None)", 1),
+                              encoding="utf-8")
+            with self.assertRaisesRegex(CacheKeyUnavailable, "dynamic generator dependency"):
+                semantic_builder_fingerprint(root)
+
     def test_provenance_writer_change_does_not_invalidate_builder_fingerprint(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -797,6 +867,11 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "scripts/gtfs_csv.py",
                 "scripts/gtfs_stop_metadata.py",
                 "scripts/gtfs_agency.py",
+                "scripts/dynamic_resource_resolver.py",
+                "scripts/gtfs_source_cache.py",
+                "scripts/kyiv_open_data.py",
+                "scripts/normalized_provider_artifact.py",
+                "scripts/provider_artifact_capabilities.py",
                 "scripts/build_stop_packages.py",
             ):
                 destination = root / relative
@@ -3615,6 +3690,11 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "gtfs_csv.py",
                 "gtfs_stop_metadata.py",
                 "gtfs_agency.py",
+                "dynamic_resource_resolver.py",
+                "gtfs_source_cache.py",
+                "kyiv_open_data.py",
+                "normalized_provider_artifact.py",
+                "provider_artifact_capabilities.py",
                 "build_stop_packages.py",
                 "external_build_cache.py",
             ):

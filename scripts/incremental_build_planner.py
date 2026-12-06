@@ -6,12 +6,26 @@ Created by Anton on 2026-11-30.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
 from pathlib import Path
+
+if __package__:
+    from .artifact_provenance import canonical_content_provenance
+    from .normalized_provider_artifact import (
+        SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+        classify_semantic_change,
+    )
+else:
+    from artifact_provenance import canonical_content_provenance
+    from normalized_provider_artifact import (
+        SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+        classify_semantic_change,
+    )
 
 if __package__:
     from .disk_budget import GIB, MINIMUM_FREE_GIB, disposable_staging_peak_bytes, free_bytes, guard_threshold_bytes
@@ -123,6 +137,11 @@ class Source:
     operations: frozenset[str] | None = None
     live_recurring_fingerprint: str | None = None
     semantic_fingerprints: dict | None = None
+    source_role: str | None = None
+    expects_sql_trip_ownership: bool | None = None
+    sql_ownership_witness: bool | None = None
+    namespace: dict | None = None
+    published_output_evidence: dict | None = None
 
     @classmethod
     def parse(cls, payload: dict, *, baseline: bool) -> Source:
@@ -163,9 +182,25 @@ class Source:
         semantic_fingerprints = payload.get("semanticFingerprints")
         if semantic_fingerprints is not None and not isinstance(semantic_fingerprints, dict):
             raise ValueError("semantic fingerprints must be an object when present")
+        source_role = payload.get("sourceRole")
+        if source_role is not None and (not isinstance(source_role, str) or not source_role.strip()):
+            raise ValueError("source role must be a nonempty string when present")
+        expects_sql = payload.get("expectsSqlTripOwnership")
+        ownership_witness = payload.get("sqlOwnershipWitness")
+        if expects_sql is not None and type(expects_sql) is not bool:
+            raise ValueError("SQL ownership requirement must be boolean when present")
+        if ownership_witness is not None and type(ownership_witness) is not bool:
+            raise ValueError("SQL ownership witness must be boolean when present")
+        namespace = payload.get("namespace")
+        if namespace is not None and not isinstance(namespace, dict):
+            raise ValueError("source namespace must be an object when present")
+        output_evidence = payload.get("publishedOutputEvidence")
+        if output_evidence is not None and not isinstance(output_evidence, dict):
+            raise ValueError("published output evidence must be an object when present")
         return cls(archive, components, dependencies, window, coverage,
                    frozenset(operations) if operations is not None else None, live_recurring,
-                   semantic_fingerprints)
+                   semantic_fingerprints, source_role, expects_sql, ownership_witness,
+                   namespace, output_evidence)
 
     def archives(self) -> dict[str, Archive]:
         return {"archive": self.archive, **{f"component:{key}": value for key, value in self.components.items()}}
@@ -185,7 +220,9 @@ class Manifest:
     shared_inputs: str
     ownership_verified: bool
     sources: dict[str, Source]
-    skipped_sources: dict[str, str] = field(default_factory=dict)
+    skipped_sources: dict[str, dict] = field(default_factory=dict)
+    calendar_window: Window | None = None
+    artifact_digests: dict = field(default_factory=dict)
 
     @classmethod
     def parse(cls, payload: dict, *, baseline: bool) -> Manifest:
@@ -210,7 +247,17 @@ class Manifest:
                     or not reason.strip() or len(reason) > 400
                     or any(field in evidence for field in ("path", "sha256", "size"))):
                 raise ValueError(f"invalid source outage evidence for {source_id}")
-            skipped[source_id] = reason
+            skipped[source_id] = evidence
+        calendar_key = "databaseWindow" if baseline else "requiredCalendarWindow"
+        calendar_payload = payload.get(calendar_key)
+        if (baseline and isinstance(calendar_payload, dict)
+                and calendar_payload.get("validFrom") is None
+                and calendar_payload.get("validThrough") is None):
+            calendar_payload = None
+        calendar_window = Window.parse(calendar_payload) if calendar_payload is not None else None
+        artifact_digests = payload.get("artifactDigests", {}) if baseline else {}
+        if not isinstance(artifact_digests, dict):
+            raise ValueError("artifact digests must be an object when present")
         return cls(
             digest(payload.get("importerFingerprint"), "importer fingerprint"),
             digest(payload.get("databaseSchemaFingerprint"), "database schema fingerprint"),
@@ -218,6 +265,8 @@ class Manifest:
             ownership,
             sources,
             skipped,
+            calendar_window,
+            artifact_digests,
         )
 
 
@@ -258,7 +307,252 @@ def load_baseline(release: Path) -> tuple[str, set[str], Manifest | None]:
     return release_id, set(provenance), baseline
 
 
-def source_decision(source: Source, previous: Source | None, *, already_present: bool) -> dict:
+SEMANTIC_GROUPS = ("structure", "schedule", "calendar", "geometry", "metadata", "providerSpecific")
+SEMANTICALLY_UNCHANGED = frozenset({"ZIP_REPACK_ONLY", "SEMANTICALLY_UNCHANGED"})
+
+
+def _semantic_json_sha256(value: object, *, ensure_ascii: bool = False) -> str:
+    encoded = json.dumps(value, ensure_ascii=ensure_ascii, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _semantic_payload_errors(
+    evidence: object,
+    *,
+    expected_raw_sha: str | None,
+    expected_dependencies: dict[str, str] | None = None,
+) -> list[str]:
+    if not isinstance(evidence, dict):
+        return ["semantic-fingerprints-missing"]
+    if evidence.get("schemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA_VERSION:
+        return ["semantic-fingerprint-schema-unsupported"]
+    if evidence.get("status") != "verified" or evidence.get("unsupportedDependencies") != []:
+        return ["semantic-fingerprints-unverified"]
+    raw_sha = evidence.get("rawZipSHA256", evidence.get("rawArtifactSHA256"))
+    if expected_raw_sha is None or raw_sha != expected_raw_sha:
+        return ["semantic-raw-checksum-mismatch"]
+    if expected_dependencies is not None:
+        dependency_sha, _ = canonical_content_provenance(
+            expected_dependencies, identity="semantic-provider-dependencies",
+        )
+        if evidence.get("providerDependenciesFingerprint") != dependency_sha:
+            return ["semantic-provider-dependencies-mismatch"]
+
+    try:
+        for field in ("contentFingerprint", "memberSetFingerprint", "rawArchiveFingerprint"):
+            digest(evidence.get(field), f"{field} semantic fingerprint")
+        for group in SEMANTIC_GROUPS:
+            digest(evidence.get(f"{group}Fingerprint"), f"{group} semantic fingerprint")
+    except ValueError:
+        return ["semantic-fingerprint-invalid"]
+
+    if evidence.get("semanticKind") == "canonical-stop-catalog":
+        empty = hashlib.sha256(b"[]").hexdigest()
+        expected = {
+            "contentFingerprint": raw_sha,
+            "memberSetFingerprint": raw_sha,
+            "rawArchiveFingerprint": raw_sha,
+            "structureFingerprint": raw_sha,
+            **{f"{group}Fingerprint": empty for group in SEMANTIC_GROUPS if group != "structure"},
+        }
+        if any(evidence.get(key) != value for key, value in expected.items()):
+            return ["canonical-stop-catalog-fingerprint-mismatch"]
+        if evidence.get("files") != [] or evidence.get("components") != {}:
+            return ["canonical-stop-catalog-evidence-invalid"]
+        return []
+
+    files = evidence.get("files")
+    if not isinstance(files, list) or not files:
+        return ["semantic-file-evidence-missing"]
+    names: list[str] = []
+    records: list[dict[str, object]] = []
+    grouped: dict[str, list[dict[str, str]]] = {group: [] for group in SEMANTIC_GROUPS}
+    for entry in files:
+        if not isinstance(entry, dict):
+            return ["semantic-file-record-invalid"]
+        name = entry.get("name")
+        raw_file_sha = entry.get("rawSHA256")
+        size = entry.get("size")
+        domains = entry.get("domainFingerprints")
+        if (not isinstance(name, str) or not name or type(size) is not int or size < 0
+                or not isinstance(domains, dict) or entry.get("unsupportedReason") is not None):
+            return ["semantic-file-record-invalid"]
+        try:
+            digest(raw_file_sha, "semantic member checksum")
+        except ValueError:
+            return ["semantic-member-checksum-invalid"]
+        names.append(name)
+        records.append({"name": name, "size": size, "rawSHA256": raw_file_sha})
+        for group, value in domains.items():
+            if group not in grouped:
+                return ["semantic-domain-unrecognized"]
+            try:
+                digest(value, f"{group} member fingerprint")
+            except ValueError:
+                return ["semantic-domain-fingerprint-invalid"]
+            grouped[group].append({"name": name, "sha256": value})
+
+    grouped_fingerprints = {
+        group: _semantic_json_sha256(sorted(items, key=lambda item: (item["name"], item["sha256"])))
+        for group, items in grouped.items()
+    }
+    if evidence.get("memberSetFingerprint") != _semantic_json_sha256(sorted(names)):
+        return ["semantic-member-set-mismatch"]
+    content_fingerprint = _semantic_json_sha256(
+        sorted(records, key=lambda item: (item["name"], item["rawSHA256"])),
+    )
+    components = evidence.get("components", {})
+    if not isinstance(components, dict):
+        return ["semantic-components-invalid"]
+    component_summaries = {}
+    for component_id, component in sorted(components.items()):
+        if not isinstance(component_id, str) or not component_id or not isinstance(component, dict):
+            return ["semantic-component-record-invalid"]
+        component_raw = component.get("rawZipSHA256", component.get("rawArtifactSHA256"))
+        errors = _semantic_payload_errors(component, expected_raw_sha=component_raw)
+        if errors:
+            return [f"semantic-component-invalid:{component_id}:{errors[0]}"]
+        component_summaries[component_id] = component
+
+    if component_summaries:
+        expected_groups = {
+            group: _semantic_json_sha256({
+                "archive": grouped_fingerprints[group],
+                "components": {
+                    component_id: component[f"{group}Fingerprint"]
+                    for component_id, component in component_summaries.items()
+                },
+            })
+            for group in SEMANTIC_GROUPS
+        }
+        content_fingerprint = _semantic_json_sha256({
+            "archive": content_fingerprint,
+            "components": {
+                component_id: component["contentFingerprint"]
+                for component_id, component in component_summaries.items()
+            },
+        })
+        expected_raw_archive = _semantic_json_sha256({
+            "archive": raw_sha,
+            "components": {
+                component_id: component.get("rawZipSHA256", component.get("rawArtifactSHA256"))
+                for component_id, component in component_summaries.items()
+            },
+        }, ensure_ascii=True)
+    else:
+        expected_groups = grouped_fingerprints
+        expected_raw_archive = raw_sha
+    if any(evidence.get(f"{group}Fingerprint") != value for group, value in expected_groups.items()):
+        return ["semantic-domain-aggregate-mismatch"]
+    if evidence.get("contentFingerprint") != content_fingerprint:
+        return ["semantic-content-aggregate-mismatch"]
+    if evidence.get("rawArchiveFingerprint") != expected_raw_archive:
+        return ["semantic-raw-archive-aggregate-mismatch"]
+    return []
+
+
+def _semantic_evidence_errors(source: Source) -> list[str]:
+    evidence = source.semantic_fingerprints
+    errors = _semantic_payload_errors(
+        evidence, expected_raw_sha=source.archive.sha256,
+        expected_dependencies=source.dependencies,
+    )
+    if errors:
+        return errors
+    component_evidence = evidence.get("components", {})
+    if set(component_evidence) != set(source.components):
+        return ["semantic-component-inventory-mismatch"]
+    for component_id, archive in source.components.items():
+        component = component_evidence.get(component_id)
+        if component.get("rawZipSHA256", component.get("rawArtifactSHA256")) != archive.sha256:
+            return [f"semantic-component-checksum-mismatch:{component_id}"]
+    return []
+
+
+def semantic_change(source: Source, previous: Source) -> dict:
+    raw_changed = not source.content_matches(previous)
+    changed_dependencies = [
+        key for key in DEPENDENCIES if source.dependencies[key] != previous.dependencies[key]
+    ]
+    independent_dependencies = {"calendar", "shapes"}
+    dependencies_unchanged = not changed_dependencies
+    current_errors = _semantic_evidence_errors(source)
+    previous_errors = _semantic_evidence_errors(previous)
+    if changed_dependencies and not set(changed_dependencies) <= independent_dependencies:
+        return {"classification": "UNVERIFIED", "changedGroups": [
+            key for key in changed_dependencies
+        ], "reason": "provider configuration or build dependencies changed",
+            "currentEvidence": current_errors, "baselineEvidence": previous_errors}
+    if not raw_changed and (current_errors or previous_errors):
+        groups = ["geometry"] if "shapes" in changed_dependencies else []
+        classification = "UNVERIFIED" if groups else "SEMANTICALLY_UNCHANGED"
+        if "calendar" in changed_dependencies:
+            groups.append("calendar")
+            classification = "UNVERIFIED"
+        return {"classification": classification, "changedGroups": groups,
+                "reason": ("exact archive and departure dependencies match; geometry dependency is independent"
+                           if groups == ["geometry"] else
+                           "exact published archive checksum and provider dependencies match"
+                           if not changed_dependencies else
+                           "calendar dependency changed without complete semantic evidence"),
+                "currentEvidence": current_errors, "baselineEvidence": previous_errors}
+    if current_errors or previous_errors:
+        groups = ["geometry"] if "shapes" in changed_dependencies else []
+        if "calendar" in changed_dependencies:
+            groups.append("calendar")
+        return {"classification": "UNVERIFIED", "changedGroups": groups,
+                "reason": "semantic evidence is incomplete or inconsistent",
+                "currentEvidence": current_errors, "baselineEvidence": previous_errors}
+    result = classify_semantic_change(
+        previous.semantic_fingerprints, source.semantic_fingerprints,
+        dependencies_unchanged=dependencies_unchanged or set(changed_dependencies) <= independent_dependencies,
+    )
+    if not isinstance(result, dict):
+        return {"classification": "UNVERIFIED", "changedGroups": [],
+                "reason": "semantic classifier returned invalid evidence"}
+    if not raw_changed and result.get("changedGroups"):
+        return result | {
+            "classification": "UNVERIFIED",
+            "reason": "semantic fingerprints conflict with the identical raw archive checksum",
+        }
+    groups = list(result.get("changedGroups", []))
+    if "shapes" in changed_dependencies and "geometry" not in groups:
+        groups.append("geometry")
+    if "calendar" in changed_dependencies and "calendar" not in groups:
+        groups.append("calendar")
+    if groups != result.get("changedGroups", []):
+        if groups == ["geometry"]:
+            result = result | {
+                "classification": "STRUCTURE_CHANGED",
+                "reason": "only the independent geometry dependency changed",
+            }
+        elif groups == ["calendar"]:
+            result = result | {
+                "classification": "CALENDAR_ONLY",
+                "reason": "only the independent calendar dependency changed",
+            }
+        elif "providerSpecific" in groups:
+            result = result | {"classification": "UNVERIFIED"}
+        result = result | {"changedGroups": groups}
+    if not result.get("changedGroups") and raw_changed and (
+        source.semantic_fingerprints.get("contentFingerprint")
+        == previous.semantic_fingerprints.get("contentFingerprint")
+    ):
+        result = result | {
+            "classification": "ZIP_REPACK_ONLY",
+            "reason": "raw archive changed while all uncompressed member bytes and semantic groups match",
+        }
+    return result
+
+
+def source_decision(
+    source: Source,
+    previous: Source | None,
+    *,
+    already_present: bool,
+    required_calendar_window: Window | None = None,
+    calendar_horizon_changed: bool = False,
+) -> dict:
     archives = source.archives()
     old_archives = previous.archives() if previous else {}
     evidence = {
@@ -273,34 +567,115 @@ def source_decision(source: Source, previous: Source | None, *, already_present:
     result = {"evidence": evidence, "blockers": [], "fullRebuildReasons": []}
     if any(archive.status == "unavailable" for archive in archives.values()):
         result["blockers"].append("verified-archive-unavailable")
-    if source.window and (source.coverage is None or not source.coverage.covers(source.window)):
+    required_window = source.window
+    if (required_calendar_window is not None and source.expects_sql_trip_ownership
+            and (source.window is not None or (previous and previous.window is not None))):
+        required_window = required_calendar_window
+    if required_window and (source.coverage is None or not source.coverage.covers(required_window)):
         result["blockers"].append("required-calendar-coverage-unproven")
 
     if previous is None:
-        operation = Operation.FULL_REBUILD if already_present else Operation.ADD_SOURCE
-        reason = "incremental-baseline-missing" if already_present else "source-added"
+        proposed, reason = (Operation.FULL_REBUILD, "incremental-baseline-missing") if already_present else (
+            Operation.ADD_SOURCE, "source-added",
+        )
         changed = []
+        change = {"classification": "SOURCE_ADDED_OR_REMOVED", "changedGroups": ["sourceInventory"],
+                  "reason": "source was not present in the published baseline"}
     else:
         changed = [key for key in DEPENDENCIES if source.dependencies[key] != previous.dependencies[key]]
+        change = semantic_change(source, previous)
         for key in changed:
             if key in SHARED_DEPENDENCIES:
                 result["fullRebuildReasons"].append(f"{key}-changed")
-        if not source.content_matches(previous):
-            operation, reason = Operation.SCOPED_UPDATE, "source-checksum-or-components-changed"
-        elif any(key != "calendar" for key in changed) or (previous.window is None) != (source.window is None):
-            operation, reason = Operation.SCOPED_UPDATE, "structural-dependencies-changed"
-        elif "calendar" in changed or (source.window and not previous.window.covers(source.window)):
-            operation, reason = Operation.CALENDAR_ONLY, "calendar-window-or-dependencies-changed"
+        semantic_class = change["classification"]
+        geometry_only = semantic_class == "STRUCTURE_CHANGED" and change.get("changedGroups") == ["geometry"]
+        geometry_dependency_only = (
+            changed == ["shapes"] and change.get("changedGroups") == ["geometry"]
+            and source.content_matches(previous)
+        )
+        window_expanded = bool(source.window and (previous.window is None or not previous.window.covers(source.window)))
+        if any(key in SHARED_DEPENDENCIES for key in changed):
+            proposed, reason = Operation.FULL_REBUILD, "shared-dependency-changed"
+        elif any(key not in {"calendar", "shapes"} for key in changed) or (previous.window is None) != (source.window is None):
+            proposed, reason = Operation.SCOPED_UPDATE, "provider-dependency-changed"
+        elif geometry_dependency_only:
+            proposed, reason = Operation.REUSE, "departure-inputs-unchanged; geometry-is-an-independent-dependency"
+        elif changed == ["calendar"] and source.content_matches(previous) \
+                and change.get("classification") == "CALENDAR_ONLY" \
+                and change.get("changedGroups") == ["calendar"]:
+            proposed, reason = Operation.CALENDAR_ONLY, "only-calendar-dependency-changed"
+        elif semantic_class in {"METADATA_ONLY", "SCHEDULE_CHANGED", "STRUCTURE_CHANGED", "UNVERIFIED"} \
+                and not geometry_only \
+                and not (changed == ["shapes"] and change.get("changedGroups") == ["geometry"]):
+            proposed, reason = Operation.SCOPED_UPDATE, f"semantic-change:{semantic_class.lower()}"
+        elif "calendar" in changed or semantic_class == "CALENDAR_ONLY" or window_expanded:
+            proposed, reason = Operation.CALENDAR_ONLY, "calendar-window-or-dependencies-changed"
+        elif calendar_horizon_changed and source.expects_sql_trip_ownership and required_window is not None:
+            proposed, reason = Operation.CALENDAR_ONLY, "global-calendar-window-changed"
+        elif semantic_class in SEMANTICALLY_UNCHANGED or geometry_only:
+            proposed, reason = Operation.REUSE, (
+                "geometry-is-independent-of-departure-artifacts" if geometry_only
+                else "semantic-content-and-dependencies-match"
+            )
         else:
-            operation, reason = Operation.REUSE, "verified-content-and-dependencies-match"
-    if previous and previous.operations is not None and operation not in previous.operations:
-        result["fullRebuildReasons"].append("operation-not-proven-by-bootstrap")
+            proposed, reason = Operation.SCOPED_UPDATE, f"semantic-change:{semantic_class.lower()}"
+
+    permitted = proposed
+    capability = False
+    if previous is not None and proposed in (Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
+        capability = previous.operations is not None and proposed in previous.operations
+        if not capability:
+            permitted = Operation.FULL_REBUILD
+            blocker = "operation-not-proven-by-bootstrap"
+            result["fullRebuildReasons"].append(blocker)
+        elif proposed == Operation.SCOPED_UPDATE and previous.expects_sql_trip_ownership:
+            if previous.sql_ownership_witness is not True:
+                permitted = Operation.FULL_REBUILD
+                result["fullRebuildReasons"].append("scoped-sql-ownership-witness-missing")
+        elif proposed == Operation.CALENDAR_ONLY and previous.window is None:
+            permitted = Operation.FULL_REBUILD
+            result["fullRebuildReasons"].append("published-calendar-window-missing")
+
     stale = any(archive.status == "preserved-stale" for archive in archives.values())
     if result["blockers"]:
-        operation, reason = Operation.FULL_REBUILD, "source-evidence-incomplete"
+        permitted, reason = Operation.FULL_REBUILD, "source-evidence-incomplete"
+    geometry_changed = "geometry" in change.get("changedGroups", [])
+    ownership_evidence = {
+        "candidateManifestVerified": None,
+        "publishedManifestVerified": previous.sql_ownership_witness if previous else False,
+        "sourceRole": source.source_role,
+        "expectsSqlTripOwnership": source.expects_sql_trip_ownership,
+        "namespaceUnchanged": previous is not None and source.dependencies["namespace"] == previous.dependencies["namespace"],
+    }
+    semantic_current_ok = not _semantic_evidence_errors(source)
+    semantic_baseline_ok = bool(previous and not _semantic_evidence_errors(previous))
+    dependency_match = bool(previous and source.dependencies == previous.dependencies)
     return result | {
-        "operation": Operation.PRESERVED_STALE if stale else operation,
-        "work": operation,
+        "operation": Operation.PRESERVED_STALE if stale else permitted,
+        "work": permitted,
+        "proposedOperation": proposed,
+        "permittedOperation": permitted,
+        "rawSHAChanged": bool(previous and not source.content_matches(previous)),
+        "semanticClassification": change["classification"],
+        "changedDependencyGroups": change.get("changedGroups", []),
+        "semanticEvidence": change,
+        "calendarCoverage": {
+            "required": ({"validFrom": required_window.start.isoformat(),
+                          "validThrough": required_window.end.isoformat()} if required_window else None),
+            "available": ({"validFrom": source.coverage.start.isoformat(),
+                           "validThrough": source.coverage.end.isoformat()} if source.coverage else None),
+            "proven": required_window is None or (source.coverage is not None and source.coverage.covers(required_window)),
+        },
+        "ownershipEvidence": ownership_evidence,
+        "artifactDependencyEvidence": {
+            "configurationDependenciesMatch": dependency_match,
+            "currentSemanticEvidenceVerified": semantic_current_ok,
+            "baselineSemanticEvidenceVerified": semantic_baseline_ok,
+            "publishedOperationCapability": sorted(previous.operations) if previous and previous.operations else [],
+            "proposedOperationCapabilityProven": capability or proposed in (Operation.ADD_SOURCE, Operation.FULL_REBUILD),
+            "publishedOutputEvidencePresent": bool(previous and previous.published_output_evidence),
+        },
+        "geometryCompatibility": "REQUIRES_EXTERNAL_EVIDENCE" if geometry_changed else "NOT_CHANGED",
         "reason": reason,
         "changedDependencies": changed,
     }
@@ -322,21 +697,70 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
     if baseline is None or not baseline.ownership_verified or not candidate.ownership_verified:
         rebuild.append("scoped-ownership-unverified")
 
-    skipped = {
-        key: {"operation": Operation.SKIPPED_UNAVAILABLE, "reason": reason}
-        for key, reason in sorted(candidate.skipped_sources.items())
-    }
+    skipped = {}
+    for key, evidence in sorted(candidate.skipped_sources.items()):
+        skipped[key] = {
+            "sourceID": key,
+            "sourceRole": evidence.get("sourceRole"),
+            "rawSHAChanged": False,
+            "semanticClassification": evidence.get("semanticChange", {}).get("classification", "UNVERIFIED"),
+            "changedDependencyGroups": evidence.get("semanticChange", {}).get("changedGroups", []),
+            "proposedOperation": Operation.SKIPPED_UNAVAILABLE,
+            "permittedOperation": Operation.SKIPPED_UNAVAILABLE,
+            "operation": Operation.SKIPPED_UNAVAILABLE,
+            "reason": evidence["reason"],
+            "calendarCoverage": {"required": None, "available": None, "proven": False},
+            "ownershipEvidence": {"candidateManifestVerified": candidate.ownership_verified,
+                                  "publishedManifestVerified": False},
+            "artifactDependencyEvidence": {"configurationDependenciesMatch": None,
+                                            "currentSemanticEvidenceVerified": False,
+                                            "baselineSemanticEvidenceVerified": False,
+                                            "publishedOperationCapability": []},
+            "geometryCompatibility": "NOT_VERIFIED",
+        }
     # Removing unavailable data transactionally is not yet a scoped build operation.
     rebuild.extend(f"{key}:optional-source-became-unavailable" for key in sorted(inventory & skipped.keys()))
+    calendar_status = "unavailable"
+    calendar_horizon_changed = False
+    if candidate.calendar_window is not None:
+        if baseline is None or baseline.calendar_window is None:
+            calendar_status = "published-window-unproven"
+            if baseline is not None:
+                rebuild.append("published-calendar-window-unproven")
+        else:
+            calendar_horizon_changed = candidate.calendar_window != baseline.calendar_window
+            calendar_status = "changed" if calendar_horizon_changed else "unchanged"
+    elif baseline and baseline.calendar_window:
+        calendar_status = "candidate-window-unproven"
+        blockers.append("required-global-calendar-window-unproven")
     decisions = {}
     for key, source in sorted(candidate.sources.items()):
         previous = baseline.sources.get(key) if baseline else None
-        decision = source_decision(source, previous, already_present=key in inventory)
+        decision = source_decision(
+            source, previous, already_present=key in inventory,
+            required_calendar_window=candidate.calendar_window,
+            calendar_horizon_changed=calendar_horizon_changed,
+        )
+        decision["ownershipEvidence"]["candidateManifestVerified"] = candidate.ownership_verified
+        decision["ownershipEvidence"]["publishedManifestVerified"] = (
+            baseline.ownership_verified if baseline is not None else False
+        )
+        decision["ownershipEvidence"]["sqlTripOwnershipWitness"] = (
+            previous.sql_ownership_witness if previous is not None else None
+        )
         if key in previous_skipped:
             decision["reason"] = "previously-unavailable-source-recovered"
         decisions[key] = decision
         blockers.extend(f"{key}:{reason}" for reason in decision["blockers"])
         rebuild.extend(f"{key}:{reason}" for reason in decision["fullRebuildReasons"])
+    if calendar_horizon_changed:
+        calendar_sources = [
+            value for value in decisions.values()
+            if value.get("proposedOperation") == Operation.CALENDAR_ONLY
+            and value.get("ownershipEvidence", {}).get("expectsSqlTripOwnership") is True
+        ]
+        if not calendar_sources:
+            rebuild.append("global-calendar-window-has-no-supported-calendar-operation")
     for key in sorted(removals - previous_skipped):
         if baseline and baseline.sources[key].operations is not None and Operation.REMOVE_SOURCE not in baseline.sources[key].operations:
             rebuild.append(f"{key}:removal-not-proven-by-bootstrap")
@@ -359,7 +783,40 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             else decision["work"]
         )
     return {"operation": operation, "sources": decisions, "skippedSources": skipped,
-            "blockers": blockers, "fullRebuildReasons": rebuild}
+            "calendarWindow": {
+                "status": calendar_status,
+                "published": ({"validFrom": baseline.calendar_window.start.isoformat(),
+                               "validThrough": baseline.calendar_window.end.isoformat()}
+                              if baseline and baseline.calendar_window else None),
+                "required": ({"validFrom": candidate.calendar_window.start.isoformat(),
+                              "validThrough": candidate.calendar_window.end.isoformat()}
+                             if candidate.calendar_window else None),
+                "changed": calendar_horizon_changed,
+            },
+            "blockers": sorted(set(blockers)), "fullRebuildReasons": sorted(set(rebuild))}
+
+
+def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
+    changed = [
+        key for key, decision in plan["sources"].items()
+        if "geometry" in decision.get("changedDependencyGroups", [])
+    ]
+    if not changed:
+        return
+    external = (geometry_report or {}).get("externalGeometry", {})
+    providers = external.get("providers", {})
+    for source_id in changed:
+        provider_id = "vbb" if source_id == "vbb" else None
+        if provider_id is None:
+            plan["blockers"].append(f"{source_id}:geometry-compatibility-not-bound-to-external-index")
+            plan["sources"][source_id]["geometryCompatibility"] = "UNVERIFIED"
+            continue
+        result = providers.get(provider_id, {})
+        if result.get("status") == "COMPATIBLE" and external.get("mountReuseAllowed") is True:
+            plan["sources"][source_id]["geometryCompatibility"] = "COMPATIBLE"
+        else:
+            plan["blockers"].append(f"{source_id}:external-geometry-compatibility-unverified")
+            plan["sources"][source_id]["geometryCompatibility"] = result.get("status", "UNVERIFIED")
 
 
 def disk_plan(plan: dict, estimates: dict, active_database: int, available: int, minimum_gib: int) -> dict:
@@ -437,6 +894,7 @@ def main() -> int:
             geometry_report = {"externalGeometry": planner_evidence(
                 read_object(args.external_geometry_contract), candidate,
             )}
+        apply_geometry_evidence(plan, geometry_report or None)
         database = release / "departures.sqlite"
         if database.is_symlink() or not database.is_file() or database.stat().st_size == 0:
             raise ValueError("active release has no local unified database")

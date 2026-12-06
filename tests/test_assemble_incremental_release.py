@@ -15,7 +15,7 @@ class AssemblyTests(unittest.TestCase):
         f = fixtures.UnifiedSQLiteTests("test_noop_and_preserved_stale")
         self.addCleanup(f.doCleanups)
         f.setUp()
-        f.set_feed("germany", 5, "updated")
+        f.set_feed("cta-chicago", 5, "updated")
         f.write_inputs()
         payload = json.loads(f.input.read_text())
         payload["diskEstimates"]["artifactsBytes"] = 1048576

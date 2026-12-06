@@ -312,7 +312,7 @@ class DetachedIntegrationTests(unittest.TestCase):
         f = fixture(self)
         path = f.root / "broken.zip"
         path.write_bytes(b"invalid ZIP with a pinned checksum")
-        f.sources["germany"].update(path=path.name, sha256=fixtures.content(path))
+        f.sources["cta-chicago"].update(path=path.name, sha256=fixtures.content(path))
         f.write_inputs()
         with self.assertRaisesRegex(stage.BuildBlocked, "worker failed"):
             f.build()
@@ -362,7 +362,7 @@ worker.wait()
         self.assertEqual(partial.stat().st_size, size)
         self.assertFalse((orphan / stage.RECEIPT).exists())
         self.assertFalse(f.output.exists())
-        f.set_feed("germany", 8, "fresh-after-kill")
+        f.set_feed("cta-chicago", 8, "fresh-after-kill")
         f.write_inputs()
         self.assertEqual(f.build()["status"], "DETACHED_READY")
         self.assertEqual(partial.stat().st_size, size)

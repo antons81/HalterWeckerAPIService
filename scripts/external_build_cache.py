@@ -744,9 +744,19 @@ def _symbol_dependency_payload(
         included[name] = node
         for child in ast.walk(node):
             if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
-                if child.func.id in {"eval", "exec", "__import__", "getattr"}:
+                if child.func.id in {
+                    "eval", "exec", "__import__", "getattr", "globals", "locals",
+                    "vars", "setattr", "delattr", "import_module",
+                }:
                     raise CacheKeyUnavailable(
                         f"dynamic generator dependency is unsupported: {child.func.id}"
+                    )
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
+                if child.func.attr in {
+                    "import_module", "getattr", "setattr", "delattr",
+                }:
+                    raise CacheKeyUnavailable(
+                        f"dynamic generator dependency is unsupported: {child.func.attr}"
                     )
             if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
                 if child.id in symbols and child.id not in included:
@@ -824,25 +834,34 @@ def _generator_fingerprint(
 ) -> str:
     external_gtfs = repository_root / "scripts/external_gtfs.py"
     payload: dict[str, object] = {
-        "fingerprintContract": "external-generator-dependency-ast-v1",
+        "fingerprintContract": "external-generator-dependency-ast-v2",
         "externalGTFS": _symbol_dependency_payload(external_gtfs, entrypoints),
         "buildStopPackageSymbols": _symbol_dependency_payload(
             repository_root / "scripts/build_stop_packages.py",
             (
                 "build_lines_by_stop_id_noncanonical",
                 "distance_meters",
+                "iter_table",
+                "load_cities",
                 "load_gtfs_archive",
+                "load_table",
                 "line_names",
                 "normalized",
+                "write_stop_package",
             ),
         ),
         "supportingFilesSHA256": _file_fingerprint(
             repository_root,
             (
+                "scripts/dynamic_resource_resolver.py",
                 "scripts/external_staging.py",
                 "scripts/gtfs_csv.py",
                 "scripts/gtfs_stop_metadata.py",
                 "scripts/gtfs_agency.py",
+                "scripts/gtfs_source_cache.py",
+                "scripts/kyiv_open_data.py",
+                "scripts/normalized_provider_artifact.py",
+                "scripts/provider_artifact_capabilities.py",
             ),
         ),
     }

@@ -71,6 +71,7 @@ class VerifiedUpstreamTests(unittest.TestCase):
         first = self.verify(entry)
         prior = Manifest.parse(evidence({"germany": first | {
             "publishedWindow": first["coverage"], "operations": ["REUSE", "SCOPED_UPDATE"],
+            "sqlOwnershipWitness": True,
         }}), baseline=True)
         for status, decision in ((304, "HTTP 304"), (200, "checksum")):
             with self.subTest(status=status):
@@ -292,6 +293,9 @@ class VerifiedUpstreamTests(unittest.TestCase):
         self.assertEqual(len(manifest.sources), 113)
         payload = json.loads(output.read_text())
         self.assertEqual(payload["semanticFingerprintSchemaVersion"], 1)
+        self.assertEqual(payload["requiredCalendarWindow"], {
+            "validFrom": "2026-12-03", "validThrough": "2026-12-04",
+        })
         for source_id, record in payload["sources"].items():
             with self.subTest(source_id=source_id):
                 self.assertEqual(record["semanticFingerprints"]["schemaVersion"], 1)

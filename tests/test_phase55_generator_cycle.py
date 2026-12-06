@@ -149,6 +149,8 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
             connection.executemany("INSERT INTO metadata VALUES(?,?)", [
                 ("releaseID", release.name), ("stopDataReleaseID", release.name),
                 ("stopDataManifestVersion", "fixture"),
+                ("validFrom", "2026-11-29"), ("validThrough", "2026-11-30"),
+                ("timezone", "Europe/Berlin"),
             ])
         checkpoint = dict(release_id=release.name, build_fingerprint="fixture")
         release_state.write_state(release, completed_stage="candidate-validation", **checkpoint)

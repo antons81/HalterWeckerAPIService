@@ -85,6 +85,10 @@ class ReuseTests(unittest.TestCase):
         previous = {
             name: {**value, "publishedWindow": value["requiredWindow"]} for name, value in raw_sources.items()
         }
+        for value in previous.values():
+            value["operations"] = ["REUSE", "CALENDAR_ONLY", "SCOPED_UPDATE"]
+            value["expectsSqlTripOwnership"] = True
+            value["sqlOwnershipWitness"] = True
         (self.release / "release-metadata.json").write_text(json.dumps({
             "releaseID": self.release.name,
             "sourceArtifacts": {name: {"sha256": value["sha256"]} for name, value in raw_sources.items()},

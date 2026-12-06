@@ -16,9 +16,11 @@ from scripts.incremental_build_planner import (
     GIB,
     Manifest,
     Operation,
+    apply_geometry_evidence,
     build_plan,
     disk_plan,
 )
+from scripts.artifact_provenance import canonical_content_provenance
 
 
 def sha(value):
@@ -30,7 +32,7 @@ def window(first="2026-11-30", last="2026-12-14"):
 
 
 def source(raw="first", *, baseline=False, **options):
-    return {
+    payload = {
         "sha256": sha(raw),
         "status": "verified",
         "etag": '"test-etag"',
@@ -38,8 +40,60 @@ def source(raw="first", *, baseline=False, **options):
         "dependencies": {key: sha(key) for key in DEPENDENCIES},
         "publishedWindow" if baseline else "requiredWindow": window(),
         "coverage": window(last="2026-12-31"),
-        **options,
     }
+    if baseline:
+        payload["operations"] = ["REUSE", "CALENDAR_ONLY"]
+    payload.update(options)
+    return payload
+
+
+def semantic_payload(source_payload, *, content="member-bytes", changes=None, status="verified",
+                     unsupported=None, schema=1):
+    def fingerprint(value):
+        return hashlib.sha256(json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+
+    provider_dependencies, _ = canonical_content_provenance(
+        source_payload["dependencies"], identity="semantic-provider-dependencies",
+    )
+    domains = {name: sha(f"{name}-same") for name in (
+        "structure", "schedule", "calendar", "geometry", "metadata", "providerSpecific",
+    )}
+    domains.update(changes or {})
+    member_raw = sha(content)
+    member_size = len(content.encode("utf-8"))
+    groups = {
+        name: fingerprint([{"name": "feed.txt", "sha256": value}])
+        for name, value in domains.items()
+    }
+    return {
+        "schemaVersion": schema,
+        "status": status,
+        "rawZipSHA256": source_payload.get("sha256"),
+        "contentFingerprint": fingerprint([{
+            "name": "feed.txt", "size": member_size, "rawSHA256": member_raw,
+        }]),
+        "memberSetFingerprint": fingerprint(["feed.txt"]),
+        "rawArchiveFingerprint": source_payload.get("sha256"),
+        "providerDependenciesFingerprint": provider_dependencies,
+        "components": {},
+        "unsupportedDependencies": unsupported if unsupported is not None else [],
+        "files": [{
+            "name": "feed.txt", "rawSHA256": member_raw, "size": member_size,
+            "domainFingerprints": domains,
+        }],
+        **{f"{name}Fingerprint": value for name, value in groups.items()},
+    }
+
+
+def with_semantics(value, *, content="member-bytes", changes=None, status="verified",
+                   unsupported=None, schema=1):
+    value["semanticFingerprints"] = semantic_payload(
+        value, content=content, changes=changes, status=status,
+        unsupported=unsupported, schema=schema,
+    )
+    return value
 
 
 def evidence(sources, **options):
@@ -79,16 +133,185 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(result["blockers"], ["vienna:verified-archive-unavailable"])
 
     def test_checksum_change_with_same_validators_updates(self):
-        result = self.plan({"vienna": source("changed", httpStatus=200)})
+        previous = {"vienna": source(baseline=True, operations=["REUSE", "SCOPED_UPDATE"])}
+        result = self.plan({"vienna": source("changed", httpStatus=200)}, previous)
         self.assertEqual(result["sources"]["vienna"]["operation"], Operation.SCOPED_UPDATE)
         self.assertEqual(result["operation"], Operation.SCOPED_UPDATE)
+
+    def test_semantic_delta_drives_proposed_operation_without_expanding_capabilities(self):
+        cases = (
+            ("ZIP_REPACK_ONLY", {"content": "same-members"}, Operation.REUSE, True),
+            ("SEMANTICALLY_UNCHANGED", {"content": "reordered-rows"}, Operation.REUSE, True),
+            ("METADATA_ONLY", {"changes": {"metadata": sha("metadata-new")}}, Operation.SCOPED_UPDATE, True),
+            ("CALENDAR_ONLY", {"changes": {"calendar": sha("calendar-new")}}, Operation.CALENDAR_ONLY, True),
+            ("SCHEDULE_CHANGED", {"changes": {"schedule": sha("schedule-new")}}, Operation.SCOPED_UPDATE, True),
+            ("STRUCTURE_CHANGED", {"changes": {"structure": sha("structure-new")}}, Operation.SCOPED_UPDATE, True),
+            ("UNVERIFIED", {"changes": {"providerSpecific": sha("provider-specific-new")}},
+             Operation.SCOPED_UPDATE, False),
+        )
+        for classification, changes, proposed, scoped_allowed in cases:
+            with self.subTest(classification=classification):
+                capabilities = ["REUSE", "CALENDAR_ONLY"]
+                if scoped_allowed:
+                    capabilities.append("SCOPED_UPDATE")
+                previous_source = with_semantics(
+                    source("published", baseline=True, operations=capabilities), content="same-members",
+                )
+                current_source = with_semantics(
+                    source("candidate", httpStatus=200), **changes,
+                )
+                plan = self.plan({"vienna": current_source}, {"vienna": previous_source})
+                decision = plan["sources"]["vienna"]
+                self.assertEqual(decision["semanticClassification"], classification)
+                self.assertEqual(decision["proposedOperation"], proposed)
+                self.assertEqual(decision["permittedOperation"], proposed if scoped_allowed else Operation.FULL_REBUILD)
+                self.assertIn("rawSHAChanged", decision)
+                self.assertIn("calendarCoverage", decision)
+                self.assertIn("ownershipEvidence", decision)
+                self.assertIn("artifactDependencyEvidence", decision)
+                self.assertIn("geometryCompatibility", decision)
+
+    def test_semantic_geometry_is_independent_of_departures_but_blocks_readiness_without_proof(self):
+        capabilities = ["REUSE", "CALENDAR_ONLY"]
+        previous_source = with_semantics(source("published", baseline=True, operations=capabilities))
+        current_source = with_semantics(
+            source("candidate"), changes={"geometry": sha("geometry-new")},
+        )
+        plan = self.plan({"vienna": current_source}, {"vienna": previous_source})
+        decision = plan["sources"]["vienna"]
+        self.assertEqual(decision["proposedOperation"], Operation.REUSE)
+        self.assertEqual(decision["permittedOperation"], Operation.REUSE)
+        self.assertEqual(plan["operation"], Operation.NOOP)
+        apply_geometry_evidence(plan, None)
+        self.assertIn("vienna:geometry-compatibility-not-bound-to-external-index", plan["blockers"])
+
+        previous_vbb = with_semantics(source("vbb-old", baseline=True, operations=["REUSE", "CALENDAR_ONLY"]))
+        current_vbb = with_semantics(
+            source("vbb-new"), changes={"geometry": sha("vbb-shape-change")},
+        )
+        vbb_plan = self.plan({"vbb": current_vbb}, {"vbb": previous_vbb})
+        compatible = {"externalGeometry": {
+            "mountReuseAllowed": True,
+            "providers": {"vbb": {"status": "COMPATIBLE"}},
+        }}
+        apply_geometry_evidence(vbb_plan, compatible)
+        self.assertEqual(vbb_plan["sources"]["vbb"]["geometryCompatibility"], "COMPATIBLE")
+        self.assertFalse(vbb_plan["blockers"])
+
+        incompatible = {"externalGeometry": {
+            "mountReuseAllowed": False,
+            "providers": {"vbb": {"status": "INCOMPATIBLE"}},
+        }}
+        vbb_plan = self.plan({"vbb": current_vbb}, {"vbb": previous_vbb})
+        apply_geometry_evidence(vbb_plan, incompatible)
+        self.assertIn("vbb:external-geometry-compatibility-unverified", vbb_plan["blockers"])
+
+    def test_legacy_baseline_requires_exact_raw_match_or_proven_scoped_capability(self):
+        previous = source("published", baseline=True, semanticFingerprints=None,
+                          operations=["REUSE"])
+        exact = self.plan({"vienna": source("published")}, {"vienna": previous})
+        self.assertEqual(exact["operation"], Operation.NOOP)
+        self.assertEqual(exact["sources"]["vienna"]["semanticClassification"], "SEMANTICALLY_UNCHANGED")
+
+        changed = self.plan({"vienna": source("repacked")}, {"vienna": previous})
+        decision = changed["sources"]["vienna"]
+        self.assertEqual(decision["semanticClassification"], "UNVERIFIED")
+        self.assertEqual(decision["proposedOperation"], Operation.SCOPED_UPDATE)
+        self.assertEqual(decision["permittedOperation"], Operation.FULL_REBUILD)
+
+    def test_bad_semantic_evidence_and_schema_mismatch_never_allow_reuse(self):
+        previous = with_semantics(source("published", baseline=True, operations=["REUSE"]))
+        for current in (
+            with_semantics(source("candidate"), status="unverified", unsupported=[{"name": "x"}]),
+            with_semantics(source("candidate"), schema=999),
+        ):
+            plan = self.plan({"vienna": current}, {"vienna": previous})
+            decision = plan["sources"]["vienna"]
+            self.assertEqual(decision["semanticClassification"], "UNVERIFIED")
+            self.assertNotEqual(decision["permittedOperation"], Operation.REUSE)
+
+        tampered = with_semantics(source("tampered-current"))
+        tampered["semanticFingerprints"]["files"][0]["domainFingerprints"]["schedule"] = sha("forged")
+        old = with_semantics(source("old", baseline=True, operations=["REUSE", "SCOPED_UPDATE"]))
+        decision = self.plan({"vienna": tampered}, {"vienna": old})["sources"]["vienna"]
+        self.assertEqual(decision["semanticClassification"], "UNVERIFIED")
+        self.assertIn("semantic-domain-aggregate-mismatch", decision["semanticEvidence"]["currentEvidence"])
+
+    def test_global_calendar_window_change_updates_owned_sources(self):
+        old_window = window()
+        new_window = window(last="2026-12-15")
+        previous_source = source(
+            "published", baseline=True, operations=["REUSE", "CALENDAR_ONLY"],
+            sourceRole="external", expectsSqlTripOwnership=True, sqlOwnershipWitness=True,
+        )
+        current_source = source(
+            "published", sourceRole="external", expectsSqlTripOwnership=True,
+        )
+        baseline = Manifest.parse(evidence(
+            {"vienna": previous_source}, databaseWindow=old_window,
+        ), baseline=True)
+        candidate = Manifest.parse(evidence(
+            {"vienna": current_source}, requiredCalendarWindow=new_window,
+        ), baseline=False)
+        plan = build_plan(candidate, baseline, {"vienna"}, set())
+        self.assertEqual(plan["calendarWindow"]["status"], "changed")
+        self.assertEqual(plan["operation"], Operation.CALENDAR_ONLY)
+        self.assertEqual(plan["sources"]["vienna"]["proposedOperation"], Operation.CALENDAR_ONLY)
+        self.assertTrue(plan["sources"]["vienna"]["calendarCoverage"]["proven"])
+
+    def test_synthetic_54_changed_archive_matrix_keeps_proposals_separate_from_permissions(self):
+        categories = (
+            ("ZIP_REPACK_ONLY", 8, Operation.REUSE, True, {"content": "member-bytes"}),
+            ("SEMANTICALLY_UNCHANGED", 8, Operation.REUSE, True, {"content": "row-order-only"}),
+            ("METADATA_ONLY", 6, Operation.SCOPED_UPDATE, True,
+             {"changes": {"metadata": sha("new-metadata")}}),
+            ("CALENDAR_ONLY", 6, Operation.CALENDAR_ONLY, True,
+             {"changes": {"calendar": sha("new-calendar")}}),
+            ("SCHEDULE_CHANGED", 10, Operation.SCOPED_UPDATE, True,
+             {"changes": {"schedule": sha("new-schedule")}}),
+            ("STRUCTURE_CHANGED", 10, Operation.SCOPED_UPDATE, True,
+             {"changes": {"structure": sha("new-structure")}}),
+            ("UNVERIFIED", 6, Operation.SCOPED_UPDATE, False,
+             {"status": "unverified", "unsupported": [{"name": "unknown.txt"}]}),
+        )
+        baseline_sources, candidate_sources = {}, {}
+        expected = {}
+        index = 0
+        for classification, count, proposed, scoped_allowed, semantics in categories:
+            for _ in range(count):
+                provider_id = f"synthetic-{index:02d}"
+                index += 1
+                capabilities = ["REUSE", "CALENDAR_ONLY"]
+                if scoped_allowed:
+                    capabilities.append("SCOPED_UPDATE")
+                old = with_semantics(
+                    source(f"old-{provider_id}", baseline=True, operations=capabilities),
+                    content="member-bytes",
+                )
+                current = with_semantics(source(f"new-{provider_id}"), **semantics)
+                baseline_sources[provider_id] = old
+                candidate_sources[provider_id] = current
+                expected[provider_id] = (classification, proposed,
+                                         proposed if scoped_allowed else Operation.FULL_REBUILD)
+        self.assertEqual(index, 54)
+        baseline = Manifest.parse(evidence(baseline_sources), baseline=True)
+        candidate = Manifest.parse(evidence(candidate_sources), baseline=False)
+        plan = build_plan(candidate, baseline, set(baseline_sources), set())
+        self.assertEqual(len(plan["sources"]), 54)
+        for provider_id, (classification, proposed, permitted) in expected.items():
+            with self.subTest(provider=provider_id, classification=classification):
+                decision = plan["sources"][provider_id]
+                self.assertEqual(decision["semanticClassification"], classification)
+                self.assertEqual(decision["proposedOperation"], proposed)
+                self.assertEqual(decision["permittedOperation"], permitted)
 
     def test_bundle_without_materialized_zip_uses_verified_component_hashes(self):
         components = {
             "bus": source("bus"),
             "rail": source("rail"),
         }
-        previous = {"vienna": source(baseline=True, components=components)}
+        previous = {"vienna": source(baseline=True, components=components,
+                                      operations=["REUSE", "SCOPED_UPDATE"])}
         current = source(sha256=None, components=dict(reversed(list(components.items()))))
         self.assertEqual(self.plan({"vienna": current}, previous)["operation"], Operation.NOOP)
         current["components"]["bus"] = source("updated-bus")
@@ -109,7 +332,9 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(result["blockers"], ["vienna:required-calendar-coverage-unproven"])
 
     def test_preserved_archive_new_to_release_requires_scoped_import(self):
-        result = self.plan({"vienna": source("newer-than-active", status="preserved-stale", httpStatus=503)})
+        previous = {"vienna": source(baseline=True, operations=["REUSE", "SCOPED_UPDATE"])}
+        result = self.plan({"vienna": source("newer-than-active", status="preserved-stale", httpStatus=503)},
+                           previous)
         decision = result["sources"]["vienna"]
         self.assertEqual(decision["operation"], Operation.PRESERVED_STALE)
         self.assertEqual(decision["work"], Operation.SCOPED_UPDATE)
@@ -124,14 +349,35 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
 
     def test_dependencies_distinguish_temporal_scoped_and_global_work(self):
         expected = dict.fromkeys(DEPENDENCIES, Operation.SCOPED_UPDATE)
-        expected.update(calendar=Operation.CALENDAR_ONLY, ownership=Operation.FULL_REBUILD, namespace=Operation.FULL_REBUILD)
+        expected.update(calendar=Operation.CALENDAR_ONLY, shapes=Operation.REUSE,
+                        ownership=Operation.FULL_REBUILD, namespace=Operation.FULL_REBUILD)
         for key, operation in expected.items():
             with self.subTest(key=key):
                 current = source()
                 current["dependencies"][key] = sha("new")
-                result = self.plan({"vienna": current})
-                self.assertEqual(result["operation"], operation)
+                previous_source = source(baseline=True, operations=["REUSE", "SCOPED_UPDATE", "CALENDAR_ONLY"])
+                if key == "calendar":
+                    current = with_semantics(current)
+                    previous_source = with_semantics(previous_source)
+                previous = {"vienna": previous_source}
+                result = self.plan({"vienna": current}, previous)
+                self.assertEqual(result["operation"], Operation.NOOP if key == "shapes" else operation)
+                self.assertEqual(result["sources"]["vienna"]["work"], operation)
                 self.assertEqual(result["sources"]["vienna"]["changedDependencies"], [key])
+                if key == "shapes":
+                    apply_geometry_evidence(result, None)
+                    self.assertIn("vienna:geometry-compatibility-not-bound-to-external-index", result["blockers"])
+
+    def test_calendar_dependency_without_semantic_proof_cannot_use_calendar_only(self):
+        previous = source(baseline=True, operations=["REUSE", "CALENDAR_ONLY"])
+        current = source()
+        current["dependencies"]["calendar"] = sha("changed calendar dependency")
+        plan = self.plan({"vienna": current}, {"vienna": previous})
+        decision = plan["sources"]["vienna"]
+        self.assertEqual(decision["semanticClassification"], "UNVERIFIED")
+        self.assertEqual(decision["proposedOperation"], Operation.SCOPED_UPDATE)
+        self.assertEqual(decision["permittedOperation"], Operation.FULL_REBUILD)
+        self.assertEqual(plan["operation"], Operation.FULL_REBUILD)
 
     def test_incompatible_build_inputs_and_unverified_ownership_force_full(self):
         for field, value in (
@@ -151,7 +397,8 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(result["operation"], Operation.FULL_REBUILD)
 
     def test_removal_must_be_explicit_and_addition_requires_verified_input(self):
-        result = self.plan({"helsinki": source("new")}, removed={"vienna"})
+        previous = {"vienna": source(baseline=True, operations=["REUSE", "REMOVE_SOURCE"])}
+        result = self.plan({"helsinki": source("new")}, previous, removed={"vienna"})
         self.assertEqual(result["operation"], Operation.SCOPED_UPDATE)
         self.assertEqual(result["sources"]["helsinki"]["operation"], Operation.ADD_SOURCE)
         self.assertEqual(result["sources"]["vienna"]["operation"], Operation.REMOVE_SOURCE)
@@ -186,7 +433,7 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
             "vienna": source("changed"),
             "helsinki": source("hsl"),
         }, {
-            "vienna": source(baseline=True),
+            "vienna": source(baseline=True, operations=["REUSE", "SCOPED_UPDATE"]),
             "helsinki": source("hsl", baseline=True),
         })
         self.assertEqual(result["sources"]["vienna"]["work"], Operation.SCOPED_UPDATE)
