@@ -132,6 +132,11 @@ class BootstrapTests(unittest.TestCase):
         stop_data = f.release / "stop-data"
         stop_data.mkdir()
         (stop_data / "manifest.json").write_text(json.dumps(metadata | {"version": "fixture"}))
+        provenance = stop_data / "provenance"
+        provenance.mkdir()
+        (provenance / "input-artifacts.json").write_text(json.dumps({
+            "sources": {key: {"sha256": entry["sha256"]} for key, entry in f.sources.items()},
+        }))
         expected_stop_digest, expected_stop_size = directory_artifact_provenance(stop_data)
         runtime_manifest = stop_data / "manifest" / "transit-radar-cities.json"
         runtime_manifest.parent.mkdir()
@@ -160,6 +165,25 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotEqual(stop_data_artifact_provenance(stop_data)[0], expected_stop_digest)
         self.assertEqual(encoded["sources"]["vor"]["status"], "preserved-stale")
         self.assertEqual(encoded["sources"]["vor"]["semanticFingerprints"]["status"], "unverified")
+        for provider in ("cta-chicago", "stm-montreal"):
+            with self.subTest(provider=provider):
+                scoped = encoded["sources"][provider]["scopedOperationEvidence"]
+                self.assertTrue(scoped["implementationSupported"])
+                self.assertTrue(scoped["localEquivalenceVerified"])
+                self.assertTrue(scoped["productionEvidenceVerified"])
+                self.assertEqual(set(scoped["dependencyFingerprints"]),
+                                 {"config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar"})
+                self.assertEqual(scoped["generatorInputSHA256"], f.sources[provider]["sha256"])
+                self.assertEqual(scoped["stopDataSHA256"], encoded["artifactDigests"]["stop-data"]["sha256"])
+                self.assertIn("SCOPED_UPDATE", encoded["sources"][provider]["operations"])
+        self.assertFalse(encoded["sources"]["germany"]["scopedOperationEvidence"]["implementationSupported"])
+        self.assertFalse(encoded["sources"]["germany"]["scopedOperationEvidence"]["supported"])
+        self.assertIn(
+            "incremental-provider-artifact-family-not-integrated",
+            encoded["sources"]["germany"]["scopedOperationEvidence"]["blockers"],
+        )
+        self.assertNotIn("SCOPED_UPDATE", encoded["sources"]["germany"]["operations"])
+        self.assertNotIn("CALENDAR_ONLY", encoded["sources"]["germany"]["operations"])
         self.assertFalse(encoded["sources"]["kyiv:supplemental-stop-catalog"]["sqlOwnershipWitness"])
         _, inventory, baseline = load_baseline(f.release)
         for item in encoded["sources"].values():

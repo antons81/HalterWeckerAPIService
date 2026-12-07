@@ -234,10 +234,46 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
 def source_matrix(repository: Path):
     from scripts.bootstrap_incremental_baseline import source_role
     from scripts.incremental_build_planner import DEPENDENCIES
+    from scripts.incremental_unified_sqlite import source_registry
+    from scripts.scoped_provider_operations import classify_sql_adapter, configured_family, generator_family
     from scripts.verified_upstream_manifest import configured_inputs
 
+    registry = source_registry(repository)
     for key, config in sorted(configured_inputs(repository).items()):
         role, sql = source_role(key, config)
+        adapter = registry.get(key, {"kind": "unclassified"})
+        scoped = classify_sql_adapter(adapter, role)
+        source_config = adapter.get("source", {}) if isinstance(adapter.get("source"), dict) else {}
+        availability = source_config.get("classification", "generator-specific or unspecified")
+        if adapter.get("kind") == "external":
+            namespace = (
+                f"identifierPrefix={adapter.get('identifierPrefix') or 'unset'}; "
+                f"stopPrefix={adapter.get('stopPrefix') or 'preserved-or-unset'}"
+            )
+        elif adapter.get("kind") == "austria":
+            namespace = (
+                f"identifierPrefix={adapter.get('identifierPrefix') or 'unset'}; "
+                f"stopIDs={'preserved' if adapter.get('preserveStopIDs') else adapter.get('stopPrefix') or 'unset'}"
+            )
+        elif adapter.get("kind") == "germany":
+            namespace = "canonical Germany importer IDs and stop matching"
+        else:
+            namespace = f"generator-owned namespace for {role}"
+        shared = []
+        if adapter.get("mergeGroup"):
+            shared.append(f"mergeGroup={adapter['mergeGroup']}")
+        if adapter.get("agencyID"):
+            shared.append(f"agencyFilter={adapter['agencyID']}")
+        if adapter.get("components"):
+            shared.append("components=" + ",".join(str(item) for item in adapter["components"]))
+        if source_config.get("supplementalStopCatalog"):
+            shared.append("supplemental-stop-catalog")
+        if source_config.get("buildRadarTopology"):
+            shared.append("radar-topology")
+        if scoped["sqliteImporterSupported"]:
+            shared.append("provider row ownership; affected city/canonical-stop derivatives are rebuilt")
+        if not shared:
+            shared.append("no provider-specific shared dependency declared")
         if key == "kyiv:supplemental-stop-catalog":
             calendar, reuse = "none", "sealed static output and unchanged inputs"
         elif key == "netherlands":
@@ -252,11 +288,36 @@ def source_matrix(repository: Path):
             calendar, reuse = "published window and verified upstream coverage", "requires published operation evidence"
         yield {
             "sourceID": key, "role": role, "sqlOwnership": sql,
+            "availabilityPolicy": availability,
+            "importerFamily": configured_family(config, role, adapter),
+            "generatorFamily": generator_family(role),
+            "sqliteImporter": "implemented" if scoped["sqliteImporterSupported"] else "not-applicable",
+            "namespace": namespace,
+            "ownershipRequirement": (
+                "provider_entities plus trip/route/stop/calendar dependency closure"
+                if sql else "generator input receipt and sealed output artifact fingerprints"
+            ),
+            "sharedDependencies": "; ".join(shared),
+            "scopedImplementation": "supported" if scoped["implementationSupported"] else "unsupported",
+            "localEquivalence": (
+                "family-fixture-verified; not provider-specific"
+                if scoped["localEquivalenceVerified"] and scoped["implementationSupported"] else "unverified"
+            ),
+            "productionEvidence": (
+                "unverified; published baseline proof required"
+                if scoped["implementationSupported"] else "not-applicable-until-adapter-is-supported"
+            ),
             "inputDependencies": "|".join(DEPENDENCIES),
             "outputArtifacts": "|".join(OUTPUTS.get(key, ("stop-data", "departures.sqlite") if sql else ("stop-data",))),
             "calendar": calendar, "reuse": reuse,
-            "calendarOnly": "requires published operation evidence" if sql else "not enabled by this proof",
-            "scopedUpdate": "existing scoped adapter only" if key in {"cta-chicago", "stm-montreal"} else "not enabled",
+            "calendarOnly": (
+                "requires published operation evidence" if scoped["implementationSupported"]
+                else "not enabled until the end-to-end provider artifact adapter is integrated"
+            ),
+            "scopedUpdate": (
+                "SCOPED_UPDATE only when ownership, calendar, receipt and sealed outputs pass"
+                if scoped["implementationSupported"] else "; ".join(scoped["reasons"])
+            ),
         }
 
 

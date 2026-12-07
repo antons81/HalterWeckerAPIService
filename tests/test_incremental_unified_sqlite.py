@@ -28,6 +28,7 @@ from scripts.build_german_departure_index import (
 )
 from scripts.incremental_build_planner import GIB
 from scripts.static_departures_ownership import register_city_mode, register_city_stops, rebuild_city_departure_modes, rebuild_city_stops
+from scripts.scoped_provider_operations import classify_sql_adapter
 from services.gtfs_board_window import departure_instant
 from tests.test_incremental_build_planner import evidence, sha, source, window
 
@@ -101,10 +102,14 @@ class UnifiedSQLiteTests(unittest.TestCase):
         sources = sources or self.sources
         published = {}
         for name, entry in sources.items():
-            capabilities = ["REUSE", "CALENDAR_ONLY"]
-            ownership = name in {"cta-chicago", "stm-montreal"}
-            if ownership:
-                capabilities.append("SCOPED_UPDATE")
+            capabilities = ["REUSE"]
+            adapter = stage.source_registry(stage.REPO).get(name, {})
+            from scripts.bootstrap_incremental_baseline import source_role
+
+            role, ownership = source_role(name, adapter)
+            scope = classify_sql_adapter(adapter, role)
+            if scope["implementationSupported"]:
+                capabilities.extend(("CALENDAR_ONLY", "SCOPED_UPDATE"))
             published[name] = entry | {
                 "publishedWindow": entry["requiredWindow"],
                 "operations": capabilities,
@@ -203,18 +208,120 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.assertEqual(current.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertIsNone(current.execute("PRAGMA foreign_key_check").fetchone())
 
-    def test_calendar_only_keeps_structure_and_previous_service_date(self):
+    def test_generic_isolated_external_family_matches_full_build(self):
+        provider = "poland-poznan"
+        adapter = self.registry[provider]
+        PROVIDERS[provider] = [city["id"] for city in stage.load_external_cities(adapter["source"], stage.REPO)]
+        self.addCleanup(PROVIDERS.pop, provider)
+        self.set_feed(provider, 4, "family-representative")
+        self.db.unlink()
+        self.make_full(self.db, self.sources)
+        self.save_baseline()
+        self.baseline_sha = content(self.db)
+        self.set_feed(provider, 7, "family-updated")
+        self.write_inputs()
+
+        report = self.build()
+        self.assertEqual(report["plan"]["sources"][provider]["operation"], "SCOPED_UPDATE")
+        full = self.root / "family-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+            self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_austrian_sql_importer_is_not_advertised_as_end_to_end_scoped(self):
+        for provider in ("vor", "ooevv"):
+            with self.subTest(provider=provider):
+                self.args.output = self.root / f"{provider}-candidate"
+                if provider == "ooevv":
+                    PROVIDERS[provider] = self.registry[provider]["cityIDs"]
+                    self.addCleanup(PROVIDERS.pop, provider)
+                    self.set_feed(provider, 3, "austrian-prefixed-baseline")
+                    self.db.unlink()
+                    self.make_full(self.db, self.sources)
+                    self.save_baseline()
+                    self.baseline_sha = content(self.db)
+                self.set_feed(provider, 4, f"austrian-family-{provider}")
+                self.write_inputs()
+                with self.assertRaisesRegex(stage.BuildBlocked, "full rebuild required"):
+                    stage.execute(self.args)
+                self.assert_discarded()
+                self.args.output = self.root / "candidate"
+
+    def test_austrian_calendar_window_change_requires_full_build(self):
         self.sources["vor"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
         self.write_inputs()
-        self.sources["vor"]["path"] = "not-needed.zip"
+        with self.assertRaisesRegex(stage.BuildBlocked, "full rebuild required"):
+            stage.execute(self.args)
+        self.assert_discarded()
+
+    def test_optional_pila_recovery_uses_add_source_and_matches_full_build(self):
+        provider = "poland-pila"
+        adapter = self.registry[provider]
+        PROVIDERS[provider] = [city["id"] for city in stage.load_external_cities(adapter["source"], stage.REPO)]
+        self.addCleanup(PROVIDERS.pop, provider)
+        skipped = {provider: {"status": "skipped-unavailable", "classification": "optional",
+                              "sourceRole": "external", "reason": "no usable cache"}}
+        metadata = json.loads((self.release / "release-metadata.json").read_text())
+        metadata["skippedSources"] = skipped
+        metadata["incrementalBuild"]["skippedSources"] = skipped
+        (self.release / "release-metadata.json").write_text(json.dumps(metadata))
+        self.baseline_sha = content(self.db)
+
+        self.set_feed(provider, 3, "optional-source-returned")
+        self.write_inputs(skippedSources={})
+        report = self.build()
+        self.assertEqual(report["plan"]["sources"][provider]["operation"], "ADD_SOURCE")
+        full = self.root / "pila-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as restored, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(restored.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+
+    def test_calendar_window_can_contain_days_without_departures(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE calendar SET saturday=0,sunday=0 WHERE service_id='cta-chicago:svc'")
+            stage.update_window(db, "cta-chicago", window("2026-12-04", "2026-12-07"))
+            dates = {row[0] for row in db.execute(
+                "SELECT service_date FROM active_services WHERE service_id='cta-chicago:svc'"
+            )}
+            self.assertIn("20261204", dates)
+            self.assertNotIn("20261206", dates)
+            self.assertIn("20261207", dates)
+
+    def test_optional_source_removal_is_not_enabled_by_importer_family(self):
+        baseline = json.loads(self.input.read_text())
+        baseline["sources"].pop("cta-chicago")
+        baseline["removedSources"] = ["cta-chicago"]
+        baseline["ownershipVerified"] = True
+        self.input.write_text(json.dumps(baseline))
+        with self.assertRaisesRegex(stage.BuildBlocked, "removal-not-proven-by-bootstrap"):
+            stage.execute(self.args)
+        self.assert_discarded()
+
+    def test_calendar_only_keeps_structure_and_previous_service_date(self):
+        provider = "cta-chicago"
+        self.sources[provider]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+        self.write_inputs()
+        self.sources[provider]["path"] = "not-needed.zip"
         self.write_inputs()
         report = self.build()
         self.assertEqual(report["plan"]["operation"], "CALENDAR_ONLY")
         self.assertEqual(report["metrics"]["rows"]["inserted_stop_times"], 0)
         with closing(stage.open_readonly(self.output / stage.DATABASE)) as db:
             self.assertEqual(db.execute("SELECT MIN(service_date),MAX(service_date) FROM active_services "
-                                        "WHERE service_id='vor:svc'").fetchone(), ("20261130", "20261216"))
-            self.assertEqual(db.execute("SELECT departure_seconds FROM stop_times WHERE trip_id='vor:t0' "
+                                        "WHERE service_id='cta-chicago:svc'").fetchone(), ("20261129", "20261216"))
+            self.assertEqual(db.execute("SELECT departure_seconds FROM stop_times WHERE trip_id='cta-chicago:t0' "
                                         "ORDER BY departure_seconds").fetchone(), (87000,))
         # API conversion across Vienna's fall DST boundary with GTFS 24:00+.
         value = departure_instant("2026-10-25", "24:10:00", "Europe/Vienna")
@@ -247,7 +354,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.assertEqual(result["plan"]["sources"]["cta-chicago"]["operation"], "ADD_SOURCE")
         self.assertEqual(result["metrics"]["rows"]["inserted_stop_times"], 4)
 
-    def test_compound_and_agency_filtered_additions_use_pinned_inputs(self):
+    def test_compound_and_agency_filtered_additions_block_without_artifact_adapters(self):
         for provider in ("mta-ny-nyct-bus", "mbta-boston"):
             adapter = self.registry[provider]
             PROVIDERS[provider] = [
@@ -259,9 +366,9 @@ class UnifiedSQLiteTests(unittest.TestCase):
         component = {"path": compound["path"], "sha256": compound["sha256"], "status": "verified"}
         compound["components"] = {key: component for key in self.registry["mta-ny-nyct-bus"]["components"]}
         self.write_inputs()
-        result = self.build()
-        self.assertEqual(result["metrics"]["rows"]["inserted_stop_times"], 12)
-        self.assertEqual({file.name for file in self.output.iterdir()}, {stage.DATABASE, stage.RECEIPT})
+        with self.assertRaisesRegex(stage.BuildBlocked, "unsupported incremental importer family"):
+            stage.execute(self.args)
+        self.assert_discarded()
 
     def test_bad_input_and_guard_rejection_clean_up(self):
         self.set_feed("cta-chicago", 3, "orphan", missing_stop=True)

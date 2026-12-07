@@ -288,6 +288,9 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
 
 
 def make_evidence(release, repository, metadata):
+    from scripts.artifact_reuse_evidence import generator_receipt
+    from scripts.scoped_provider_operations import ownership_evidence, scoped_operation_evidence
+
     raw = accepted_records(release)
     provenance = dict(metadata.get("sourceArtifacts", {}))
     for key, value in metadata.get("inputProvenance", {}).items():
@@ -324,10 +327,16 @@ def make_evidence(release, repository, metadata):
                 raise ValueError(f"accepted digest differs from release provenance for {key}")
             config = registry.get(key, {})
             role, expects_sql_trips = source_role(key, config)
-            owned = bool(ownership and connection.execute(
+            has_trip_rows = bool(ownership and connection.execute(
                 "SELECT 1 FROM provider_entities WHERE provider_id=? AND entity_type='trips' LIMIT 1",
                 (key,),
             ).fetchone())
+            ownership_result = (
+                ownership_evidence(connection, key)
+                if has_trip_rows else {"verified": False, "reasons": ["provider-trip-ownership-missing"],
+                                       "entityCounts": {}, "cities": []}
+            )
+            owned = bool(ownership_result.get("verified"))
             dates = witness_dates(connection, key) if owned else []
             window = published_window(connection, key, state, dates)
             components = {}
@@ -340,8 +349,40 @@ def make_evidence(release, repository, metadata):
             dependencies = source_dependencies(
                 config, repository, generator_hashes, importer_hashes, schema_hash, source_id=key,
             )
-            scope = bool(owned and window and key in {"cta-chicago", "stm-montreal"}
-                         and not config.get("mergeGroup") and not config.get("agencyID"))
+            receipt = generator_receipt(release, key)
+            scope_evidence = scoped_operation_evidence(
+                connection,
+                key,
+                config,
+                role,
+                published_window=window,
+                generator_input_sha256=receipt.get("sha256"),
+                accepted_input_sha256=entry["sha256"],
+                stop_data_sealed="stop-data" in assets,
+                dependency_fingerprints=dependencies,
+                stop_data_sha256=assets.get("stop-data", {}).get("sha256"),
+            ) if has_trip_rows else {
+                "schemaVersion": 1,
+                "importerFamily": config.get("kind", "unclassified"),
+                "implementationSupported": False,
+                "localEquivalenceVerified": False,
+                "productionEvidenceVerified": False,
+                "supported": False,
+                "ownership": ownership_result,
+                "calendarWindowVerified": window is not None,
+                "generatorInputSHA256": receipt.get("sha256"),
+                "acceptedInputSHA256": entry["sha256"],
+                "dependencyFingerprints": dependencies,
+                "stopDataSealed": "stop-data" in assets,
+                "stopDataSHA256": assets.get("stop-data", {}).get("sha256"),
+                "blockers": ["provider-trip-ownership-missing"],
+            }
+            scope = bool(scope_evidence["supported"])
+            calendar_output_verified = bool(
+                expects_sql_trips and scope_evidence["supported"] and owned and window
+                and receipt.get("sha256") == entry["sha256"]
+                and "stop-data" in assets
+            )
             limitations = []
             if not owned:
                 limitations.append(
@@ -351,7 +392,9 @@ def make_evidence(release, repository, metadata):
             elif not window:
                 limitations.append("no-contiguous-published-calendar-witness")
             if not scope:
-                limitations.append("scoped-release-artifacts-unproven")
+                limitations.extend(scope_evidence["blockers"])
+            if expects_sql_trips and not calendar_output_verified:
+                limitations.append("calendar-only-output-dependency-unverified")
             raw_input = entry | observed
             semantic_evidence = source_semantic_evidence(
                 key, {"sha256": entry["sha256"]} | observed,
@@ -368,14 +411,22 @@ def make_evidence(release, repository, metadata):
                 "sqlOwnershipWitness": owned,
                 "sourceRole": role,
                 "expectsSqlTripOwnership": expects_sql_trips,
+                "scopedOperationEvidence": scope_evidence,
+                "calendarOnlyEvidence": {
+                    "supported": calendar_output_verified,
+                    "generatorInputSHA256": receipt.get("sha256"),
+                    "acceptedInputSHA256": entry["sha256"],
+                    "publishedWindow": window,
+                    "stopDataSHA256": assets.get("stop-data", {}).get("sha256"),
+                },
                 "operations": (
-                    ["REUSE", "CALENDAR_ONLY"] + (["SCOPED_UPDATE"] if scope else [])
-                    if window else ["REUSE"] if key == "kyiv:supplemental-stop-catalog" else []
-                ),
+                    ["REUSE"] if (expects_sql_trips and window) or key == "kyiv:supplemental-stop-catalog" else []
+                ) + (["CALENDAR_ONLY"] if calendar_output_verified else [])
+                + (["SCOPED_UPDATE"] if scope else []),
                 "limitations": limitations,
             }
 
-    from scripts.artifact_reuse_evidence import OUTPUTS, generator_receipt
+    from scripts.artifact_reuse_evidence import OUTPUTS
 
     for source_id in OUTPUTS.keys() & sources.keys():
         entry = sources[source_id]
@@ -384,6 +435,13 @@ def make_evidence(release, repository, metadata):
             "seal": "stop-data",
             "generatorInputSHA256": receipt.get("sha256"),
         }
+    for source_id, entry in sources.items():
+        if entry.get("expectsSqlTripOwnership"):
+            entry["publishedOutputEvidence"] = {
+                "seal": "stop-data",
+                "generatorInputSHA256": generator_receipt(release, source_id).get("sha256"),
+                "scopedCapability": entry["scopedOperationEvidence"]["supported"],
+            }
         if source_id == "kyiv-systems":
             from scripts.kyiv_open_data import recurring_schedule_fingerprint, validate_kyiv_systems_artifact
 

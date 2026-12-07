@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -123,7 +124,7 @@ class CanonicalEquivalenceTests(unittest.TestCase):
         with patch.object(sys, "argv", args), patch.object(full_import, "service_window", return_value=freeze_dates()):
             full_import.main()
 
-    def test_canonical_builder_and_same_candidate_on_both_exact_apis(self):
+    def test_germany_family_requires_full_build_and_full_builder_outputs_match_apis(self):
         f = fixture(self)
         f.sources = {"germany": f.sources["germany"]}
         packages = f.root / "stop-data"
@@ -140,18 +141,22 @@ class CanonicalEquivalenceTests(unittest.TestCase):
         source["sha256"] = fixtures.content(archive)
         f.write_inputs()
         f.args.output = f.root / "fixture-comparison"
-        result = f.build()
-        self.assertEqual(result["status"], "DETACHED_READY")
+        with self.assertRaisesRegex(stage.BuildBlocked, "full rebuild required"):
+            stage.execute(f.args)
+        self.assertFalse(f.args.output.exists())
+        self.assertEqual(fixtures.content(f.db), f.baseline_sha)
+        self.assertEqual(f.pointer.readlink(), Path("releases/baseline"))
         canonical = f.root / "canonical" / stage.DATABASE
         self.canonical(f, canonical, packages)
-        incremental = f.args.output / stage.DATABASE
+        reference = f.root / "reference" / stage.DATABASE
+        self.canonical(f, reference, packages)
         canonical_schema, canonical_tables = sqlite_content(canonical)
-        scoped_schema, scoped_tables = sqlite_content(incremental)
-        self.assertEqual(canonical_schema, scoped_schema)
-        self.assertEqual(set(canonical_tables), set(scoped_tables))
+        reference_schema, reference_tables = sqlite_content(reference)
+        self.assertEqual(canonical_schema, reference_schema)
+        self.assertEqual(set(canonical_tables), set(reference_tables))
         for table in canonical_tables:
             with self.subTest(table=table):
-                self.assertEqual(canonical_tables[table], scoped_tables[table])
+                self.assertEqual(canonical_tables[table], reference_tables[table])
         bounds = {"cityID": "berlin", "stopID": "s1", "from": "2026-12-01T00:00:00+01:00",
                   "to": "2026-12-01T01:00:00+01:00"}
         requests = [
@@ -162,28 +167,97 @@ class CanonicalEquivalenceTests(unittest.TestCase):
             "/static-stop-data/cities.json",
         ]
         full = bridge(ROOT, packages, canonical, requests, "haltewecker")
-        scoped = bridge(ROOT, packages, incremental, requests, "haltewecker")
-        self.assertEqual(comparable(full["responses"]), comparable(scoped["responses"]))
+        rebuilt = bridge(ROOT, packages, reference, requests, "haltewecker")
+        self.assertEqual(comparable(full["responses"]), comparable(rebuilt["responses"]))
         self.assertTrue(all(item[0] == 200 for item in full["responses"]))
         self.assertTrue(full["responses"][0][1]["departures"])
         requests = ["/routerecall/v1/cities?query=Berlin", "/routerecall/v1/lines/search?city=Berlin&line=7",
                     "/routerecall/v1/lines/r", "/routerecall/v1/lines/r/geometry?city=Berlin"]
         full = bridge(ROUTERECALL, packages, canonical, requests, "routerecall")
-        scoped = bridge(ROUTERECALL, packages, incremental, requests, "routerecall")
-        self.assertEqual(comparable(full["responses"]), comparable(scoped["responses"]))
+        rebuilt = bridge(ROUTERECALL, packages, reference, requests, "routerecall")
+        self.assertEqual(comparable(full["responses"]), comparable(rebuilt["responses"]))
         self.assertTrue(all(item[0] == 200 for item in full["responses"]))
         line = full["responses"][1][1]["lines"][0]
         pattern_id = quote(line["patterns"][0]["id"], safe="")
         pattern = f"/routerecall/v1/lines/r/patterns/{pattern_id}?city=Berlin"
         full_pattern = bridge(ROUTERECALL, packages, canonical, [pattern], "routerecall")
-        scoped_pattern = bridge(ROUTERECALL, packages, incremental, [pattern], "routerecall")
-        self.assertEqual(comparable(full_pattern["responses"]), comparable(scoped_pattern["responses"]))
+        rebuilt_pattern = bridge(ROUTERECALL, packages, reference, [pattern], "routerecall")
+        self.assertEqual(comparable(full_pattern["responses"]), comparable(rebuilt_pattern["responses"]))
         self.assertEqual(full_pattern["responses"][0][0], 200)
         self.assertTrue(full["responses"][3][1]["patterns"])
 
 
+class IsolatedExternalConsumerEquivalenceTests(unittest.TestCase):
+    def test_supported_scoped_update_matches_both_consumer_apis(self):
+        f = fixture(self)
+        provider = "poland-poznan"
+        adapter = f.registry[provider]
+        city = stage.load_external_cities(adapter["source"], ROOT)[0]
+        city_id, city_name = city["id"], city["name"]
+        fixtures.PROVIDERS[provider] = [city_id]
+        self.addCleanup(fixtures.PROVIDERS.pop, provider)
+        f.sources = {}
+        f.set_feed(provider, 4, "equivalence-baseline")
+        f.db.unlink()
+        f.make_full(f.db, f.sources)
+        f.save_baseline()
+        f.baseline_sha = fixtures.content(f.db)
+        f.set_feed(provider, 7, "equivalence-update")
+        f.write_inputs()
+        result = f.build()
+        self.assertEqual(result["plan"]["sources"][provider]["operation"], "SCOPED_UPDATE")
+
+        full = f.root / "frozen-reference.sqlite"
+        f.make_full(full, f.sources)
+        with sqlite3.connect(full) as database:
+            database.execute("INSERT INTO metadata(key,value) VALUES('releaseID',?)", (f.output.name,))
+        packages = f.root / "packages"
+        (packages / "stops").mkdir(parents=True)
+        city_entry = {"id": city_id, "name": city_name, "country": city.get("country", "PL"),
+                      "url": f"stops/{city_id}.json"}
+        stops = [
+            {"id": adapter["stopPrefix"] + "s1", "name": "Central", "latitude": 52.4, "longitude": 16.9},
+            {"id": adapter["stopPrefix"] + "s2", "name": "Terminal", "latitude": 52.41, "longitude": 16.9},
+        ]
+        (packages / f"stops/{city_id}.json").write_text(json.dumps(stops))
+        (packages / "manifest.json").write_text(json.dumps({
+            "version": "frozen", "releaseID": "fixture", "cities": [city_entry],
+        }))
+        (packages / "cities.json").write_text(json.dumps([city_entry]))
+        stop_id = adapter["stopPrefix"] + "s1"
+        board = "/static-departures/board?" + urlencode({
+            "cityID": city_id, "stopID": stop_id, "from": "2026-12-02T00:00:00+01:00",
+            "to": "2026-12-02T01:00:00+01:00",
+        })
+        haltewecker_requests = [
+            board,
+            "/static-departures/lines?" + urlencode({"cityID": city_id, "stopID": stop_id}),
+            "/static-departures/trip?" + urlencode({
+                "cityID": city_id, "tripID": adapter["identifierPrefix"] + "t0", "serviceDate": "2026-12-01",
+            }),
+            f"/static-stop-data/stops/{city_id}.json",
+            "/static-stop-data/cities.json",
+        ]
+        expected = bridge(ROOT, packages, full, haltewecker_requests, "haltewecker")
+        actual = bridge(ROOT, packages, f.output / stage.DATABASE, haltewecker_requests, "haltewecker")
+        self.assertEqual(comparable(expected["responses"]), comparable(actual["responses"]))
+        self.assertTrue(all(status == 200 for status, _ in actual["responses"]))
+        self.assertTrue(actual["responses"][0][1]["departures"])
+
+        route_id = quote(adapter["identifierPrefix"] + "r", safe="")
+        routerecall_requests = [
+            "/routerecall/v1/cities?query=" + quote(city_name),
+            "/routerecall/v1/lines/search?" + urlencode({"city": city_name, "line": "7"}),
+            f"/routerecall/v1/lines/{route_id}",
+        ]
+        expected = bridge(ROUTERECALL, packages, full, routerecall_requests, "routerecall")
+        actual = bridge(ROUTERECALL, packages, f.output / stage.DATABASE, routerecall_requests, "routerecall")
+        self.assertEqual(comparable(expected["responses"]), comparable(actual["responses"]))
+        self.assertTrue(all(status == 200 for status, _ in actual["responses"]))
+
+
 class InternationalWindowTests(unittest.TestCase):
-    def test_vienna_calendar_and_helsinki_update_on_exact_board_api(self):
+    def test_austria_calendar_and_finland_merge_group_updates_fail_closed(self):
         f = fixture(self)
         key = "finland-hsl"
         adapter = f.registry[key]
@@ -197,13 +271,11 @@ class InternationalWindowTests(unittest.TestCase):
         f.set_feed(key, 4, "helsinki-update")
         f.sources["vor"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
         f.write_inputs()
-        result = f.build()
-        self.assertEqual(result["sqliteWork"]["vor"], "CALENDAR_ONLY")
-        self.assertEqual(result["sqliteWork"][key], "SCOPED_UPDATE")
-        full = f.root / "frozen-reference.sqlite"
-        f.make_full(full, f.sources)
-        candidate = f.output / stage.DATABASE
-        self.assertEqual(sqlite_content(full), sqlite_content(candidate))
+        with self.assertRaisesRegex(stage.BuildBlocked, "full rebuild required"):
+            stage.execute(f.args)
+        self.assertEqual(fixtures.content(f.db), f.baseline_sha)
+        self.assertFalse(f.output.exists())
+        self.assertEqual(f.pointer.readlink(), Path("releases/baseline"))
         packages = f.root / "packages"
         packages.mkdir()
         (packages / "manifest.json").write_text('{"cities":[]}')
@@ -213,9 +285,7 @@ class InternationalWindowTests(unittest.TestCase):
                 "cityID": city, "stopID": stop, "from": f"2026-12-02T00:00:00{offset}",
                 "to": f"2026-12-02T01:00:00{offset}",
             }))
-        expected = bridge(ROOT, packages, full, requests, "haltewecker")["responses"]
-        actual = bridge(ROOT, packages, candidate, requests, "haltewecker")["responses"]
-        self.assertEqual(expected, actual)
+        actual = bridge(ROOT, packages, f.db, requests, "haltewecker")["responses"]
         for status, payload in actual:
             self.assertEqual(status, 200)
             self.assertTrue(payload["departures"])
@@ -399,13 +469,13 @@ class SequentialEquivalenceTests(unittest.TestCase):
                 10: "global-blocked", 11: "no-op",
             }.get(index, "repeat")
             if index == 2:
-                f.sources["vor"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+                f.sources["cta-chicago"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
             elif index == 3:
                 f.sources["cta-chicago"].update(status="preserved-stale", httpStatus=503)
             elif index in (4, 5, 8) or index >= 12:
                 f.set_feed("cta-chicago", {4: 800, 5: 5, 8: 70}.get(index, 30), str(index))
                 if index == 8:
-                    f.set_feed("germany", 240, str(index))
+                    f.set_feed("stm-montreal", 240, str(index))
             elif index == 6:
                 removed["stm-montreal"] = f.sources.pop("stm-montreal")
                 removal = ["stm-montreal"]
@@ -423,9 +493,11 @@ class SequentialEquivalenceTests(unittest.TestCase):
                 payload.update(overrides)
                 f.input.write_text(json.dumps(payload))
             f.args.output = f.root / f"cycle-{index:02}"
-            if index in (9, 10):
-                with self.assertRaisesRegex(stage.BuildBlocked, "full rebuild"):
+            if index in (6, 9, 10):
+                with self.assertRaises(stage.BuildBlocked) as blocked:
                     stage.execute(f.args)
+                expected_reason = "removal-not-proven-by-bootstrap" if index == 6 else "full rebuild"
+                self.assertIn(expected_reason, str(blocked.exception))
                 self.assertEqual(fixtures.content(f.db), before)
                 self.assertFalse(f.args.output.exists())
                 with closing(stage.open_readonly(f.db)) as sql:

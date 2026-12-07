@@ -39,6 +39,7 @@ from scripts.static_departures_ownership import (
     register_city_mode,
     register_city_stops,
 )
+from scripts.scoped_provider_operations import classify_sql_adapter
 
 from scripts.incremental_workspace import workspace
 
@@ -110,6 +111,7 @@ def source_registry(repository: Path) -> dict:
         sources[row["id"]] = {
             "kind": "austria", "identifierPrefix": row["identifierPrefix"],
             "stopPrefix": "" if row.get("preserveStopIDs") else row["identifierPrefix"],
+            "preserveStopIDs": row.get("preserveStopIDs") is True,
             "timezone": "Europe/Vienna", "mode": "exact-stop-with-parent-fallback",
             "cityIDs": sorted(row["cities"]),
         }
@@ -239,8 +241,9 @@ def update_window(connection: sqlite3.Connection, provider: str, window: dict) -
                          AND EXISTS (SELECT 1 FROM stop_times s WHERE s.trip_id=t.trip_id))""",
         (provider,),
     ))
-    if any((day.strftime("%Y%m%d"),) not in published for day in requested):
-        raise BuildBlocked(f"{provider}: no scheduled departures on every requested service day")
+    requested_dates = {day.strftime("%Y%m%d") for day in requested}
+    if not requested_dates.intersection(day for (day,) in published):
+        raise BuildBlocked(f"{provider}: no scheduled departures in the requested calendar window")
 
 
 
@@ -517,6 +520,21 @@ def preparation(payload: dict, work: dict, baseline, candidate: Manifest, source
             if source.get("requiredWindow") is None:
                 raise BuildBlocked(f"{provider}: verified calendar window is required")
             windows[provider] = source["requiredWindow"]
+        if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
+            from scripts.bootstrap_incremental_baseline import source_role
+
+            configured_role, _expects_sql = source_role(provider, configured)
+            capability = classify_sql_adapter(configured, configured_role)
+            if capability["implementationSupported"] is not True:
+                raise BuildBlocked(
+                    f"{provider}: unsupported incremental importer family "
+                    f"{capability['importerFamily']}: {', '.join(capability['reasons'])}"
+                )
+            previous = baseline.sources.get(provider) if baseline else None
+            if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
+                required = Operation.SCOPED_UPDATE if operation == Operation.SCOPED_UPDATE else Operation.CALENDAR_ONLY
+                if previous is None or previous.operations is None or required not in previous.operations:
+                    raise BuildBlocked(f"{provider}: published {required} capability evidence is missing")
         if operation in (Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
             if baseline and provider in baseline.sources and source["dependencies"]["config"] != baseline.sources[provider].dependencies["config"]:
                 raise BuildBlocked(f"{provider}: configuration changes require a full rebuild")
