@@ -55,6 +55,22 @@ class VerifiedUpstreamTests(unittest.TestCase):
         self.assertEqual(len(inventory), 115)
         self.assertTrue({"poland-pila", "poland-suwalki", "vbb", "rnv", "swiss", "netherlands",
                          builder.CATALOG, builder.SYSTEMS} <= inventory.keys())
+        grouped = {
+            key: builder.merge_group_fields(key, inventory)
+            for key in inventory
+            if builder.merge_group_fields(key, inventory)["mergeGroup"]
+        }
+        self.assertEqual(len(grouped), 38)
+        self.assertEqual(len({entry["mergeGroup"] for entry in grouped.values()}), 6)
+        for key, fields in grouped.items():
+            self.assertIn(key, fields["mergeGroupMembers"])
+
+        extended = inventory | {"new-feed": {"source": {"mergeGroup": "toronto"}}}
+        self.assertEqual(
+            builder.merge_group_fields("new-feed", extended)["mergeGroupMembers"],
+            ["new-feed", "ttc-subway", "ttc-surface"],
+        )
+
         registry = builder.source_registry(builder.REPO)
         with patch.object(builder, "source_registry", return_value=registry | {
             "new-feed": {"source": {"supplementalStopCatalog": {"resourceID": "new-resource"}}},

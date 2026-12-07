@@ -235,7 +235,12 @@ def source_matrix(repository: Path):
     from scripts.bootstrap_incremental_baseline import source_role
     from scripts.incremental_build_planner import DEPENDENCIES
     from scripts.incremental_unified_sqlite import source_registry
-    from scripts.scoped_provider_operations import classify_sql_adapter, configured_family, generator_family
+    from scripts.scoped_provider_operations import (
+        classify_sql_adapter,
+        configured_family,
+        configured_group_members,
+        generator_family,
+    )
     from scripts.verified_upstream_manifest import configured_inputs
 
     registry = source_registry(repository)
@@ -243,6 +248,8 @@ def source_matrix(repository: Path):
         role, sql = source_role(key, config)
         adapter = registry.get(key, {"kind": "unclassified"})
         scoped = classify_sql_adapter(adapter, role)
+        group_members = configured_group_members(registry, key)
+        atomic_group = len(group_members) > 1
         source_config = adapter.get("source", {}) if isinstance(adapter.get("source"), dict) else {}
         availability = source_config.get("classification", "generator-specific or unspecified")
         if adapter.get("kind") == "external":
@@ -288,6 +295,9 @@ def source_matrix(repository: Path):
             calendar, reuse = "published window and verified upstream coverage", "requires published operation evidence"
         yield {
             "sourceID": key, "role": role, "sqlOwnership": sql,
+            "mergeGroup": adapter.get("mergeGroup"),
+            "mergeGroupMembers": list(group_members) if atomic_group else [],
+            "mergeGroupSize": len(group_members) if atomic_group else 0,
             "availabilityPolicy": availability,
             "importerFamily": configured_family(config, role, adapter),
             "generatorFamily": generator_family(role),
@@ -315,6 +325,8 @@ def source_matrix(repository: Path):
                 else "not enabled until the end-to-end provider artifact adapter is integrated"
             ),
             "scopedUpdate": (
+                "Atomic complete-group SCOPED_UPDATE only when every participant input, namespace, ownership, calendar, receipt and sealed output is verified"
+                if atomic_group and scoped["implementationSupported"] else
                 "SCOPED_UPDATE only when ownership, calendar, receipt and sealed outputs pass"
                 if scoped["implementationSupported"] else "; ".join(scoped["reasons"])
             ),

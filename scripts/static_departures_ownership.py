@@ -14,27 +14,26 @@ PROVIDER_ENTITIES_BY_TYPE_KEY_INDEX = "provider_entities_by_type_key"
 
 def ensure_ownership_schema(connection: sqlite3.Connection) -> None:
     """Create internal ownership tables without changing public query tables."""
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS provider_entities (
+    statements = (
+        """CREATE TABLE IF NOT EXISTS provider_entities (
             entity_type TEXT NOT NULL,
             provider_id TEXT NOT NULL,
             key_1 TEXT NOT NULL,
             key_2 TEXT NOT NULL DEFAULT '',
             key_3 TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (entity_type, provider_id, key_1, key_2, key_3)
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS provider_entities_by_provider
-            ON provider_entities(provider_id, entity_type, key_1);
-        CREATE TABLE IF NOT EXISTS provider_city_stops (
+        ) WITHOUT ROWID""",
+        """CREATE INDEX IF NOT EXISTS provider_entities_by_provider
+            ON provider_entities(provider_id, entity_type, key_1)""",
+        """CREATE TABLE IF NOT EXISTS provider_city_stops (
             provider_id TEXT NOT NULL,
             city_id TEXT NOT NULL,
             stop_id TEXT NOT NULL,
             PRIMARY KEY (provider_id, city_id, stop_id)
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS provider_city_stops_by_city_stop
-            ON provider_city_stops(city_id, stop_id, provider_id);
-        CREATE TABLE IF NOT EXISTS provider_city_modes (
+        ) WITHOUT ROWID""",
+        """CREATE INDEX IF NOT EXISTS provider_city_stops_by_city_stop
+            ON provider_city_stops(city_id, stop_id, provider_id)""",
+        """CREATE TABLE IF NOT EXISTS provider_city_modes (
             provider_id TEXT NOT NULL,
             city_id TEXT NOT NULL,
             mode TEXT NOT NULL,
@@ -42,13 +41,14 @@ def ensure_ownership_schema(connection: sqlite3.Connection) -> None:
             stop_id_prefix TEXT NOT NULL DEFAULT '',
             identifier_prefix TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (provider_id, city_id)
-        ) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS ownership_metadata (
+        ) WITHOUT ROWID""",
+        """CREATE TABLE IF NOT EXISTS ownership_metadata (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
-        ) WITHOUT ROWID;
-        """
+        ) WITHOUT ROWID""",
     )
+    for statement in statements:
+        connection.execute(statement)
     connection.execute(
         """
         INSERT INTO ownership_metadata(key, value)

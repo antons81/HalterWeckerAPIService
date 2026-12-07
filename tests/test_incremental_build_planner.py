@@ -525,3 +525,171 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
             self.plan({"vienna": source(etag="None")})
         with self.assertRaisesRegex(ValueError, "baseline"):
             self.plan({"vienna": source()}, {"vienna": source(baseline=True, status="unavailable")})
+
+    def test_atomic_group_promotes_unchanged_members_for_one_member_update(self):
+        members = ["feed-a", "feed-b"]
+
+        def grouped(name, raw, *, baseline=False, **options):
+            value = source(raw, baseline=baseline, sourceRole="external",
+                           expectsSqlTripOwnership=True, mergeGroup="fixture-city",
+                           mergeGroupMembers=members, **options)
+            if baseline:
+                value["operations"] = ["REUSE", "CALENDAR_ONLY", "SCOPED_UPDATE"]
+                value["sqlOwnershipWitness"] = True
+                value["publishedOutputEvidence"] = {
+                    "scopedCapability": True,
+                    "mergeGroupMembers": members,
+                    "mergeGroupActiveMembers": members,
+                    "mergeGroupOwnershipMembers": members,
+                    "mergeGroupOwnershipVerified": True,
+                }
+            return value
+
+        previous = {
+            "feed-a": grouped("feed-a", "a-old", baseline=True),
+            "feed-b": grouped("feed-b", "b-old", baseline=True),
+        }
+        current = {
+            "feed-a": grouped("feed-a", "a-new"),
+            "feed-b": grouped("feed-b", "b-old"),
+        }
+        plan = self.plan(current, previous)
+        self.assertEqual(plan["operation"], Operation.SCOPED_UPDATE)
+        for member in members:
+            decision = plan["sources"][member]
+            self.assertEqual(decision["effectiveWork"], Operation.SCOPED_UPDATE)
+            self.assertEqual(decision["atomicMergeGroup"], "fixture-city")
+            self.assertEqual(decision["atomicMergeGroupMembers"], members)
+
+    def test_group_zip_repack_is_noop_and_calendar_change_closes_group(self):
+        members = ["feed-a", "feed-b"]
+
+        def grouped(raw, *, baseline=False, **options):
+            value = source(raw, baseline=baseline, sourceRole="external",
+                           expectsSqlTripOwnership=True, mergeGroup="fixture-city",
+                           mergeGroupMembers=members, **options)
+            if baseline:
+                value["operations"] = ["REUSE", "CALENDAR_ONLY", "SCOPED_UPDATE"]
+                value["sqlOwnershipWitness"] = True
+                value["publishedOutputEvidence"] = {
+                    "scopedCapability": True,
+                    "mergeGroupMembers": members,
+                    "mergeGroupActiveMembers": members,
+                    "mergeGroupOwnershipMembers": members,
+                    "mergeGroupOwnershipVerified": True,
+                }
+            return value
+
+        old_a = with_semantics(grouped("old-a", baseline=True), content="same-feed-members")
+        old_b = with_semantics(grouped("old-b", baseline=True), content="same-feed-members")
+        repacked_a = with_semantics(grouped("repacked-a"), content="same-feed-members")
+        repacked_b = with_semantics(grouped("old-b"), content="same-feed-members")
+        noop = self.plan({"feed-a": repacked_a, "feed-b": repacked_b},
+                         {"feed-a": old_a, "feed-b": old_b})
+        self.assertEqual(noop["operation"], Operation.NOOP)
+        self.assertNotIn("atomicMergeGroup", noop["sources"]["feed-a"])
+
+        current_a = grouped("old-a")
+        current_b = grouped("old-b")
+        current_a["dependencies"]["calendar"] = sha("calendar dependency changed")
+        old_a = with_semantics(grouped("old-a", baseline=True), content="same-feed-members")
+        old_b = with_semantics(grouped("old-b", baseline=True), content="same-feed-members")
+        current_a = with_semantics(current_a, content="same-feed-members")
+        current_b = with_semantics(current_b, content="same-feed-members")
+        calendar = self.plan({"feed-a": current_a, "feed-b": current_b},
+                             {"feed-a": old_a, "feed-b": old_b})
+        self.assertEqual(calendar["operation"], Operation.CALENDAR_ONLY)
+        self.assertEqual({row["effectiveWork"] for row in calendar["sources"].values()},
+                         {Operation.CALENDAR_ONLY})
+
+    def test_group_change_blocks_when_member_is_unavailable_or_baseline_capability_is_missing(self):
+        members = ["feed-a", "feed-b"]
+
+        def grouped(raw, *, baseline=False, **options):
+            value = source(raw, baseline=baseline, sourceRole="external",
+                           expectsSqlTripOwnership=True, mergeGroup="fixture-city",
+                           mergeGroupMembers=members, **options)
+            if baseline:
+                value["operations"] = ["REUSE", "CALENDAR_ONLY", "SCOPED_UPDATE"]
+                value["sqlOwnershipWitness"] = True
+                value["publishedOutputEvidence"] = {
+                    "scopedCapability": True,
+                    "mergeGroupMembers": members,
+                    "mergeGroupActiveMembers": members,
+                    "mergeGroupOwnershipMembers": members,
+                    "mergeGroupOwnershipVerified": True,
+                }
+            return value
+
+        previous = {member: grouped(f"{member}-old", baseline=True) for member in members}
+        candidate = {
+            "feed-a": grouped("feed-a-new"),
+        }
+        unavailable = self.plan(candidate, previous, skippedSources={
+            "feed-b": {"status": "skipped-unavailable", "classification": "optional", "reason": "offline"},
+        })
+        self.assertEqual(unavailable["operation"], Operation.FULL_REBUILD)
+        self.assertTrue(any("atomic-merge-group-input-unavailable" in item for item in unavailable["blockers"]))
+
+        previous["feed-b"]["operations"] = ["REUSE"]
+        previous["feed-b"]["publishedOutputEvidence"]["scopedCapability"] = False
+        blocked = self.plan({"feed-a": grouped("feed-a-new"), "feed-b": grouped("feed-b-old")}, previous)
+        self.assertEqual(blocked["operation"], Operation.FULL_REBUILD)
+        self.assertTrue(any("published-atomic-group-capability-missing:feed-b" in item
+                            for item in blocked["blockers"]))
+
+    def test_optional_group_member_recovery_is_a_group_scoped_add(self):
+        members = ["feed-a", "feed-b"]
+
+        def grouped(raw, *, baseline=False, **options):
+            value = source(raw, baseline=baseline, sourceRole="external",
+                           expectsSqlTripOwnership=True, mergeGroup="fixture-city",
+                           mergeGroupMembers=members, **options)
+            if baseline:
+                value["operations"] = ["REUSE", "CALENDAR_ONLY", "SCOPED_UPDATE"]
+                value["sqlOwnershipWitness"] = True
+                value["publishedOutputEvidence"] = {
+                    "scopedCapability": True,
+                    "mergeGroupMembers": members,
+                    "mergeGroupActiveMembers": ["feed-a"],
+                    "mergeGroupOwnershipMembers": ["feed-a"],
+                    "mergeGroupOwnershipVerified": True,
+                }
+            return value
+
+        baseline = Manifest.parse(evidence({"feed-a": grouped("feed-a-old", baseline=True)},
+                                            skippedSources={"feed-b": {
+                                                "status": "skipped-unavailable", "classification": "optional",
+                                                "reason": "no-cache",
+                                            }}), baseline=True)
+        candidate = Manifest.parse(evidence({
+            "feed-a": grouped("feed-a-new"), "feed-b": grouped("feed-b-recovered"),
+        }), baseline=False)
+        plan = build_plan(candidate, baseline, {"feed-a"}, set())
+        self.assertEqual(plan["operation"], Operation.SCOPED_UPDATE)
+        self.assertEqual(plan["sources"]["feed-a"]["effectiveWork"], Operation.SCOPED_UPDATE)
+        self.assertEqual(plan["sources"]["feed-b"]["effectiveWork"], Operation.ADD_SOURCE)
+
+    def test_group_source_removal_is_never_a_scoped_capability(self):
+        members = ["feed-a", "feed-b"]
+
+        def grouped(raw, *, baseline=False, **options):
+            value = source(raw, baseline=baseline, sourceRole="external",
+                           expectsSqlTripOwnership=True, mergeGroup="fixture-city",
+                           mergeGroupMembers=members, **options)
+            if baseline:
+                value["operations"] = ["REUSE", "CALENDAR_ONLY", "SCOPED_UPDATE", "REMOVE_SOURCE"]
+                value["sqlOwnershipWitness"] = True
+                value["publishedOutputEvidence"] = {
+                    "scopedCapability": True,
+                    "mergeGroupMembers": members,
+                    "mergeGroupActiveMembers": members,
+                    "mergeGroupOwnershipMembers": members,
+                    "mergeGroupOwnershipVerified": True,
+                }
+            return value
+
+        previous = {member: grouped(f"{member}-old", baseline=True) for member in members}
+        plan = self.plan({"feed-a": grouped("feed-a-old")}, previous, removed={"feed-b"})
+        self.assertEqual(plan["operation"], Operation.FULL_REBUILD)
+        self.assertIn("feed-b:shared-merge-group-removal-not-supported", plan["fullRebuildReasons"])

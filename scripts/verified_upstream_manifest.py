@@ -303,6 +303,19 @@ def cache_status(entry: dict) -> str:
     return value if isinstance(value, str) and value in decisions else "local"
 
 
+def merge_group_fields(source_id: str, configs: dict) -> dict:
+    source = configs.get(source_id, {}).get("source", {})
+    group = source.get("mergeGroup") if isinstance(source, dict) else None
+    if not isinstance(group, str) or not group.strip():
+        return {"mergeGroup": None, "mergeGroupMembers": []}
+    members = sorted(
+        key for key, config in configs.items()
+        if isinstance(config.get("source"), dict)
+        and config["source"].get("mergeGroup") == group
+    )
+    return {"mergeGroup": group, "mergeGroupMembers": members}
+
+
 def verify_source(key, entry, configs, root, window, previous, dependencies):
     config = configs[key]
     options = config.get("source", {})
@@ -444,6 +457,7 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
     change_classification = semantic_change(previous, current_semantics, dependencies)
     return {
         "sourceID": key, "sourceRole": role, "expectsSqlTripOwnership": expects_sql,
+        **merge_group_fields(key, configs),
         "inputFingerprint": input_fingerprint,
         "status": status, "sha256": checksum, "size": size, "components": components,
         "dependencies": dependencies, "configurationFingerprint": dependencies["config"],
@@ -487,6 +501,7 @@ def build_manifest(args, workspace: Path) -> dict:
                 raise ValueError(f"{key}: only configured optional inputs may be unavailable")
             skipped[key] = {
                 "sourceID": key, "sourceRole": source_role(key, configs[key])[0],
+                **merge_group_fields(key, configs),
                 "status": "skipped-unavailable", "classification": "optional",
                 "validation": "unavailable", "reason": outage_reason(entry),
                 "semanticFingerprints": {
@@ -514,6 +529,7 @@ def build_manifest(args, workspace: Path) -> dict:
             prefix = "preserved-stale-calendar" if entry.get("status") == "preserved-stale" else "optional-calendar"
             skipped[key] = {
                 "sourceID": key, "sourceRole": source_role(key, configs[key])[0],
+                **merge_group_fields(key, configs),
                 "status": "skipped-unavailable", "classification": "optional",
                 "validation": "calendar-unavailable",
                 "reason": f"{prefix}-{error.coverage_status}",
@@ -546,6 +562,7 @@ def build_manifest(args, workspace: Path) -> dict:
                 raise ValueError(f"{key}: required calendar coverage is {status}")
             skipped[key] = {
                 "sourceID": key, "sourceRole": verified["sourceRole"],
+                **merge_group_fields(key, configs),
                 "status": "skipped-unavailable", "classification": "optional",
                 "validation": "calendar-unavailable",
                 "reason": f"optional-calendar-coverage-{status}",

@@ -119,19 +119,30 @@ def archive_inputs(payload: dict, candidate: Manifest, input_dir: Path, configs:
 
 
 def provider_configs(repository: Path, candidate: Manifest) -> dict[str, dict]:
-    registry = {item["id"]: item for item in load_external_gtfs_sources(repository / "config/external-gtfs-sources.json")}
+    configured_sources = load_external_gtfs_sources(repository / "config/external-gtfs-sources.json")
+    registry = {item["id"]: item for item in configured_sources}
     configs = {}
     for source_id, source in sorted(candidate.sources.items()):
         config = registry.get(source_id)
-        unsupported = ("mergeGroup", "supplementalStopCatalog", "agencyID", "buildRadarTopology")
+        unsupported = ("supplementalStopCatalog", "agencyID", "buildRadarTopology")
         if config is None or any(config.get(key) for key in unsupported):
             raise BuildBlocked(f"{source_id}: no independent artifact adapter for this provider")
+        group = config.get("mergeGroup")
+        expected_members = tuple(sorted(
+            str(item["id"]) for item in configured_sources if item.get("mergeGroup") == group
+        )) if group else ()
+        if source.merge_group != group or source.merge_group_members != expected_members:
+            raise BuildBlocked(f"{source_id}: upstream merge-group contract differs from the active registry")
         validate_external_gtfs_source(config, repository)
         bundle_ids = tuple(item["id"] for item in config.get("feedBundle", []))
         if set(bundle_ids) != set(source.components):
             raise BuildBlocked(f"{source_id}: component inventory differs from provider configuration")
         cities = load_external_cities(config, repository)
-        key = content_key({"config": config, "cities": cities}, "phase2-provider-config")
+        key = content_key({
+            "config": config,
+            "cities": cities,
+            "mergeGroupMembers": expected_members,
+        }, "phase2-provider-config")
         configs[source_id] = {"config": config, "cities": cities, "fingerprint": key, "componentIDs": bundle_ids}
     return configs
 

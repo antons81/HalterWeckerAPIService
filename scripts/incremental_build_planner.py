@@ -143,6 +143,8 @@ class Source:
     namespace: dict | None = None
     published_output_evidence: dict | None = None
     calendar_evidence: dict | None = None
+    merge_group: str | None = None
+    merge_group_members: tuple[str, ...] = ()
 
     @classmethod
     def parse(cls, payload: dict, *, baseline: bool) -> Source:
@@ -198,6 +200,27 @@ class Source:
         output_evidence = payload.get("publishedOutputEvidence")
         if output_evidence is not None and not isinstance(output_evidence, dict):
             raise ValueError("published output evidence must be an object when present")
+        merge_group = payload.get("mergeGroup")
+        if merge_group is not None and (not isinstance(merge_group, str) or not merge_group.strip()):
+            raise ValueError("merge group must be a nonempty string or null")
+        raw_members = payload.get("mergeGroupMembers", [])
+        if not isinstance(raw_members, list) or any(not isinstance(item, str) or not item for item in raw_members):
+            raise ValueError("merge group members must be a list of source IDs")
+        merge_members = tuple(raw_members)
+        if merge_members != tuple(sorted(set(merge_members))):
+            raise ValueError("merge group members must be unique and sorted")
+        if merge_group and len(merge_members) < 2:
+            raise ValueError("merge group membership is incomplete")
+        if not merge_group and merge_members:
+            raise ValueError("ungrouped source cannot declare merge group members")
+        if baseline and merge_group and Operation.SCOPED_UPDATE.value in (operations or ()):
+            if (not isinstance(output_evidence, dict)
+                    or output_evidence.get("mergeGroupMembers") != list(merge_members)
+                    or not isinstance(output_evidence.get("mergeGroupActiveMembers"), list)
+                    or not isinstance(output_evidence.get("mergeGroupOwnershipMembers"), list)
+                    or output_evidence.get("mergeGroupOwnershipVerified") is not True
+                    or output_evidence.get("scopedCapability") is not True):
+                raise ValueError("published shared-group scoped evidence is incomplete")
         calendar_evidence = payload.get("calendarEvidence")
         if calendar_evidence is not None:
             calendar_evidence = object_value(calendar_evidence, "calendar evidence")
@@ -280,7 +303,7 @@ class Source:
         return cls(archive, components, dependencies, window, coverage,
                    frozenset(operations) if operations is not None else None, live_recurring,
                    semantic_fingerprints, source_role, expects_sql, ownership_witness,
-                   namespace, output_evidence, calendar_evidence)
+                   namespace, output_evidence, calendar_evidence, merge_group, merge_members)
 
     def archives(self) -> dict[str, Archive]:
         return {"archive": self.archive, **{f"component:{key}": value for key, value in self.components.items()}}
@@ -317,6 +340,33 @@ class Manifest:
         }
         if not sources:
             raise ValueError("source inventory is empty")
+        for key, source in sources.items():
+            if source.merge_group and key not in source.merge_group_members:
+                raise ValueError(f"{key}: source is missing from its declared merge group")
+            for other_id in set(source.merge_group_members) & sources.keys():
+                other = sources[other_id]
+                if other.merge_group != source.merge_group or other.merge_group_members != source.merge_group_members:
+                    raise ValueError(f"{key}: merge group participant contract differs for {other_id}")
+        if baseline:
+            grouped_sources: dict[str, list[str]] = {}
+            for key, source in sources.items():
+                if source.merge_group:
+                    grouped_sources.setdefault(source.merge_group, []).append(key)
+            for group_id, active_ids in grouped_sources.items():
+                expected_active = sorted(active_ids)
+                members = sources[expected_active[0]].merge_group_members
+                if not set(expected_active) <= set(members):
+                    raise ValueError(f"{group_id}: active baseline sources exceed configured group members")
+                for source_id in expected_active:
+                    output = sources[source_id].published_output_evidence or {}
+                    ownership_members = output.get("mergeGroupOwnershipMembers", [])
+                    if (output.get("mergeGroupActiveMembers") != expected_active
+                            or not isinstance(ownership_members, list)
+                            or not set(ownership_members) <= set(expected_active)):
+                        raise ValueError(
+                            f"{group_id}: published active group membership is inconsistent for {source_id}; "
+                            f"expected={expected_active}, reported={output.get('mergeGroupActiveMembers')}"
+                        )
         skipped = {}
         for key, entry in object_value(payload.get("skippedSources", {}), "skipped sources").items():
             source_id = identifier(key, "skipped source ID")
@@ -328,6 +378,20 @@ class Manifest:
                     or any(field in evidence for field in ("path", "sha256", "size"))):
                 raise ValueError(f"invalid source outage evidence for {source_id}")
             skipped[source_id] = evidence
+        if baseline:
+            grouped_sources: dict[str, set[str]] = {}
+            grouped_members: dict[str, set[str]] = {}
+            for source_id, source in sources.items():
+                if source.merge_group:
+                    grouped_sources.setdefault(source.merge_group, set()).add(source_id)
+                    grouped_members.setdefault(source.merge_group, set()).update(source.merge_group_members)
+            for group_id, configured_members in grouped_members.items():
+                missing_members = configured_members - grouped_sources.get(group_id, set())
+                if any(
+                    member not in skipped or skipped[member].get("classification") != "optional"
+                    for member in missing_members
+                ):
+                    raise ValueError(f"{group_id}: missing baseline group members lack optional outage evidence")
         calendar_key = "databaseWindow" if baseline else "requiredCalendarWindow"
         calendar_payload = payload.get(calendar_key)
         if (baseline and isinstance(calendar_payload, dict)
@@ -644,6 +708,8 @@ def source_decision(
         }
         for key, archive in archives.items()
     }
+
+
     result = {"evidence": evidence, "blockers": [], "fullRebuildReasons": []}
     if any(archive.status == "unavailable" for archive in archives.values()):
         result["blockers"].append("verified-archive-unavailable")
@@ -766,6 +832,90 @@ def source_decision(
         "changedDependencies": changed,
     }
 
+def close_merge_group_operations(
+    candidate: Manifest,
+    baseline: Manifest | None,
+    decisions: dict[str, dict],
+) -> list[str]:
+    """Expand a group operation to its complete registry-derived participant set."""
+    blockers: list[str] = []
+    groups: dict[str, tuple[str, ...]] = {}
+    for source_id, source in candidate.sources.items():
+        if not source.merge_group:
+            continue
+        previous_members = groups.setdefault(source.merge_group, source.merge_group_members)
+        if previous_members != source.merge_group_members or source_id not in source.merge_group_members:
+            blockers.append(f"{source.merge_group}:candidate-merge-group-membership-inconsistent")
+
+    for group_id, members in groups.items():
+        trigger = {
+            decisions[member]["work"] for member in members if member in decisions
+        }
+        structural = bool(trigger & {Operation.SCOPED_UPDATE, Operation.ADD_SOURCE})
+        calendar_only = not structural and Operation.CALENDAR_ONLY in trigger
+        if not structural and not calendar_only:
+            continue
+
+        missing = [member for member in members if member not in candidate.sources]
+        if missing:
+            blockers.append(f"{group_id}:atomic-merge-group-input-unavailable:{','.join(missing)}")
+            continue
+        if baseline is None:
+            blockers.append(f"{group_id}:published-merge-group-evidence-missing")
+            continue
+
+        expected_operation = Operation.CALENDAR_ONLY if calendar_only else Operation.SCOPED_UPDATE
+        for member in members:
+            current = candidate.sources[member]
+            previous = baseline.sources.get(member)
+            if current.merge_group != group_id or current.merge_group_members != members:
+                blockers.append(f"{group_id}:candidate-participant-contract-mismatch:{member}")
+                continue
+            if previous is None:
+                skipped = baseline.skipped_sources.get(member)
+                if (structural and skipped is not None
+                        and skipped.get("classification") == "optional"):
+                    if decisions.get(member, {}).get("work") != Operation.ADD_SOURCE:
+                        blockers.append(f"{group_id}:recovered-participant-operation-mismatch:{member}")
+                    continue
+                blockers.append(f"{group_id}:published-participant-evidence-missing:{member}")
+                continue
+            if previous.merge_group != group_id or previous.merge_group_members != members:
+                blockers.append(f"{group_id}:published-participant-contract-mismatch:{member}")
+                continue
+            output = previous.published_output_evidence or {}
+            if (previous.operations is None
+                    or Operation.SCOPED_UPDATE.value not in previous.operations
+                    or output.get("mergeGroupMembers") != list(members)
+                    or output.get("mergeGroupActiveMembers") != sorted(
+                        source_id for source_id, source in baseline.sources.items()
+                        if source.merge_group == group_id
+                    )
+                    or output.get("mergeGroupOwnershipVerified") is not True
+                    or output.get("scopedCapability") is not True
+                    or previous.sql_ownership_witness is not True):
+                blockers.append(f"{group_id}:published-atomic-group-capability-missing:{member}")
+            if calendar_only and Operation.CALENDAR_ONLY.value not in (previous.operations or ()):
+                blockers.append(f"{group_id}:published-calendar-capability-missing:{member}")
+
+        if any(member not in decisions or decisions[member]["work"] == Operation.FULL_REBUILD for member in members):
+            blockers.append(f"{group_id}:participant-has-unsupported-operation")
+            continue
+
+        for member in members:
+            decision = decisions[member]
+            if structural:
+                if decision["work"] == Operation.ADD_SOURCE:
+                    continue
+                decision["work"] = Operation.SCOPED_UPDATE
+                decision["reason"] = f"atomic-merge-group-update:{group_id}"
+            else:
+                decision["work"] = Operation.CALENDAR_ONLY
+                decision["reason"] = f"atomic-merge-group-calendar-update:{group_id}"
+            decision["atomicMergeGroup"] = group_id
+            decision["atomicMergeGroupMembers"] = list(members)
+            decision["atomicMergeGroupOperation"] = expected_operation.value
+    return sorted(set(blockers))
 
 def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[str], removals: set[str]) -> dict:
     previous_skipped = set(baseline.skipped_sources) if baseline else set()
@@ -847,6 +997,7 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         decisions[key] = decision
         blockers.extend(f"{key}:{reason}" for reason in decision["blockers"])
         rebuild.extend(f"{key}:{reason}" for reason in decision["fullRebuildReasons"])
+    blockers.extend(close_merge_group_operations(candidate, baseline, decisions))
     if calendar_horizon_changed:
         calendar_sources = [
             value for value in decisions.values()
@@ -856,6 +1007,9 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         if not calendar_sources:
             rebuild.append("global-calendar-window-has-no-supported-calendar-operation")
     for key in sorted(removals - previous_skipped):
+        previous_source = baseline.sources[key] if baseline else None
+        if previous_source is not None and previous_source.merge_group:
+            rebuild.append(f"{key}:shared-merge-group-removal-not-supported")
         if baseline and baseline.sources[key].operations is not None and Operation.REMOVE_SOURCE not in baseline.sources[key].operations:
             rebuild.append(f"{key}:removal-not-proven-by-bootstrap")
         decisions[key] = {"operation": Operation.REMOVE_SOURCE, "work": Operation.REMOVE_SOURCE,

@@ -10,9 +10,10 @@ from collections.abc import Mapping
 
 
 EXTERNAL_ISOLATED_FAMILY = "external-isolated-v1"
+EXTERNAL_SHARED_GROUP_FAMILY = "external-shared-merge-group"
 GERMANY_FAMILY = "germany-canonical-v1"
 AUSTRIAN_FAMILY = "austrian-source-v1"
-LOCAL_EQUIVALENCE_FAMILIES = frozenset({EXTERNAL_ISOLATED_FAMILY})
+LOCAL_EQUIVALENCE_FAMILIES = frozenset({EXTERNAL_ISOLATED_FAMILY, EXTERNAL_SHARED_GROUP_FAMILY})
 OWNED_ENTITY_TABLES = {
     "raw_stops": ("raw_stops", "stop_id"),
     "routes": ("routes", "route_id"),
@@ -47,13 +48,23 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
         reasons.append("not-an-external-unified-sqlite-import")
     if kind == "external" and source_role != "external":
         reasons.append("specialized-output-role-has-independent-dependencies")
-    if config.get("mergeGroup"):
-        family = "external-shared-merge-group"
-        reasons.append("shared-merge-group-requires-atomic-group-adapter")
+    shared_group = bool(config.get("mergeGroup"))
+    if shared_group:
+        if sql_enabled and not config.get("agencyID"):
+            family = "external-composite" if config.get("components") else EXTERNAL_SHARED_GROUP_FAMILY
+            reasons = [reason for reason in reasons if reason not in {
+                "incremental-provider-artifact-family-not-integrated",
+                "composite-importer-needs-atomic-component-adapter",
+            }]
+            if not config.get("identifierPrefix") or not config.get("stopPrefix"):
+                reasons.append("shared-merge-group-namespace-is-not-configured")
+        else:
+            family = "external-shared-merge-group"
+            reasons.append("shared-merge-group-requires-a-supported-sql-importer")
     if config.get("agencyID"):
         family = "external-agency-filtered"
         reasons.append("agency-filtered-importer-needs-dedicated-equivalence-proof")
-    if config.get("components"):
+    if config.get("components") and not (shared_group and sql_enabled and not config.get("agencyID")):
         family = "external-composite"
         reasons.append("composite-importer-needs-atomic-component-adapter")
     source_config = config.get("source")
@@ -70,18 +81,50 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
     if family == EXTERNAL_ISOLATED_FAMILY and not config.get("stopPrefix"):
         reasons.append("stop-namespace-is-not-configured")
 
-    eligible = family == EXTERNAL_ISOLATED_FAMILY and not reasons
+    eligible = (family in {EXTERNAL_ISOLATED_FAMILY, EXTERNAL_SHARED_GROUP_FAMILY}
+                or family == "external-composite" and shared_group and sql_enabled) and not reasons
+    local_equivalence = family in LOCAL_EQUIVALENCE_FAMILIES or (
+        family == "external-composite" and shared_group and sql_enabled and not config.get("agencyID")
+    )
     if family is None and kind == "external":
         family = "external-unclassified"
     return {
         "importerFamily": family or (str(kind) if kind else "unclassified"),
         "sqliteImporterSupported": bool(sql_enabled or family in {GERMANY_FAMILY, AUSTRIAN_FAMILY}),
         "implementationSupported": eligible,
-        "localEquivalenceVerified": family in LOCAL_EQUIVALENCE_FAMILIES,
+        "localEquivalenceVerified": local_equivalence,
         "productionEvidenceVerified": False,
         "supported": False,
         "reasons": sorted(set(reasons)),
     }
+
+
+def configured_merge_groups(registry: Mapping[str, Mapping[str, object]]) -> dict[str, tuple[str, ...]]:
+    """Derive merge group membership from the active provider registry."""
+    groups: dict[str, list[str]] = {}
+    for provider_id, config in registry.items():
+        source = config.get("source")
+        source = source if isinstance(source, Mapping) else {}
+        group = str(config.get("mergeGroup") or source.get("mergeGroup") or "").strip()
+        if group:
+            groups.setdefault(group, []).append(provider_id)
+    return {group: tuple(sorted(members)) for group, members in groups.items()}
+
+
+def configured_group_members(
+    registry: Mapping[str, Mapping[str, object]], provider_id: str,
+) -> tuple[str, ...]:
+    """Return the canonical configured group for a provider, or itself if isolated."""
+    config = registry.get(provider_id, {})
+    source = config.get("source")
+    source = source if isinstance(source, Mapping) else {}
+    group = str(config.get("mergeGroup") or source.get("mergeGroup") or "").strip()
+    if not group:
+        return (provider_id,)
+    members = configured_merge_groups(registry).get(group, ())
+    if provider_id not in members or len(members) < 2:
+        return ()
+    return members
 
 
 def ownership_evidence(connection: sqlite3.Connection, provider_id: str) -> dict[str, object]:
@@ -231,6 +274,148 @@ def ownership_evidence(connection: sqlite3.Connection, provider_id: str) -> dict
     }
 
 
+def group_ownership_evidence(
+    connection: sqlite3.Connection,
+    provider_ids: tuple[str, ...] | list[str],
+) -> dict[str, object]:
+    """Verify active group ownership while allowing safe sharing inside the group."""
+    members = tuple(sorted(set(provider_ids)))
+    if not members or any(not member for member in members):
+        return {"verified": False, "reasons": ["merge-group-membership-incomplete"],
+                "entityCounts": {}, "cities": [], "members": list(members)}
+
+    placeholders = ",".join("?" for _ in members)
+    params = members
+    reasons: list[str] = []
+    combined_counts: dict[str, int] = {}
+    cities: set[str] = set()
+    allowed_group_reasons = (
+        "shared-entity:", "shared-city-output:", "shared-agency-dependency",
+        "trip-dependency-closure-incomplete", "stop-time-stop-ownership-incomplete",
+        "city-stop-membership-ownership-incomplete",
+    )
+    for provider_id in members:
+        result = ownership_evidence(connection, provider_id)
+        for reason in result["reasons"]:
+            if not any(reason.startswith(prefix) for prefix in allowed_group_reasons):
+                reasons.append(f"{provider_id}:{reason}")
+        cities.update(result["cities"])
+        for entity_type, count in result["entityCounts"].items():
+            combined_counts[entity_type] = combined_counts.get(entity_type, 0) + count
+
+    external_entity = connection.execute(
+        f"""SELECT mine.entity_type FROM provider_entities mine
+             JOIN provider_entities other ON other.entity_type=mine.entity_type
+               AND other.key_1=mine.key_1 AND other.provider_id NOT IN ({placeholders})
+             WHERE mine.provider_id IN ({placeholders}) LIMIT 1""",
+        params + params,
+    ).fetchone()
+    if external_entity:
+        reasons.append(f"merge-group-entity-shared-outside-group:{external_entity[0]}")
+
+    internal_entity = connection.execute(
+        f"""SELECT mine.entity_type FROM provider_entities mine
+             JOIN provider_entities other ON other.entity_type=mine.entity_type
+               AND other.key_1=mine.key_1 AND other.provider_id<>mine.provider_id
+               AND other.provider_id IN ({placeholders})
+             WHERE mine.provider_id IN ({placeholders}) LIMIT 1""",
+        params + params,
+    ).fetchone()
+    if internal_entity:
+        reasons.append(
+            f"merge-group-shared-sql-identity-requires-deduplication:{internal_entity[0]}"
+        )
+
+    external_city = connection.execute(
+        f"""SELECT mine.city_id FROM provider_city_modes mine
+             JOIN provider_city_modes other ON other.city_id=mine.city_id
+               AND other.provider_id NOT IN ({placeholders})
+             WHERE mine.provider_id IN ({placeholders})
+             UNION ALL
+             SELECT mine.city_id FROM provider_city_stops mine
+             JOIN provider_city_stops other ON other.city_id=mine.city_id
+               AND other.provider_id NOT IN ({placeholders})
+             WHERE mine.provider_id IN ({placeholders}) LIMIT 1""",
+        params + params + params + params,
+    ).fetchone()
+    if external_city:
+        reasons.append(f"merge-group-city-shared-outside-group:{external_city[0]}")
+
+    external_agency = connection.execute(
+        f"""SELECT mine.agency_id FROM routes mine
+             JOIN provider_entities mine_owner ON mine_owner.entity_type='routes'
+               AND mine_owner.key_1=mine.route_id AND mine_owner.provider_id IN ({placeholders})
+             JOIN routes other ON other.agency_id=mine.agency_id AND other.route_id<>mine.route_id
+             JOIN provider_entities other_owner ON other_owner.entity_type='routes'
+               AND other_owner.key_1=other.route_id AND other_owner.provider_id NOT IN ({placeholders})
+             WHERE mine.agency_id<>'' LIMIT 1""",
+        params + params,
+    ).fetchone()
+    if external_agency:
+        reasons.append(f"merge-group-agency-shared-outside-group:{external_agency[0]}")
+
+    internal_agency = connection.execute(
+        f"""SELECT mine.agency_id FROM routes mine
+             JOIN provider_entities mine_owner ON mine_owner.entity_type='routes'
+               AND mine_owner.key_1=mine.route_id AND mine_owner.provider_id IN ({placeholders})
+             JOIN routes other ON other.agency_id=mine.agency_id AND other.route_id<>mine.route_id
+             JOIN provider_entities other_owner ON other_owner.entity_type='routes'
+               AND other_owner.key_1=other.route_id AND other_owner.provider_id IN ({placeholders})
+             WHERE mine.agency_id<>'' AND mine_owner.provider_id<>other_owner.provider_id LIMIT 1""",
+        params + params,
+    ).fetchone()
+    if internal_agency:
+        reasons.append(f"merge-group-agency-id-shared:{internal_agency[0]}")
+
+    if connection.execute(
+        f"""SELECT 1 FROM trips t
+             JOIN provider_entities trip_owner ON trip_owner.entity_type='trips'
+               AND trip_owner.key_1=t.trip_id AND trip_owner.provider_id IN ({placeholders})
+             WHERE NOT EXISTS (SELECT 1 FROM stop_times st WHERE st.trip_id=t.trip_id)
+               OR NOT EXISTS (SELECT 1 FROM provider_entities r WHERE r.entity_type='routes'
+                   AND r.key_1=t.route_id AND r.provider_id IN ({placeholders}))
+               OR (NOT EXISTS (SELECT 1 FROM provider_entities c WHERE c.entity_type='calendar'
+                     AND c.key_1=t.service_id AND c.provider_id IN ({placeholders}))
+                   AND NOT EXISTS (SELECT 1 FROM provider_entities d WHERE d.entity_type='calendar_dates'
+                     AND d.key_1=t.service_id AND d.provider_id IN ({placeholders})))
+             LIMIT 1""",
+        params * 4,
+    ).fetchone():
+        reasons.append("merge-group-trip-dependency-closure-incomplete")
+
+    if connection.execute(
+        f"""SELECT 1 FROM stop_times st
+             JOIN provider_entities trip_owner ON trip_owner.entity_type='trips'
+               AND trip_owner.key_1=st.trip_id AND trip_owner.provider_id IN ({placeholders})
+             WHERE NOT EXISTS (SELECT 1 FROM provider_entities stop_owner
+                 WHERE stop_owner.entity_type='raw_stops' AND stop_owner.key_1=st.raw_stop_id
+                   AND stop_owner.provider_id IN ({placeholders})) LIMIT 1""",
+        params * 2,
+    ).fetchone():
+        reasons.append("merge-group-stop-time-ownership-incomplete")
+
+    if connection.execute(
+        f"""SELECT 1 FROM provider_city_stops s
+             WHERE s.provider_id IN ({placeholders}) AND NOT EXISTS (
+               SELECT 1 FROM provider_entities e WHERE e.entity_type='raw_stops'
+                 AND e.key_1=s.stop_id AND e.provider_id IN ({placeholders})) LIMIT 1""",
+        params * 2,
+    ).fetchone():
+        reasons.append("merge-group-city-stop-membership-ownership-incomplete")
+
+    if not cities:
+        reasons.append("merge-group-city-output-dependency-missing")
+    for city_id in cities:
+        rows = connection.execute(
+            "SELECT DISTINCT mode,timezone FROM provider_city_modes WHERE city_id=?", (city_id,),
+        ).fetchall()
+        if len(rows) != 1:
+            reasons.append(f"merge-group-city-mode-conflict:{city_id}")
+
+    return {"verified": not reasons, "reasons": sorted(set(reasons)),
+            "entityCounts": combined_counts, "cities": sorted(cities), "members": list(members)}
+
+
 def scoped_operation_evidence(
     connection: sqlite3.Connection,
     provider_id: str,
@@ -243,10 +428,26 @@ def scoped_operation_evidence(
     stop_data_sealed: bool,
     dependency_fingerprints: Mapping[str, str],
     stop_data_sha256: str | None,
+    group_members: tuple[str, ...] | list[str] | None = None,
+    group_active_members: tuple[str, ...] | list[str] | None = None,
+    verified_group_ownership: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Combine family, ownership, calendar, and published-output evidence."""
     result = classify_sql_adapter(config, source_role)
-    ownership = ownership_evidence(connection, provider_id)
+    members = tuple(sorted(set(group_members or (provider_id,))))
+    active_members = tuple(member for member in members if connection.execute(
+        "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
+    ).fetchone())
+    if len(members) > 1:
+        ownership = (dict(verified_group_ownership) if verified_group_ownership is not None
+                     else group_ownership_evidence(connection, active_members))
+        if ownership.get("members") != list(active_members):
+            ownership = ownership | {
+                "verified": False,
+                "reasons": sorted(set(ownership.get("reasons", [])) | {"merge-group-ownership-membership-mismatch"}),
+            }
+    else:
+        ownership = ownership_evidence(connection, provider_id)
     blockers = list(result["reasons"])
     if not ownership["verified"]:
         blockers.extend(ownership["reasons"])
@@ -275,6 +476,10 @@ def scoped_operation_evidence(
         "dependencyFingerprints": dict(dependency_fingerprints),
         "stopDataSealed": stop_data_sealed,
         "stopDataSHA256": stop_data_sha256,
+        "mergeGroupMembers": list(members) if len(members) > 1 else [],
+        "mergeGroupActiveMembers": sorted(set(group_active_members or ())) if len(members) > 1 else [],
+        "mergeGroupOwnershipMembers": ownership.get("members", []) if len(members) > 1 else [],
+        "mergeGroupOwnershipVerified": ownership["verified"] if len(members) > 1 else None,
         "blockers": sorted(set(blockers)),
     }
 

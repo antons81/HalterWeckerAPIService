@@ -115,9 +115,13 @@ class UnifiedSQLiteTests(unittest.TestCase):
         release = release or self.release
         sources = sources or self.sources
         published = {}
+        skipped_sources = {}
+        registry = stage.source_registry(stage.REPO)
         for name, entry in sources.items():
             capabilities = ["REUSE"]
-            adapter = stage.source_registry(stage.REPO).get(name, {})
+            adapter = registry.get(name, {})
+            group_members = stage.configured_group_members(registry, name)
+            grouped = len(group_members) > 1
             from scripts.bootstrap_incremental_baseline import source_role
 
             role, ownership = source_role(name, adapter)
@@ -130,14 +134,45 @@ class UnifiedSQLiteTests(unittest.TestCase):
                 "expectsSqlTripOwnership": ownership,
                 "sqlOwnershipWitness": ownership,
             }
+            if grouped:
+                active_members = sorted(member for member in sources if member in group_members)
+                for missing_member in sorted(set(group_members) - set(active_members)):
+                    skipped_sources[missing_member] = {
+                        "status": "skipped-unavailable",
+                        "classification": "optional",
+                        "reason": "not-in-fixture-baseline",
+                    }
+                published[name].update({
+                    "mergeGroup": adapter["mergeGroup"],
+                    "mergeGroupMembers": list(group_members),
+                    "mergeGroupActiveMembers": active_members,
+                    "publishedOutputEvidence": {
+                        "scopedCapability": True,
+                        "mergeGroupMembers": list(group_members),
+                        "mergeGroupActiveMembers": active_members,
+                        "mergeGroupOwnershipMembers": active_members,
+                        "mergeGroupOwnershipVerified": True,
+                    },
+                })
         (release / "release-metadata.json").write_text(json.dumps({
             "releaseID": release.name,
             "sourceArtifacts": {name: {"sha256": entry["sha256"]} for name, entry in sources.items()},
-            "incrementalBuild": evidence(published),
+            "skippedSources": skipped_sources,
+            "incrementalBuild": evidence(published, skippedSources=skipped_sources),
         }))
 
     def write_inputs(self, **overrides):
-        self.input.write_text(json.dumps(evidence(self.sources, diskEstimates={
+        candidate_sources = {}
+        registry = stage.source_registry(stage.REPO)
+        for provider, entry in self.sources.items():
+            group_members = stage.configured_group_members(registry, provider)
+            if len(group_members) > 1:
+                entry = entry | {
+                    "mergeGroup": registry[provider]["mergeGroup"],
+                    "mergeGroupMembers": list(group_members),
+                }
+            candidate_sources[provider] = entry
+        self.input.write_text(json.dumps(evidence(candidate_sources, diskEstimates={
             "candidateDatabaseBytes": 2 * GIB, "artifactsBytes": 0,
             "beforeCloneWorkspaceBytes": 20 * GIB, "workspaceBytes": 2 * GIB,
         }, **overrides)))
@@ -248,6 +283,150 @@ class UnifiedSQLiteTests(unittest.TestCase):
                                      sorted(canonical.execute(f"SELECT * FROM {table}")))
             self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_shared_merge_group_update_is_atomic_and_matches_full_build(self):
+        providers = ("cta-chicago", "stm-montreal")
+        previous_city_values = {provider: PROVIDERS[provider] for provider in providers}
+        self.addCleanup(lambda: PROVIDERS.update(previous_city_values))
+        for provider in providers:
+            PROVIDERS[provider] = ["shared-group-city"]
+            self.registry[provider] = self.registry[provider] | {
+                "mergeGroup": "fixture-shared-city",
+                "timezone": "Europe/Berlin",
+                "mode": "canonical",
+            }
+            self.set_feed(provider, 2, f"{provider}-group-baseline")
+
+        self.db.unlink()
+        self.make_full(self.db, self.sources)
+        self.set_feed("cta-chicago", 3, "cta-group-update")
+        self.set_feed("stm-montreal", 2, "stm-group-unchanged")
+
+        registry = stage.source_registry(stage.REPO)
+        for provider in providers:
+            registry[provider] = self.registry[provider]
+
+        adapters = {}
+        for provider in providers:
+            config = self.registry[provider]
+            archive = self.root / self.sources[provider]["path"]
+            membership = self.root / self.sources[provider]["sqliteMemberships"]["path"]
+            adapters[provider] = {
+                "kind": "external",
+                "identifierPrefix": config["identifierPrefix"],
+                "stopPrefix": config["stopPrefix"],
+                "timezone": config["timezone"],
+                "mode": config["mode"],
+                "publicIdentifierPrefix": config.get("publicIdentifierPrefix", ""),
+                "agencyID": None,
+                "archives": [str(archive)],
+                "cities": json.loads(membership.read_text()),
+                "normalized": None,
+                "pinnedInputs": {
+                    str(archive): stage.identity(archive),
+                    str(membership): stage.identity(membership),
+                },
+            }
+
+        candidate_directory = self.root / "shared-group-candidate"
+        candidate_directory.mkdir()
+        candidate_database = candidate_directory / stage.DATABASE
+        job = {
+            "work": {provider: stage.Operation.SCOPED_UPDATE for provider in providers},
+            "adapters": adapters,
+            "calendarAdapters": {},
+            "calendarEvidence": {},
+            "windows": {provider: self.sources[provider]["requiredWindow"] for provider in providers},
+            "releaseID": "shared-group-candidate",
+            "databaseVersion": "fixture-database-version",
+        }
+        with patch.object(stage, "source_registry", return_value=registry):
+            metrics = stage.build_database(self.db, candidate_database, job)
+
+        full = self.root / "shared-group-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(candidate_database)) as scoped, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+            self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
+        self.assertEqual(metrics["rows"]["deleted_stop_times"], 8)
+
+    def test_scoped_gtfs_import_preserves_callers_transaction_for_rollback(self):
+        transaction_database = self.root / "transaction-probe.sqlite"
+        transaction_database.write_bytes(self.db.read_bytes())
+        feed = self.root / "transaction-probe.zip"
+        make_feed(feed, "transaction-probe", 2)
+
+        connection = sqlite3.connect(transaction_database)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "INSERT INTO metadata(key, value) VALUES ('rollbackProbe', 'pending')",
+            )
+            with zipfile.ZipFile(feed) as archive:
+                populate_gtfs(
+                    connection,
+                    archive,
+                    identifier_prefix="transaction:",
+                    stop_id_prefix="transaction:",
+                    provider_id="transaction-probe",
+                    commit=False,
+                )
+            self.assertTrue(connection.in_transaction)
+            connection.rollback()
+        finally:
+            connection.close()
+
+        with closing(stage.open_readonly(transaction_database)) as reopened:
+            self.assertIsNone(reopened.execute(
+                "SELECT value FROM metadata WHERE key='rollbackProbe'",
+            ).fetchone())
+            self.assertIsNone(reopened.execute(
+                "SELECT 1 FROM provider_entities WHERE provider_id='transaction-probe' LIMIT 1",
+            ).fetchone())
+
+    def test_shared_merge_group_execute_keeps_baseline_immutable_and_matches_full_build(self):
+        providers = ("ttc-surface", "ttc-subway")
+        previous_city_values = {provider: PROVIDERS.get(provider) for provider in providers}
+        self.addCleanup(lambda: PROVIDERS.update(previous_city_values))
+        for provider in providers:
+            adapter = self.registry[provider]
+            PROVIDERS[provider] = [
+                city["id"] for city in stage.load_external_cities(adapter["source"], stage.REPO)
+            ]
+            self.set_feed(provider, 2, f"{provider}-group-baseline")
+
+        self.db.unlink()
+        self.make_full(self.db, self.sources)
+        self.save_baseline()
+        self.baseline_sha = content(self.db)
+
+        self.set_feed("ttc-surface", 3, "ttc-surface-group-update")
+        self.write_inputs()
+        report = self.build()
+        self.assertEqual(report["plan"]["operation"], stage.Operation.SCOPED_UPDATE)
+        for provider in providers:
+            self.assertEqual(
+                report["sqliteWork"][provider], stage.Operation.SCOPED_UPDATE,
+            )
+
+        full = self.root / "shared-group-execute-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+            self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
+        self.assertEqual(content(self.db), self.baseline_sha)
 
     def test_austrian_sql_importer_is_not_advertised_as_end_to_end_scoped(self):
         for provider in ("vor", "ooevv"):
@@ -463,6 +642,51 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.assertEqual(calendar_adapters[provider]["archives"], [str(updated)])
         self.assertEqual(proofs[provider]["expectedRawSHA256"], content(updated))
 
+    def test_calendar_only_import_merges_composite_members_without_merging_full_zips(self):
+        provider = "cta-chicago"
+        prefix = self.registry[provider]["identifierPrefix"]
+        first = self.root / "calendar-component-a.zip"
+        second = self.root / "calendar-component-b.zip"
+        make_feed(first, "component-a", 2)
+        make_feed(second, "component-b", 2)
+        adapter = {
+            "kind": "external",
+            "sqlEnabled": True,
+            "identifierPrefix": prefix,
+            "archives": [str(first), str(second)],
+            "pinnedInputs": {},
+        }
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            stage.import_provider_calendar(connection, provider, adapter)
+            connection.commit()
+        with closing(stage.open_readonly(self.db)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM calendar WHERE service_id=?", (prefix + "svc",),
+            ).fetchone(), (1,))
+        self.assertFalse((self.root / "bundle.zip").exists())
+
+        with closing(sqlite3.connect(self.db)) as connection:
+            original_rows = connection.execute(
+                "SELECT * FROM calendar WHERE service_id=?", (prefix + "svc",),
+            ).fetchall()
+        conflicting = self.root / "calendar-component-conflicting.zip"
+        calendar = (
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+            "svc,0,1,1,1,1,1,1,20261001,20261231\n"
+        )
+        rewrite_calendar_feed(second, conflicting, calendar=calendar, calendar_dates=None)
+        adapter["archives"] = [str(first), str(conflicting)]
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(stage.BuildBlocked, "conflicting duplicate calendar service"):
+                stage.import_provider_calendar(connection, provider, adapter)
+            connection.rollback()
+        with closing(stage.open_readonly(self.db)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT * FROM calendar WHERE service_id=?", (prefix + "svc",),
+            ).fetchall(), original_rows)
+
     def test_optional_source_removal_is_not_enabled_by_importer_family(self):
         baseline = json.loads(self.input.read_text())
         baseline["sources"].pop("cta-chicago")
@@ -472,6 +696,21 @@ class UnifiedSQLiteTests(unittest.TestCase):
         with self.assertRaisesRegex(stage.BuildBlocked, "removal-not-proven-by-bootstrap"):
             stage.execute(self.args)
         self.assert_discarded()
+
+    def test_merge_group_worker_rejects_partial_updates_and_removal(self):
+        registry = stage.source_registry(stage.REPO)
+        members = stage.configured_group_members(registry, "ttc-surface")
+        self.assertEqual(set(members), {"ttc-surface", "ttc-subway"})
+        with self.assertRaisesRegex(stage.BuildBlocked, "structural merge-group job is incomplete"):
+            stage.validate_group_operation_closure({
+                "ttc-surface": stage.Operation.SCOPED_UPDATE,
+                "ttc-subway": stage.Operation.REUSE,
+            }, registry)
+        with self.assertRaisesRegex(stage.BuildBlocked, "merge-group source removal is not supported"):
+            stage.validate_group_operation_closure({
+                "ttc-surface": stage.Operation.REMOVE_SOURCE,
+                "ttc-subway": stage.Operation.REUSE,
+            }, registry)
 
     def test_calendar_only_keeps_structure_and_previous_service_date(self):
         provider = "cta-chicago"
@@ -530,7 +769,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
         component = {"path": compound["path"], "sha256": compound["sha256"], "status": "verified"}
         compound["components"] = {key: component for key in self.registry["mta-ny-nyct-bus"]["components"]}
         self.write_inputs()
-        with self.assertRaisesRegex(stage.BuildBlocked, "unsupported incremental importer family"):
+        with self.assertRaisesRegex(stage.BuildBlocked, "atomic-merge-group-input-unavailable"):
             stage.execute(self.args)
         self.assert_discarded()
 
@@ -570,7 +809,9 @@ class UnifiedSQLiteTests(unittest.TestCase):
         normalized_sha = content(normalized)
         row = self.registry[provider]["source"]
         recipe = {"componentIDs": [], "fingerprint": stage.content_key({
-            "config": row, "cities": stage.load_external_cities(row, stage.REPO),
+            "config": row,
+            "cities": stage.load_external_cities(row, stage.REPO),
+            "mergeGroupMembers": (),
         }, "phase2-provider-config")}
         manifest = stage.Manifest.parse(evidence(self.sources), baseline=False)
         receipt = base / "phase2-artifacts.json"

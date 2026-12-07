@@ -4,13 +4,20 @@ Created by Anton on 2026-12-07.
 """
 
 import unittest
+import sqlite3
 from collections import Counter
 from pathlib import Path
 
 from scripts.artifact_reuse_evidence import source_matrix
 from scripts.bootstrap_incremental_baseline import source_role
 from scripts.incremental_unified_sqlite import source_registry
-from scripts.scoped_provider_operations import classify_sql_adapter, configured_family
+from scripts.scoped_provider_operations import (
+    classify_sql_adapter,
+    configured_family,
+    configured_group_members,
+    group_ownership_evidence,
+)
+from scripts.static_departures_ownership import ensure_ownership_schema, register_city_mode, register_city_stops, register_entities
 from scripts.verified_upstream_manifest import configured_inputs
 
 
@@ -18,6 +25,44 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ScopedProviderOperationTests(unittest.TestCase):
+    def test_group_ownership_allows_shared_city_outputs_but_fails_closed_on_unsafe_edges(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.executescript("""
+            CREATE TABLE raw_stops(stop_id TEXT PRIMARY KEY, canonical_stop_id TEXT);
+            CREATE TABLE routes(route_id TEXT PRIMARY KEY, agency_id TEXT);
+            CREATE TABLE trips(trip_id TEXT PRIMARY KEY, route_id TEXT, service_id TEXT, terminal_stop_id TEXT);
+            CREATE TABLE stop_times(trip_id TEXT, raw_stop_id TEXT, departure_seconds INTEGER);
+            CREATE TABLE calendar(service_id TEXT PRIMARY KEY);
+        """)
+        ensure_ownership_schema(connection)
+        for provider in ("feed-a", "feed-b"):
+            stop, route, trip, service = (f"{provider}:{kind}" for kind in ("stop", "route", "trip", "service"))
+            connection.execute("INSERT INTO raw_stops VALUES (?, ?)", (stop, stop))
+            connection.execute("INSERT INTO routes VALUES (?, '')", (route,))
+            connection.execute("INSERT INTO trips VALUES (?, ?, ?, '')", (trip, route, service))
+            connection.execute("INSERT INTO stop_times VALUES (?, ?, 3600)", (trip, stop))
+            connection.execute("INSERT INTO calendar VALUES (?)", (service,))
+            for entity, value in (("raw_stops", stop), ("routes", route), ("trips", trip), ("calendar", service)):
+                register_entities(connection, provider, entity, [(value,)])
+            register_city_stops(connection, provider, [("shared-city", stop)])
+            register_city_mode(connection, provider, "shared-city", "canonical", "Europe/Berlin",
+                               f"{provider}:", f"{provider}:")
+
+        members = ("feed-a", "feed-b")
+        self.assertTrue(group_ownership_evidence(connection, members)["verified"])
+
+        register_entities(connection, "feed-b", "raw_stops", [("feed-a:stop",)])
+        shared = group_ownership_evidence(connection, members)
+        self.assertFalse(shared["verified"])
+        self.assertIn("merge-group-shared-sql-identity-requires-deduplication:raw_stops", shared["reasons"])
+
+        connection.execute("DELETE FROM provider_entities WHERE provider_id='feed-b' AND key_1='feed-a:stop'")
+        register_city_mode(connection, "outside", "shared-city", "canonical", "Europe/Berlin")
+        external = group_ownership_evidence(connection, members)
+        self.assertFalse(external["verified"])
+        self.assertIn("merge-group-city-shared-outside-group:shared-city", external["reasons"])
+
     def test_all_configured_inputs_have_an_explicit_importer_or_generator_family(self):
         rows = list(source_matrix(ROOT))
         self.assertEqual(len(rows), 115)
@@ -31,7 +76,14 @@ class ScopedProviderOperationTests(unittest.TestCase):
         self.assertEqual(counts["importer:external-composite"], 1)
         self.assertEqual(counts["importer:austrian-source-v1"], 8)
         self.assertEqual(counts["importer:germany-canonical-v1"], 1)
-        self.assertEqual(sum(row["scopedImplementation"] == "supported" for row in rows), 59)
+        self.assertEqual(sum(row["scopedImplementation"] == "supported" for row in rows), 97)
+        self.assertEqual(sum(
+            row["importerFamily"] == "importer:external-isolated-v1"
+            and row["scopedImplementation"] == "supported" for row in rows
+        ), 59)
+        groups = {row["mergeGroup"] for row in rows if row["mergeGroup"]}
+        self.assertEqual(len(groups), 6)
+        self.assertEqual(sum(bool(row["mergeGroup"]) for row in rows), 38)
 
     def test_isolated_family_is_config_derived_and_special_families_fail_closed(self):
         registry = source_registry(ROOT)
@@ -43,7 +95,7 @@ class ScopedProviderOperationTests(unittest.TestCase):
             self.assertTrue(observed[provider]["implementationSupported"], provider)
             self.assertEqual(observed[provider]["importerFamily"], "external-isolated-v1")
 
-        for provider in ("wmata-bus", "mbta-boston", "mta-ny-nyct-bus", "511-bay-area", "kyiv"):
+        for provider in ("mbta-boston", "511-bay-area", "kyiv"):
             role, _ = source_role(provider, inputs[provider])
             result = classify_sql_adapter(registry[provider], role)
             self.assertFalse(result["implementationSupported"], provider)
@@ -55,6 +107,14 @@ class ScopedProviderOperationTests(unittest.TestCase):
             self.assertTrue(result["sqliteImporterSupported"], provider)
             self.assertFalse(result["implementationSupported"], provider)
             self.assertIn("incremental-provider-artifact-family-not-integrated", result["reasons"])
+
+        for provider in ("wmata-bus", "finland-hsl", "poland-krakow-a", "mta-ny-nyct-bus"):
+            role, _ = source_role(provider, inputs[provider])
+            result = classify_sql_adapter(registry[provider], role)
+            self.assertTrue(result["implementationSupported"], provider)
+            self.assertTrue(result["localEquivalenceVerified"], provider)
+            self.assertTrue(registry[provider]["mergeGroup"])
+            self.assertIn(provider, configured_group_members(registry, provider))
 
     def test_source_matrix_distinguishes_implementation_local_and_production_evidence(self):
         rows = {row["sourceID"]: row for row in source_matrix(ROOT)}
@@ -75,7 +135,10 @@ class ScopedProviderOperationTests(unittest.TestCase):
         self.assertEqual(poland["availabilityPolicy"], "optional")
         finland = rows["finland-hsl"]
         self.assertIn("mergeGroup=finland", finland["sharedDependencies"])
-        self.assertEqual(finland["scopedImplementation"], "unsupported")
+        self.assertEqual(finland["scopedImplementation"], "supported")
+        self.assertEqual(finland["mergeGroupSize"], 26)
+        self.assertIn("Atomic complete-group", finland["scopedUpdate"])
+        self.assertEqual(rows["mta-ny-nyct-bus"]["scopedImplementation"], "supported")
         germany = rows["germany"]
         self.assertEqual(germany["sqliteImporter"], "implemented")
         self.assertEqual(germany["scopedImplementation"], "unsupported")

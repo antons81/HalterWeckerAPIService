@@ -39,7 +39,11 @@ from scripts.static_departures_ownership import (
     register_city_mode,
     register_city_stops,
 )
-from scripts.scoped_provider_operations import classify_sql_adapter
+from scripts.scoped_provider_operations import (
+    classify_sql_adapter,
+    configured_group_members,
+    group_ownership_evidence,
+)
 
 from scripts.incremental_workspace import workspace
 
@@ -164,7 +168,7 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
     normalized = None
     pinned = [*archive, city_path]
     if "phase2Receipt" in raw:
-        if adapter["kind"] != "external" or adapter["agencyID"] or adapter["mergeGroup"] or len(archive) != 1:
+        if adapter["kind"] != "external" or adapter["agencyID"] or len(archive) != 1:
             raise BuildBlocked(f"{source_id}: Phase 2 normalization does not cover this adapter")
         receipt_path = verified_input(root, raw["phase2Receipt"])
         receipt = read_object(receipt_path)
@@ -175,8 +179,11 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
             raise BuildBlocked(f"{source_id}: unrecognized Phase 2 generator evidence")
         entry = receipt.get("sources", {}).get(source_id, {})
         config = adapter["source"]
+        group_members = configured_group_members(source_registry(REPO), source_id)
         recipe = {"componentIDs": order, "fingerprint": content_key({
-            "config": config, "cities": load_external_cities(config, REPO),
+            "config": config,
+            "cities": load_external_cities(config, REPO),
+            "mergeGroupMembers": group_members if len(group_members) > 1 else (),
         }, "phase2-provider-config")}
         if entry.get("structuralKeys", {}).get("normalization") != structural_keys(source, recipe)["normalization"]:
             raise BuildBlocked(f"{source_id}: normalized input does not match the planned archive")
@@ -196,8 +203,7 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
 def calendar_adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path) -> dict:
     supported = adapter.get("kind") == "germany" or (
         adapter.get("kind") == "external" and adapter.get("sqlEnabled") is True
-        and not adapter.get("components") and not adapter.get("agencyID")
-        and not adapter.get("mergeGroup")
+        and not adapter.get("agencyID")
     )
     if not supported:
         raise BuildBlocked(f"{source_id}: calendar-only importer is unsupported")
@@ -208,6 +214,7 @@ def calendar_adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path
     archives = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
     fields = ("identifierPrefix", "agencyID")
     return {name: adapter[name] for name in fields if name in adapter} | {
+        "kind": adapter.get("kind"),
         "archives": [str(path) for path in archives],
         "pinnedInputs": {str(path): identity(path) for path in archives},
     }
@@ -218,14 +225,14 @@ def import_provider_calendar(
     provider: str,
     adapter: dict,
 ) -> None:
-    """Replace only calendar rows owned by one isolated provider."""
+    """Replace calendar rows owned by one provider inside the candidate transaction."""
     if adapter.get("kind") not in {"external", "germany"}:
         raise BuildBlocked(f"{provider}: calendar-only importer is unsupported")
     if adapter.get("kind") == "external" and adapter.get("sqlEnabled") is not True:
         raise BuildBlocked(f"{provider}: package-only source requires a full rebuild")
     archive_paths = [Path(path) for path in adapter["archives"]]
-    if len(archive_paths) != 1:
-        raise BuildBlocked(f"{provider}: composite calendar inputs require a bounded adapter")
+    if not archive_paths:
+        raise BuildBlocked(f"{provider}: calendar input archive is missing")
 
     names = ("phase3_calendar_new", "phase3_calendar_dates_new", "phase3_calendar_services_new",
              "phase3_calendar_services_old")
@@ -244,32 +251,51 @@ def import_provider_calendar(
 
     try:
         prefix = adapter.get("identifierPrefix", "")
-        with zipfile.ZipFile(archive_paths[0]) as selected:
-            members = set(selected.namelist())
-            if not {"calendar.txt", "calendar_dates.txt"} & members:
-                raise BuildBlocked(f"{provider}: candidate contains no calendar tables")
-            if "calendar.txt" in members:
-                connection.executemany(
-                    "INSERT INTO phase3_calendar_new VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        (prefix + str(row.get("service_id", "")).strip(),
-                         str(row.get("start_date", "")).strip(), str(row.get("end_date", "")).strip(),
-                         *(int(row.get(day, "0") or 0) for day in
-                           ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")))
-                        for row in gtfs_rows(selected, "calendar.txt")
-                        if str(row.get("service_id", "")).strip()
-                    ),
-                )
-            if "calendar_dates.txt" in members:
-                connection.executemany(
-                    "INSERT INTO phase3_calendar_dates_new VALUES (?, ?, ?)",
-                    (
-                        (prefix + str(row.get("service_id", "")).strip(),
-                         str(row.get("date", "")).strip(), int(row.get("exception_type", "0") or 0))
-                        for row in gtfs_rows(selected, "calendar_dates.txt")
-                        if str(row.get("service_id", "")).strip() and str(row.get("date", "")).strip()
-                    ),
-                )
+        saw_calendar_table = False
+        for archive_path in archive_paths:
+            with zipfile.ZipFile(archive_path) as selected:
+                members = set(selected.namelist())
+                if {"calendar.txt", "calendar_dates.txt"} & members:
+                    saw_calendar_table = True
+                if "calendar.txt" in members:
+                    for row in gtfs_rows(selected, "calendar.txt"):
+                        service_id = prefix + str(row.get("service_id", "")).strip()
+                        if not service_id:
+                            continue
+                        values = (
+                            service_id,
+                            str(row.get("start_date", "")).strip(),
+                            str(row.get("end_date", "")).strip(),
+                            *(int(row.get(day, "0") or 0) for day in
+                              ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")),
+                        )
+                        existing = connection.execute(
+                            "SELECT * FROM phase3_calendar_new WHERE service_id=?", (service_id,),
+                        ).fetchone()
+                        if existing is not None and tuple(existing) != values:
+                            raise BuildBlocked(f"{provider}: conflicting duplicate calendar service {service_id}")
+                        if existing is None:
+                            connection.execute("INSERT INTO phase3_calendar_new VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                               values)
+                if "calendar_dates.txt" in members:
+                    for row in gtfs_rows(selected, "calendar_dates.txt"):
+                        service_id = prefix + str(row.get("service_id", "")).strip()
+                        service_date = str(row.get("date", "")).strip()
+                        if not service_id or not service_date:
+                            continue
+                        values = (service_id, service_date, int(row.get("exception_type", "0") or 0))
+                        existing = connection.execute(
+                            """SELECT * FROM phase3_calendar_dates_new
+                               WHERE service_id=? AND service_date=?""", values[:2],
+                        ).fetchone()
+                        if existing is not None and tuple(existing) != values:
+                            raise BuildBlocked(
+                                f"{provider}: conflicting duplicate calendar exception {service_id}/{service_date}"
+                            )
+                        if existing is None:
+                            connection.execute("INSERT INTO phase3_calendar_dates_new VALUES (?, ?, ?)", values)
+        if not saw_calendar_table:
+            raise BuildBlocked(f"{provider}: candidate contains no calendar tables")
 
         invalid_calendar = connection.execute(
             """SELECT 1 FROM phase3_calendar_new
@@ -416,6 +442,8 @@ def update_window(
     provider: str,
     window: dict,
     calendar_evidence: dict | None = None,
+    *,
+    commit: bool = True,
 ) -> None:
     from scripts.incremental_build_planner import Window
 
@@ -483,7 +511,7 @@ def update_window(
     ).fetchone()[0] or 0
     # Include overnight service and allow for the local DST transition.
     lookback = [dates.start - timedelta(days=offset) for offset in range(max_departure // 86400 + 1, 0, -1)]
-    populate_active_services(connection, [*lookback, *requested], [provider])
+    populate_active_services(connection, [*lookback, *requested], [provider], commit=False)
     missing = uncovered_calendar_dates(connection, provider, requested)
     missing = [day for day in missing if day.isoformat() not in allowed_no_service]
     if missing:
@@ -491,6 +519,8 @@ def update_window(
             f"{provider}: calendar coverage is unproven for "
             f"{missing[0].isoformat()} through {missing[-1].isoformat()}"
         )
+    if commit:
+        connection.commit()
 
 
 
@@ -520,7 +550,7 @@ def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict
         with closing(NormalizedProviderContext.from_database(path)) as normalized, zipfile.ZipFile(
             adapter["archives"][0],
         ) as raw:
-            populate_gtfs(connection, CanonicalTripsInput(normalized, raw), **parameters)
+            populate_gtfs(connection, CanonicalTripsInput(normalized, raw), commit=False, **parameters)
     else:
         archives = [Path(path) for path in adapter["archives"]]
         bundle = workspace / "bundle.zip"
@@ -536,7 +566,7 @@ def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict
                     sys.path.pop(0)
                 archive = bundle
             with zipfile.ZipFile(archive) as feed, closing(agency_scoped_archive(feed, adapter.get("agencyID"))) as selected:
-                populate_gtfs(connection, selected, **parameters)
+                populate_gtfs(connection, selected, commit=False, **parameters)
         finally:
             bundle.unlink(missing_ok=True)
     for path, expected in adapter["pinnedInputs"].items():
@@ -644,6 +674,25 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
         work = job["work"]
         removed = [key for key, value in work.items() if value in (Operation.SCOPED_UPDATE, Operation.REMOVE_SOURCE)]
         imported = list(job["adapters"])
+        registry = source_registry(REPO)
+        changed_groups = {
+            configured_group_members(registry, provider)
+            for provider in set(removed) | set(imported)
+            if len(configured_group_members(registry, provider)) > 1
+        }
+        for configured_members in changed_groups:
+            active_members = tuple(
+                member for member in configured_members
+                if connection.execute(
+                    "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
+                ).fetchone()
+            )
+            if active_members:
+                ownership = group_ownership_evidence(connection, active_members)
+                if not ownership["verified"]:
+                    raise BuildBlocked(
+                        "published merge-group ownership is not closed: " + ", ".join(ownership["reasons"])
+                    )
         metrics["before"] = database_stats(connection)
         metrics["baseline_bytes"] = source.stat().st_size
         total = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0]
@@ -660,6 +709,7 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
             raise BuildBlocked("structural scope lacks verified provider ownership")
         connection.execute("CREATE TEMP TABLE phase3_stops(stop_id TEXT PRIMARY KEY) WITHOUT ROWID")
         connection.execute("CREATE TEMP TABLE phase3_agencies(agency_id TEXT PRIMARY KEY) WITHOUT ROWID")
+        connection.execute("BEGIN IMMEDIATE")
         for provider in removed:
             track_keys(connection, provider)
         with timed(metrics, "delete"):
@@ -694,7 +744,7 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
                     (SELECT p.stop_id FROM raw_stops p WHERE p.stop_id=raw_stops.parent_station), stop_id)
                     WHERE stop_id IN (SELECT stop_id FROM phase3_stops)
                        OR parent_station IN (SELECT stop_id FROM phase3_stops)""")
-                update_terminal_stops(connection, imported)
+                update_terminal_stops(connection, imported, commit=False)
                 cities.update(touched_ids(connection, imported))
                 for city in cities:
                     modes = connection.execute(
@@ -706,11 +756,18 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
                 rebuild_city_departure_modes(connection, cities)
                 connection.execute("""DELETE FROM agencies WHERE agency_id IN (SELECT agency_id FROM phase3_agencies)
                     AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=agencies.agency_id)""")
+                for configured_members in changed_groups:
+                    ownership = group_ownership_evidence(connection, configured_members)
+                    if not ownership["verified"]:
+                        raise BuildBlocked(
+                            "candidate merge-group ownership is not closed: " + ", ".join(ownership["reasons"])
+                        )
         with timed(metrics, "calendar"):
             for provider, adapter in job.get("calendarAdapters", {}).items():
                 import_provider_calendar(connection, provider, adapter)
             for provider, window in job["windows"].items():
-                update_window(connection, provider, window, job.get("calendarEvidence", {}).get(provider))
+                update_window(connection, provider, window, job.get("calendarEvidence", {}).get(provider),
+                              commit=False)
         connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
              (("releaseID", job["releaseID"]), ("databaseVersion", job["databaseVersion"]),
@@ -813,6 +870,33 @@ def preparation(
     return adapters, calendar_adapters, windows, calendar_evidence
 
 
+def validate_group_operation_closure(work: dict, registry: dict) -> None:
+    """Reject a worker job that omits any configured member of an atomic group."""
+    removals = [provider for provider, operation in work.items()
+                if operation == Operation.REMOVE_SOURCE
+                and len(configured_group_members(registry, provider)) > 1]
+    if removals:
+        raise BuildBlocked(f"shared merge-group source removal is not supported: {','.join(sorted(removals))}")
+    touched = {
+        provider for provider, operation in work.items()
+        if operation in {Operation.SCOPED_UPDATE, Operation.CALENDAR_ONLY, Operation.ADD_SOURCE}
+    }
+    checked: set[str] = set()
+    for provider in touched:
+        members = configured_group_members(registry, provider)
+        if len(members) < 2 or provider in checked:
+            continue
+        checked.update(members)
+        operations = {work.get(member) for member in members}
+        if Operation.SCOPED_UPDATE in operations or Operation.ADD_SOURCE in operations:
+            allowed = {Operation.SCOPED_UPDATE, Operation.ADD_SOURCE}
+            if not all(work.get(member) in allowed for member in members):
+                raise BuildBlocked(f"{provider}: structural merge-group job is incomplete")
+        elif Operation.CALENDAR_ONLY in operations:
+            if not all(work.get(member) == Operation.CALENDAR_ONLY for member in members):
+                raise BuildBlocked(f"{provider}: calendar merge-group job is incomplete")
+
+
 def sync_directory(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY)
     try:
@@ -844,6 +928,7 @@ def execute(args) -> dict:
         raise BuildBlocked("full rebuild required or input evidence incomplete: " +
                            ", ".join(plan["blockers"] + plan["fullRebuildReasons"]))
     work = {key: decision["effectiveWork"] for key, decision in plan["sources"].items()}
+    validate_group_operation_closure(work, source_registry(REPO))
     for provider, decision in plan["sources"].items():
         changes = decision.get("changedDependencies", [])
         if decision["reason"] == "structural-dependencies-changed" and changes == ["shapes"]:

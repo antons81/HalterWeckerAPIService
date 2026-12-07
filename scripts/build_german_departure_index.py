@@ -270,13 +270,14 @@ def populate_gtfs(
     stop_id_prefix: str = "",
     provider_id: str = DEFAULT_PROVIDER_ID,
     stage_runner: ImportStageRunner | None = None,
+    commit: bool = True,
 ) -> None:
     required = {"stops.txt", "routes.txt", "trips.txt", "stop_times.txt"}
     missing = required - set(archive.namelist())
     if missing:
         raise ValueError(f"GTFS archive is missing required files: {', '.join(sorted(missing))}")
 
-    connection.executescript(
+    connection.execute(
         """
         CREATE TABLE IF NOT EXISTS transfers (
             from_stop_id TEXT NOT NULL,
@@ -293,8 +294,11 @@ def populate_gtfs(
                 from_route_id, to_route_id
             )
         ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS transfers_by_stop
-            ON transfers(from_stop_id, to_stop_id);
+        """
+    )
+    connection.execute("CREATE INDEX IF NOT EXISTS transfers_by_stop ON transfers(from_stop_id, to_stop_id)")
+    connection.execute(
+        """
         CREATE TABLE IF NOT EXISTS pathways (
             pathway_id TEXT PRIMARY KEY,
             from_stop_id TEXT NOT NULL,
@@ -741,7 +745,8 @@ def populate_gtfs(
             "ownership:pathways",
             lambda: register_entities(connection, provider_id, "pathways", pathway_keys),
         )
-    connection.commit()
+    if commit:
+        connection.commit()
 
 
 def _normalized_provider_ids(provider_ids: Iterable[str] | None) -> tuple[str, ...] | None:
@@ -782,6 +787,8 @@ def populate_active_services(
     connection: sqlite3.Connection,
     dates: list[date],
     provider_ids: Iterable[str] | None = None,
+    *,
+    commit: bool = True,
 ) -> None:
     day_columns = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
     selected = _normalized_provider_ids(provider_ids)
@@ -816,12 +823,15 @@ def populate_active_services(
             WHERE service_date = ? AND exception_type = 1
               {calendar_dates_scope}
         """, (compact_date,) + (() if selected is None else selected))
-    connection.commit()
+    if commit:
+        connection.commit()
 
 
 def update_terminal_stops(
     connection: sqlite3.Connection,
     provider_ids: Iterable[str] | None = None,
+    *,
+    commit: bool = True,
 ) -> None:
     selected = _normalized_provider_ids(provider_ids)
     if selected == ():
@@ -918,7 +928,8 @@ def update_terminal_stops(
             """,
             update_params,
         )
-        connection.commit()
+        if commit:
+            connection.commit()
     finally:
         connection.set_progress_handler(None, 0)
         connection.execute("DROP TABLE IF EXISTS temp.terminal_stop_candidates")

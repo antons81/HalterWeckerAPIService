@@ -289,7 +289,12 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
 
 def make_evidence(release, repository, metadata):
     from scripts.artifact_reuse_evidence import generator_receipt
-    from scripts.scoped_provider_operations import ownership_evidence, scoped_operation_evidence
+    from scripts.scoped_provider_operations import (
+        configured_group_members,
+        group_ownership_evidence,
+        ownership_evidence,
+        scoped_operation_evidence,
+    )
 
     raw = accepted_records(release)
     provenance = dict(metadata.get("sourceArtifacts", {}))
@@ -311,6 +316,7 @@ def make_evidence(release, repository, metadata):
     if not {"stop-data", "gtfs-artifacts.json"} <= assets.keys():
         raise ValueError("missing mandatory release artifacts")
     sources = {}
+    group_ownership_results = {}
     database = release / "departures.sqlite"
     assert_sealed(database)
     database_checksum, database_size = artifact_provenance(database)
@@ -327,15 +333,30 @@ def make_evidence(release, repository, metadata):
                 raise ValueError(f"accepted digest differs from release provenance for {key}")
             config = registry.get(key, {})
             role, expects_sql_trips = source_role(key, config)
+            group_members = configured_group_members(registry, key)
+            grouped = len(group_members) > 1
+            group_active_members = tuple(sorted(
+                member for member in group_members if member in provenance
+            )) if grouped else ()
             has_trip_rows = bool(ownership and connection.execute(
                 "SELECT 1 FROM provider_entities WHERE provider_id=? AND entity_type='trips' LIMIT 1",
                 (key,),
             ).fetchone())
-            ownership_result = (
-                ownership_evidence(connection, key)
-                if has_trip_rows else {"verified": False, "reasons": ["provider-trip-ownership-missing"],
-                                       "entityCounts": {}, "cities": []}
-            )
+            if grouped and has_trip_rows:
+                ownership_members = tuple(member for member in group_members if connection.execute(
+                    "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
+                ).fetchone())
+                ownership_result = group_ownership_results.get(ownership_members)
+                if ownership_result is None:
+                    ownership_result = group_ownership_evidence(connection, ownership_members)
+                    group_ownership_results[ownership_members] = ownership_result
+            elif has_trip_rows:
+                ownership_result = ownership_evidence(connection, key)
+            else:
+                ownership_result = {
+                    "verified": False, "reasons": ["provider-trip-ownership-missing"],
+                    "entityCounts": {}, "cities": [],
+                }
             owned = bool(ownership_result.get("verified"))
             dates = witness_dates(connection, key) if owned else []
             window = published_window(connection, key, state, dates)
@@ -361,6 +382,9 @@ def make_evidence(release, repository, metadata):
                 stop_data_sealed="stop-data" in assets,
                 dependency_fingerprints=dependencies,
                 stop_data_sha256=assets.get("stop-data", {}).get("sha256"),
+                group_members=group_members if grouped else None,
+                group_active_members=group_active_members if grouped else None,
+                verified_group_ownership=ownership_result if grouped else None,
             ) if has_trip_rows else {
                 "schemaVersion": 1,
                 "importerFamily": config.get("kind", "unclassified"),
@@ -375,6 +399,10 @@ def make_evidence(release, repository, metadata):
                 "dependencyFingerprints": dependencies,
                 "stopDataSealed": "stop-data" in assets,
                 "stopDataSHA256": assets.get("stop-data", {}).get("sha256"),
+                "mergeGroupMembers": list(group_members) if grouped else [],
+                "mergeGroupActiveMembers": list(group_active_members) if grouped else [],
+                "mergeGroupOwnershipMembers": [],
+                "mergeGroupOwnershipVerified": False if grouped else None,
                 "blockers": ["provider-trip-ownership-missing"],
             }
             scope = bool(scope_evidence["supported"])
@@ -408,6 +436,10 @@ def make_evidence(release, repository, metadata):
                 "publishedServiceDates": dates,
                 "timezone": config.get("timezone"),
                 "namespace": {"identifierPrefix": config.get("identifierPrefix"), "stopPrefix": config.get("stopPrefix")},
+                "mergeGroup": config.get("mergeGroup"),
+                "mergeGroupMembers": list(group_members) if grouped else [],
+                "mergeGroupActiveMembers": list(group_active_members) if grouped else [],
+                "mergeGroupOwnershipMembers": ownership_result.get("members", []) if grouped else [],
                 "sqlOwnershipWitness": owned,
                 "sourceRole": role,
                 "expectsSqlTripOwnership": expects_sql_trips,
@@ -441,6 +473,12 @@ def make_evidence(release, repository, metadata):
                 "seal": "stop-data",
                 "generatorInputSHA256": generator_receipt(release, source_id).get("sha256"),
                 "scopedCapability": entry["scopedOperationEvidence"]["supported"],
+                "mergeGroupMembers": entry.get("mergeGroupMembers", []),
+                "mergeGroupActiveMembers": entry.get("mergeGroupActiveMembers", []),
+                "mergeGroupOwnershipMembers": entry.get("mergeGroupOwnershipMembers", []),
+                "mergeGroupOwnershipVerified": entry["scopedOperationEvidence"].get(
+                    "mergeGroupOwnershipVerified"
+                ),
             }
         if source_id == "kyiv-systems":
             from scripts.kyiv_open_data import recurring_schedule_fingerprint, validate_kyiv_systems_artifact
@@ -456,10 +494,14 @@ def make_evidence(release, repository, metadata):
                 "scheduleFingerprint": recurring_schedule_fingerprint(path, configuration),
             })
 
+    skipped_sources = metadata.get("skippedSources", {})
+    if not isinstance(skipped_sources, dict):
+        raise ValueError("release skipped-source evidence is invalid")
+
     result = {
         "schemaVersion": 1,
         "semanticFingerprintSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
-        "skippedSources": metadata.get("skippedSources", {}),
+        "skippedSources": skipped_sources,
         "importerFingerprint": digest(importer_hashes, "importer"),
         "databaseSchemaFingerprint": schema_hash,
         "sharedInputsFingerprint": digest({
