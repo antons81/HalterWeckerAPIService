@@ -8,6 +8,7 @@ import time
 import unittest
 import urllib.error
 import zipfile
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -158,6 +159,99 @@ class VerifiedUpstreamTests(unittest.TestCase):
         result = self.verify({"path": str(path), "sha256": checksum, "size": size})
         self.assertEqual(result["calendarEvidence"]["serviceDates"], ["2026-11-30"])
         self.assertEqual(result["coverage"], result["requiredWindow"])
+        self.assertEqual(result["calendarEvidence"]["coverageStatus"], "confirmed-full")
+        self.assertEqual(result["calendarEvidence"]["rawSHA256"], checksum)
+        self.assertEqual(result["calendarEvidence"]["noServiceDates"], ["2026-11-29"])
+
+    def test_calendar_evidence_must_match_archive_and_requested_window(self):
+        result = self.verify(self.receipt())
+        payload = evidence({"germany": result})
+        payload["sources"]["germany"]["calendarEvidence"]["rawSHA256"] = sha("different archive")
+        with self.assertRaisesRegex(ValueError, "does not match the verified archive"):
+            Manifest.parse(payload, baseline=False)
+
+    def test_calendar_evidence_must_partition_partial_coverage(self):
+        result = self.verify(self.receipt())
+        payload = evidence({"germany": result})
+        calendar = payload["sources"]["germany"]["calendarEvidence"]
+        calendar["coverageDates"] = ["2026-11-30"]
+        calendar["serviceDates"] = ["2026-11-30"]
+        calendar["noServiceDates"] = []
+        calendar["uncoveredDates"] = []
+        calendar["coverageStatus"] = "partial"
+        calendar["complete"] = False
+        payload["sources"]["germany"]["coverage"] = None
+        with self.assertRaisesRegex(ValueError, "calendar evidence does not partition its requested window"):
+            Manifest.parse(payload, baseline=False)
+
+    def test_expired_optional_pila_and_suwalki_become_skipped_without_full_rebuild(self):
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        expired = inputs / "expired-optional.zip"
+        with zipfile.ZipFile(expired, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("agency.txt", "agency_id,agency_name\nA,Transit\n")
+            archive.writestr("routes.txt", "route_id,agency_id,route_type\nR,A,3\n")
+            archive.writestr("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS,Stop,48.2,16.3\n")
+            archive.writestr("trips.txt", "route_id,service_id,trip_id\nR,SVC,T\n")
+            archive.writestr("stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\nT,S,1,08:00:00\n")
+            archive.writestr(
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "SVC,1,1,1,1,1,1,1,20261001,20261130\n",
+            )
+        checksum, size = artifact_provenance(expired)
+        good = self.receipt("required-germany")
+        configs = {
+            "germany": {"kind": "germany"},
+            "poland-pila": {
+                "kind": "external", "sqlEnabled": False, "timezone": "Europe/Warsaw",
+                "source": {"classification": "optional"},
+            },
+            "poland-suwalki": {
+                "kind": "external", "sqlEnabled": False, "timezone": "Europe/Warsaw",
+                "source": {"classification": "optional"},
+            },
+        }
+        published = self.verify(good)
+        previous = Manifest.parse(evidence({"germany": published | {
+            "publishedWindow": published["coverage"], "operations": ["REUSE", "SCOPED_UPDATE"],
+        }}), baseline=True)
+        records = {
+            "germany": good,
+            "poland-pila": {"path": expired.name, "sha256": checksum, "size": size,
+                            "status": "preserved-stale"},
+            "poland-suwalki": {"path": expired.name, "sha256": checksum, "size": size,
+                                "status": "preserved-stale"},
+        }
+        (inputs / "gtfs-artifacts.json").write_text(json.dumps({"external": records}))
+        args = SimpleNamespace(baseline=self.root, offline_inputs=inputs, valid_from="2026-12-03",
+                               valid_through="2026-12-04")
+        with patch.object(builder, "configured_inputs", return_value=configs), patch.object(
+            builder, "load_baseline", return_value=("baseline", {"germany"}, previous),
+        ), patch.object(builder, "collect_local", return_value=records), patch.object(
+            builder, "source_dependencies", return_value=self.dependencies,
+        ), patch.object(builder, "load_external_cities", return_value=[]):
+            payload = builder.build_manifest(args, self.root)
+
+        self.assertNotIn("poland-pila", payload["sources"])
+        self.assertNotIn("poland-suwalki", payload["sources"])
+        for provider in ("poland-pila", "poland-suwalki"):
+            with self.subTest(provider=provider):
+                skipped = payload["skippedSources"][provider]
+                self.assertEqual(skipped["status"], "skipped-unavailable")
+                self.assertEqual(skipped["calendarEvidence"]["coverageStatus"], "expired")
+                self.assertEqual(skipped["reason"], "preserved-stale-calendar-expired")
+        candidate = Manifest.parse(payload, baseline=False)
+        compatible_baseline = replace(
+            previous,
+            importer=payload["importerFingerprint"],
+            database_schema=payload["databaseSchemaFingerprint"],
+            shared_inputs=payload["sharedInputsFingerprint"],
+            calendar_window=candidate.calendar_window,
+        )
+        plan = build_plan(candidate, compatible_baseline, {"germany"}, set())
+        self.assertEqual(plan["operation"], Operation.NOOP, plan)
+        self.assertEqual(set(plan["skippedSources"]), {"poland-pila", "poland-suwalki"})
 
     def test_components_are_verified_and_changes_are_reported(self):
         self.configs["germany"]["components"] = ["first", "second"]

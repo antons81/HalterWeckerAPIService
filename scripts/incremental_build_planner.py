@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from enum import Enum
 from pathlib import Path
 
@@ -142,6 +142,7 @@ class Source:
     sql_ownership_witness: bool | None = None
     namespace: dict | None = None
     published_output_evidence: dict | None = None
+    calendar_evidence: dict | None = None
 
     @classmethod
     def parse(cls, payload: dict, *, baseline: bool) -> Source:
@@ -197,10 +198,89 @@ class Source:
         output_evidence = payload.get("publishedOutputEvidence")
         if output_evidence is not None and not isinstance(output_evidence, dict):
             raise ValueError("published output evidence must be an object when present")
+        calendar_evidence = payload.get("calendarEvidence")
+        if calendar_evidence is not None:
+            calendar_evidence = object_value(calendar_evidence, "calendar evidence")
+            if calendar_evidence.get("schemaVersion") != 1:
+                raise ValueError("unsupported calendar evidence schema")
+            if calendar_evidence.get("coverageStatus") not in {
+                "confirmed-full", "confirmed-no-service", "partial", "expired", "future", "unknown",
+            }:
+                raise ValueError("invalid calendar coverage status")
+            if calendar_evidence.get("calendarSemantics") not in {
+                "DATED_SCHEDULE", "EXCEPTION_ONLY", "UNKNOWN",
+            }:
+                raise ValueError("invalid calendar semantics")
+            raw_sha = calendar_evidence.get("rawSHA256")
+            if not isinstance(raw_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_sha):
+                raise ValueError("calendar evidence requires a raw archive SHA-256")
+            if raw_sha != archive.sha256:
+                raise ValueError("calendar evidence does not match the verified archive")
+            dates = calendar_evidence.get("serviceDates", [])
+            no_service_dates = calendar_evidence.get("noServiceDates", [])
+            coverage_dates = calendar_evidence.get("coverageDates", [])
+            if not isinstance(dates, list) or not isinstance(no_service_dates, list) or not isinstance(coverage_dates, list):
+                raise ValueError("calendar evidence dates must be arrays")
+            for value in (*dates, *no_service_dates, *coverage_dates):
+                if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                    raise ValueError("calendar evidence contains an invalid date")
+                if date.fromisoformat(value).isoformat() != value:
+                    raise ValueError("calendar evidence contains a noncanonical date")
+            if any(values != sorted(set(values)) for values in (dates, no_service_dates, coverage_dates)):
+                raise ValueError("calendar evidence dates must be unique and sorted")
+            if set(dates) & set(no_service_dates):
+                raise ValueError("calendar service and no-service dates overlap")
+            if set(dates) | set(no_service_dates) != set(coverage_dates):
+                raise ValueError("calendar evidence must partition proven dates into service and no-service")
+            checked_window = Window.parse(
+                object_value(calendar_evidence.get("requiredWindow"), "calendar evidence window")
+            )
+            expected_dates = {
+                (checked_window.start + timedelta(days=offset)).isoformat()
+                for offset in range((checked_window.end - checked_window.start).days + 1)
+            }
+            if "uncoveredDates" not in calendar_evidence:
+                raise ValueError("calendar evidence must include uncovered dates")
+            uncovered_dates = calendar_evidence.get("uncoveredDates")
+            if not isinstance(uncovered_dates, list):
+                raise ValueError("calendar evidence uncovered dates must be an array")
+            for value in uncovered_dates:
+                if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                    raise ValueError("calendar evidence contains an invalid uncovered date")
+                if date.fromisoformat(value).isoformat() != value:
+                    raise ValueError("calendar evidence contains a noncanonical uncovered date")
+            if uncovered_dates != sorted(set(uncovered_dates)):
+                raise ValueError("calendar evidence uncovered dates must be unique and sorted")
+            if set(uncovered_dates) & set(coverage_dates):
+                raise ValueError("calendar evidence cannot mark a date covered and uncovered")
+            if set(coverage_dates) | set(uncovered_dates) != expected_dates:
+                raise ValueError("calendar evidence does not partition its requested window")
+            complete = calendar_evidence.get("complete")
+            if type(complete) is not bool:
+                raise ValueError("calendar evidence completeness must be explicit")
+            status = calendar_evidence["coverageStatus"]
+            if complete != (status in {"confirmed-full", "confirmed-no-service"}):
+                raise ValueError("calendar evidence status conflicts with completeness")
+            if status == "confirmed-no-service" and dates:
+                raise ValueError("no-service calendar evidence contains active service dates")
+            if status == "confirmed-full" and not dates:
+                raise ValueError("full calendar evidence contains no active service dates")
+            if not baseline:
+                if window is None or checked_window != window:
+                    raise ValueError("candidate calendar evidence must match its requested window")
+                if complete != (coverage is not None and coverage.covers(window)):
+                    raise ValueError("calendar evidence completeness conflicts with coverage")
+                if complete:
+                    expected_dates = {
+                        (window.start + timedelta(days=offset)).isoformat()
+                        for offset in range((window.end - window.start).days + 1)
+                    }
+                    if set(coverage_dates) != expected_dates:
+                        raise ValueError("complete calendar evidence does not cover every requested date")
         return cls(archive, components, dependencies, window, coverage,
                    frozenset(operations) if operations is not None else None, live_recurring,
                    semantic_fingerprints, source_role, expects_sql, ownership_witness,
-                   namespace, output_evidence)
+                   namespace, output_evidence, calendar_evidence)
 
     def archives(self) -> dict[str, Archive]:
         return {"archive": self.archive, **{f"component:{key}": value for key, value in self.components.items()}}
@@ -665,6 +745,12 @@ def source_decision(
             "available": ({"validFrom": source.coverage.start.isoformat(),
                            "validThrough": source.coverage.end.isoformat()} if source.coverage else None),
             "proven": required_window is None or (source.coverage is not None and source.coverage.covers(required_window)),
+            "status": (source.calendar_evidence or {}).get("coverageStatus", "unverified"),
+            "calendarSemantics": (source.calendar_evidence or {}).get("calendarSemantics", "unknown"),
+            "serviceDates": (source.calendar_evidence or {}).get("serviceDates", []),
+            "noServiceDates": (source.calendar_evidence or {}).get("noServiceDates", []),
+            "coverageDates": (source.calendar_evidence or {}).get("coverageDates", []),
+            "timezone": (source.calendar_evidence or {}).get("timezone"),
         },
         "ownershipEvidence": ownership_evidence,
         "artifactDependencyEvidence": {
@@ -709,7 +795,15 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             "permittedOperation": Operation.SKIPPED_UNAVAILABLE,
             "operation": Operation.SKIPPED_UNAVAILABLE,
             "reason": evidence["reason"],
-            "calendarCoverage": {"required": None, "available": None, "proven": False},
+            "calendarCoverage": {
+                "required": None, "available": None, "proven": False,
+                "status": (evidence.get("calendarEvidence") or {}).get("coverageStatus", "unavailable"),
+                "calendarSemantics": (evidence.get("calendarEvidence") or {}).get("calendarSemantics", "unknown"),
+                "serviceDates": (evidence.get("calendarEvidence") or {}).get("serviceDates", []),
+                "noServiceDates": (evidence.get("calendarEvidence") or {}).get("noServiceDates", []),
+                "coverageDates": (evidence.get("calendarEvidence") or {}).get("coverageDates", []),
+                "timezone": (evidence.get("calendarEvidence") or {}).get("timezone"),
+            },
             "ownershipEvidence": {"candidateManifestVerified": candidate.ownership_verified,
                                   "publishedManifestVerified": False},
             "artifactDependencyEvidence": {"configurationDependenciesMatch": None,

@@ -14,7 +14,7 @@ import unittest
 import zipfile
 from argparse import Namespace
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -27,7 +27,8 @@ from scripts.build_german_departure_index import (
     update_terminal_stops,
 )
 from scripts.incremental_build_planner import GIB
-from scripts.static_departures_ownership import register_city_mode, register_city_stops, rebuild_city_departure_modes, rebuild_city_stops
+from scripts.gtfs_early_validation import validate_timetable
+from scripts.static_departures_ownership import register_city_mode, register_city_stops, register_entities, rebuild_city_departure_modes, rebuild_city_stops
 from scripts.scoped_provider_operations import classify_sql_adapter
 from services.gtfs_board_window import departure_instant
 from tests.test_incremental_build_planner import evidence, sha, source, window
@@ -61,6 +62,19 @@ def make_feed(path, label, count=2, *, missing_stop=False, exceptions=False, nat
 
 def content(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def rewrite_calendar_feed(source, destination, *, calendar, calendar_dates):
+    with zipfile.ZipFile(source) as original:
+        members = {name: original.read(name) for name in original.namelist()}
+    members["calendar.txt"] = calendar.encode("utf-8")
+    if calendar_dates is None:
+        members.pop("calendar_dates.txt", None)
+    else:
+        members["calendar_dates.txt"] = calendar_dates.encode("utf-8")
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as updated:
+        for name, contents in members.items():
+            updated.writestr(name, contents)
 
 
 class UnifiedSQLiteTests(unittest.TestCase):
@@ -298,6 +312,156 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.assertIn("20261204", dates)
             self.assertNotIn("20261206", dates)
             self.assertIn("20261207", dates)
+
+    def test_calendar_only_accepts_a_fully_covered_window_with_no_active_service(self):
+        provider = "cta-chicago"
+        service_id = "cta-chicago:svc"
+        requested = ["20261204", "20261205", "20261206"]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executemany(
+                "INSERT INTO calendar_dates VALUES (?, ?, 2)",
+                ((service_id, day) for day in requested),
+            )
+            register_entities(db, provider, "calendar_dates", ((service_id, day, "2") for day in requested))
+            stage.update_window(db, provider, window("2026-12-04", "2026-12-06"))
+            active_dates = db.execute(
+                "SELECT service_date FROM active_services WHERE service_id=? AND service_date BETWEEN ? AND ?",
+                (service_id, requested[0], requested[-1]),
+            ).fetchall()
+        self.assertEqual(active_dates, [])
+
+    def test_calendar_only_rejects_an_uncovered_future_window(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            with self.assertRaisesRegex(stage.BuildBlocked, "calendar coverage is unproven"):
+                stage.update_window(db, "cta-chicago", window("2027-01-01", "2027-01-02"))
+
+    def test_calendar_evidence_can_prove_a_no_service_window_outside_calendar_rows(self):
+        requested = window("2027-01-01", "2027-01-02")
+        dates = ["2027-01-01", "2027-01-02"]
+        checksum = sha("verified no-service archive")
+        evidence = {
+            "schemaVersion": 1,
+            "coverageStatus": "confirmed-no-service",
+            "rawSHA256": checksum,
+            "expectedRawSHA256": checksum,
+            "requiredWindow": requested,
+            "complete": True,
+            "serviceDates": [],
+            "noServiceDates": dates,
+            "coverageDates": dates,
+        }
+        with closing(sqlite3.connect(self.db)) as db, db:
+            stage.update_window(db, "cta-chicago", requested, evidence)
+            active_dates = db.execute(
+                "SELECT service_date FROM active_services WHERE service_id='cta-chicago:svc' "
+                "AND service_date BETWEEN '20270101' AND '20270102'",
+            ).fetchall()
+        self.assertEqual(active_dates, [])
+
+    def test_calendar_evidence_checksum_mismatch_fails_before_mutating_staging(self):
+        requested = window("2027-01-01", "2027-01-02")
+        evidence = {
+            "schemaVersion": 1, "coverageStatus": "confirmed-no-service", "complete": True,
+            "rawSHA256": sha("one"), "expectedRawSHA256": sha("two"),
+            "requiredWindow": requested,
+            "serviceDates": [], "noServiceDates": ["2027-01-01", "2027-01-02"],
+            "coverageDates": ["2027-01-01", "2027-01-02"],
+        }
+        with closing(sqlite3.connect(self.db)) as db, db:
+            before = db.execute("SELECT service_id, service_date FROM active_services ORDER BY 1,2").fetchall()
+            with self.assertRaisesRegex(stage.BuildBlocked, "not bound to the verified input"):
+                stage.update_window(db, "cta-chicago", requested, evidence)
+            after = db.execute("SELECT service_id, service_date FROM active_services ORDER BY 1,2").fetchall()
+        self.assertEqual(after, before)
+
+    def test_calendar_only_replaces_calendar_rows_without_reimporting_structure(self):
+        provider = "cta-chicago"
+        original = self.root / self.sources[provider]["path"]
+        updated = self.root / "cta-chicago-calendar-only.zip"
+        calendar = (
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+            "svc,1,1,1,1,1,1,1,20261207,20261231\n"
+        )
+        calendar_dates = "service_id,date,exception_type\nsvc,20261208,2\n"
+        rewrite_calendar_feed(original, updated, calendar=calendar, calendar_dates=calendar_dates)
+        adapter = self.registry[provider] | {
+            "archives": [str(updated)], "pinnedInputs": {str(updated): stage.identity(updated)},
+        }
+        structure_tables = ("raw_stops", "routes", "trips", "stop_times")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            before = {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                      for table in structure_tables}
+            stage.import_provider_calendar(db, provider, adapter)
+            stage.update_window(db, provider, window("2026-12-07", "2026-12-09"))
+            after = {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                     for table in structure_tables}
+            self.assertEqual(after, before)
+            calendar_row = db.execute(
+                "SELECT start_date, end_date FROM calendar WHERE service_id='cta-chicago:svc'",
+            ).fetchone()
+            active_dates = {row[0] for row in db.execute(
+                "SELECT service_date FROM active_services WHERE service_id='cta-chicago:svc' "
+                "AND service_date BETWEEN '20261207' AND '20261209'",
+            )}
+
+        self.assertEqual(calendar_row, ("20261207", "20261231"))
+        self.assertEqual(active_dates, {"20261207", "20261209"})
+
+        self.sources[provider] = self.sources[provider] | {
+            "path": updated.name, "sha256": content(updated), "size": updated.stat().st_size,
+            "requiredWindow": window("2026-12-07", "2026-12-09"),
+        }
+        full = self.root / "calendar-only-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.db)) as scoped, closing(stage.open_readonly(full)) as canonical:
+            for table in ("calendar", "calendar_dates", "active_services", "provider_entities"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+
+    def test_calendar_semantic_plan_pins_calendar_input_without_structural_adapter(self):
+        provider = "cta-chicago"
+        original = self.root / self.sources[provider]["path"]
+        updated = self.root / "cta-chicago-calendar-plan.zip"
+        calendar = (
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+            "svc,1,1,1,1,1,1,1,20261207,20261231\n"
+        )
+        calendar_dates = "service_id,date,exception_type\nsvc,20261208,2\n"
+        rewrite_calendar_feed(original, updated, calendar=calendar, calendar_dates=calendar_dates)
+        required = window("2026-12-07", "2026-12-09")
+        raw_calendar = validate_timetable(
+            updated, timezone_name="America/Chicago", today=date(2026, 12, 7), days=3,
+        )
+        calendar_evidence = raw_calendar | {
+            "schemaVersion": 1,
+            "rawSHA256": content(updated),
+            "requiredWindow": required,
+            "timezone": "America/Chicago",
+            "complete": raw_calendar["coverageDates"] == [
+                "2026-12-07", "2026-12-08", "2026-12-09",
+            ],
+        }
+        source_entry = self.sources[provider] | {
+            "path": updated.name,
+            "sha256": content(updated),
+            "size": updated.stat().st_size,
+            "requiredWindow": required,
+            "coverage": required,
+            "calendarEvidence": calendar_evidence,
+        }
+        candidate = stage.Manifest.parse(evidence({provider: source_entry}), baseline=False)
+        baseline = stage.load_baseline(self.release)[2]
+        adapters, calendar_adapters, windows, proofs = stage.preparation(
+            {"sources": {provider: source_entry}},
+            {provider: stage.Operation.CALENDAR_ONLY}, baseline, candidate, self.root,
+            {provider: {"changedDependencyGroups": ["calendar"]}},
+        )
+
+        self.assertEqual(adapters, {})
+        self.assertEqual(windows[provider], required)
+        self.assertEqual(calendar_adapters[provider]["archives"], [str(updated)])
+        self.assertEqual(proofs[provider]["expectedRawSHA256"], content(updated))
 
     def test_optional_source_removal_is_not_enabled_by_importer_family(self):
         baseline = json.loads(self.input.read_text())

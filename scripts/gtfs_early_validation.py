@@ -33,6 +33,15 @@ class UnusableGTFS(ValueError):
     """The input cannot provide a usable timetable under the requested scope."""
 
 
+class CalendarCoverageUnproven(UnusableGTFS):
+    """The input contains no calendar evidence covering the requested window."""
+
+    def __init__(self, status, metadata, message):
+        super().__init__(message)
+        self.coverage_status = status
+        self.calendar_metadata = metadata
+
+
 @contextmanager
 def _table(archive, name, columns, *, optional=False):
     if isinstance(archive, Path):
@@ -60,26 +69,55 @@ def _value(row, key):
     return str(row.get(key) or "").strip()
 
 
-def service_date_masks(archive, days, *, periods=None):
+def service_date_masks(archive, days, *, periods=None, calendar_metadata=None, calendar_service_ids=None):
     service = {}
     encoded = [day.strftime("%Y%m%d") for day in days]
+    metadata = calendar_metadata if calendar_metadata is not None else {}
+    calendar_present = (archive / "calendar.txt").is_file() if isinstance(archive, Path) else "calendar.txt" in archive.namelist()
+    exceptions_present = (archive / "calendar_dates.txt").is_file() if isinstance(archive, Path) else "calendar_dates.txt" in archive.namelist()
+    metadata.update({
+        "calendarTablePresent": calendar_present,
+        "calendarDatesTablePresent": exceptions_present,
+        "calendarRuleCount": 0,
+        "calendarExceptionCount": 0,
+        "calendarValidFrom": None,
+        "calendarValidThrough": None,
+        "exceptionValidFrom": None,
+        "exceptionValidThrough": None,
+    })
     with _table(archive, "calendar.txt", ("service_id", "start_date", "end_date", *WEEKDAYS), optional=True) as rows:
         for row in rows:
             service_id = _value(row, "service_id")
             mask = period = 0
             start, end = _value(row, "start_date"), _value(row, "end_date")
-            if not any(_value(row, weekday) == "1" for weekday in WEEKDAYS):
-                continue
+            if not service_id:
+                raise UnusableGTFS("calendar.txt contains an empty service_id")
+            try:
+                first, last = datetime.strptime(start, "%Y%m%d").date(), datetime.strptime(end, "%Y%m%d").date()
+            except ValueError as error:
+                raise UnusableGTFS("calendar.txt contains an invalid date") from error
+            if last < first:
+                raise UnusableGTFS("calendar.txt date range ends before it begins")
+            weekdays = [_value(row, weekday) or "0" for weekday in WEEKDAYS]
+            if any(value not in {"0", "1"} for value in weekdays):
+                raise UnusableGTFS("calendar.txt contains an invalid weekday flag")
+            metadata["calendarRuleCount"] += 1
+            if calendar_service_ids is not None:
+                calendar_service_ids.add(service_id)
+            lower = metadata["calendarValidFrom"]
+            upper = metadata["calendarValidThrough"]
+            metadata["calendarValidFrom"] = start if lower is None else min(lower, start)
+            metadata["calendarValidThrough"] = end if upper is None else max(upper, end)
             for index, day in enumerate(days):
                 if start <= encoded[index] <= end:
                     period |= 1 << index
-                    if _value(row, WEEKDAYS[day.weekday()]) == "1":
+                    if weekdays[day.weekday()] == "1":
                         mask |= 1 << index
-            if periods is not None and service_id and period:
+            if periods is not None and period:
                 periods[service_id] = periods.get(service_id, 0) | period
                 if len(periods) > MAX_CONTROL_IDS:
                     raise UnusableGTFS("calendar period service ID budget exceeded")
-            if service_id and mask:
+            if mask:
                 service[service_id] = service.get(service_id, 0) | mask
                 if len(service) > MAX_CONTROL_IDS:
                     raise UnusableGTFS("calendar service ID budget exceeded")
@@ -87,10 +125,26 @@ def service_date_masks(archive, days, *, periods=None):
     day_indexes = {day: index for index, day in enumerate(encoded)}
     with _table(archive, "calendar_dates.txt", ("service_id", "date", "exception_type"), optional=True) as rows:
         for row in rows:
+            exception_date = _value(row, "date")
             index = day_indexes.get(_value(row, "date"))
             kind = _value(row, "exception_type")
             service_id = _value(row, "service_id")
-            if index is None or not service_id or kind not in {"1", "2"}:
+            if not service_id:
+                raise UnusableGTFS("calendar_dates.txt contains an empty service_id")
+            if kind not in {"1", "2"}:
+                raise UnusableGTFS("calendar_dates.txt contains an invalid exception_type")
+            try:
+                datetime.strptime(exception_date, "%Y%m%d").date()
+            except ValueError as error:
+                raise UnusableGTFS("calendar_dates.txt contains an invalid date") from error
+            metadata["calendarExceptionCount"] += 1
+            if calendar_service_ids is not None and kind == "1":
+                calendar_service_ids.add(service_id)
+            lower = metadata["exceptionValidFrom"]
+            upper = metadata["exceptionValidThrough"]
+            metadata["exceptionValidFrom"] = exception_date if lower is None else min(lower, exception_date)
+            metadata["exceptionValidThrough"] = exception_date if upper is None else max(upper, exception_date)
+            if index is None:
                 continue
             target = additions if kind == "1" else removals
             target[service_id] = target.get(service_id, 0) | (1 << index)
@@ -102,7 +156,33 @@ def service_date_masks(archive, days, *, periods=None):
             periods[service_id] = periods.get(service_id, 0) | (mask & ~removals.get(service_id, 0))
             if len(periods) > MAX_CONTROL_IDS:
                 raise UnusableGTFS("calendar period service ID budget exceeded")
+    metadata["semantics"] = (
+        "EXCEPTION_ONLY" if metadata["calendarRuleCount"] == 0 and metadata["calendarExceptionCount"] > 0
+        else "DATED_SCHEDULE" if metadata["calendarRuleCount"] > 0
+        else "UNKNOWN"
+    )
     return {key: mask & ~removals.get(key, 0) for key, mask in service.items()}
+
+
+def feed_info_window(archive):
+    with _table(archive, "feed_info.txt", (), optional=True) as rows:
+        values = set()
+        for row in rows:
+            start = _value(row, "feed_start_date")
+            end = _value(row, "feed_end_date")
+            if not start or not end:
+                continue
+            try:
+                first = datetime.strptime(start, "%Y%m%d").date()
+                last = datetime.strptime(end, "%Y%m%d").date()
+            except ValueError as error:
+                raise UnusableGTFS("feed_info.txt contains an invalid validity date") from error
+            if last < first:
+                raise UnusableGTFS("feed_info.txt validity ends before it begins")
+            values.add((first, last))
+        if len(values) > 1:
+            raise UnusableGTFS("feed_info.txt contains conflicting validity windows")
+        return next(iter(values), None)
 
 
 def _stop_rows(archive, cities, find_cities, matched):
@@ -148,9 +228,26 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
     if not routes:
         raise UnusableGTFS("no routes in scope")
     periods = {}
-    service = service_date_masks(archive, days, periods=periods)
-    if not any(service.values()):
-        raise UnusableGTFS(f"no linked scheduled stop_times: no active calendar dates for {days[0]} through {days[-1]}")
+    calendar_metadata = {}
+    calendar_service_ids = set()
+    service = service_date_masks(
+        archive, days, periods=periods, calendar_metadata=calendar_metadata,
+        calendar_service_ids=calendar_service_ids,
+    )
+    feed_window = feed_info_window(archive)
+    if feed_window is not None:
+        first, last = feed_window
+        feed_mask = sum(
+            1 << index for index, day in enumerate(days) if first <= day <= last
+        )
+        if feed_mask:
+            for service_id in calendar_service_ids:
+                periods[service_id] = periods.get(service_id, 0) | feed_mask
+        calendar_metadata["feedInfoValidFrom"] = first.strftime("%Y%m%d")
+        calendar_metadata["feedInfoValidThrough"] = last.strftime("%Y%m%d")
+    else:
+        calendar_metadata["feedInfoValidFrom"] = None
+        calendar_metadata["feedInfoValidThrough"] = None
 
     with tempfile.TemporaryDirectory(prefix=".gtfs-check-", dir=workspace) as temp:
         index = Path(temp) / "links.sqlite"
@@ -175,7 +272,7 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
             if not count:
                 raise UnusableGTFS("no linked trips in scope")
 
-            covered = covered_period = 0
+            covered = covered_period = linked_stop_time_count = 0
             served_cities = set()
             with _table(archive, "stop_times.txt", ("trip_id", "stop_id", "stop_sequence")) as rows:
                 if not {"arrival_time", "departure_time"}.intersection(rows.fieldnames):
@@ -190,9 +287,10 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
                     ).fetchone()
                     if linked is None:
                         continue
+                    linked_stop_time_count += 1
                     mask, period, city_names, parent = linked
                     # The stop package can retain a valid parent of a served platform.
-                    if mask and expected - served_cities:
+                    if period and expected - served_cities:
                         served_cities.update(json.loads(city_names))
                         seen = {stop_id}
                         while parent and parent not in seen:
@@ -203,20 +301,70 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
                             city_names, parent = record
                             served_cities.update(json.loads(city_names))
                     covered |= mask
-                    if mask:
-                        covered_period |= period
+                    covered_period |= period
                     if covered == (1 << len(days)) - 1 and expected <= served_cities:
                         break
-            if expected - served_cities:
-                raise UnusableGTFS(f"no scheduled stops in geographic scope: {', '.join(sorted(expected - served_cities))}")
             verified_dates = [day.isoformat() for i, day in enumerate(days) if covered & (1 << i)]
-            if not verified_dates:
-                raise UnusableGTFS(f"no linked scheduled stop_times for {days[0]} through {days[-1]}")
             coverage_dates = [day.isoformat() for i, day in enumerate(days) if covered_period & (1 << i)]
+            if linked_stop_time_count == 0:
+                raise UnusableGTFS("no linked scheduled stop_times")
+            if not coverage_dates:
+                lower = min(
+                    value for value in (calendar_metadata["calendarValidFrom"], calendar_metadata["exceptionValidFrom"])
+                    if value is not None
+                ) if any((calendar_metadata["calendarValidFrom"], calendar_metadata["exceptionValidFrom"])) else None
+                upper = max(
+                    value for value in (calendar_metadata["calendarValidThrough"], calendar_metadata["exceptionValidThrough"])
+                    if value is not None
+                ) if any((calendar_metadata["calendarValidThrough"], calendar_metadata["exceptionValidThrough"])) else None
+                status = (
+                    "expired" if upper is not None and upper < days[0].strftime("%Y%m%d")
+                    else "future" if lower is not None and lower > days[-1].strftime("%Y%m%d")
+                    else "unknown"
+                )
+                raise CalendarCoverageUnproven(
+                    status, calendar_metadata,
+                    f"no linked calendar coverage for the requested date range {days[0]} through {days[-1]}",
+                )
+            requested_dates = {day.isoformat() for day in days}
+            complete_coverage = set(coverage_dates) == requested_dates
+            if not verified_dates and not complete_coverage:
+                raise UnusableGTFS("no linked scheduled stop_times in the requested covered period")
+            if expected - served_cities:
+                raise UnusableGTFS(f"no linked scheduled stops in geographic scope: {', '.join(sorted(expected - served_cities))}")
             pages = database.execute("PRAGMA page_count").fetchone()[0]
             page_size = database.execute("PRAGMA page_size").fetchone()[0]
-    return {"checkedFrom": days[0].isoformat(), "checkedThrough": days[-1].isoformat(),
-            "serviceDates": verified_dates, "coverageDates": coverage_dates, "scratchBytes": pages * page_size}
+    requested_dates = [day.isoformat() for day in days]
+    covered_set = set(coverage_dates)
+    service_set = set(verified_dates)
+    complete_coverage = covered_set == set(requested_dates)
+    if complete_coverage:
+        coverage_status = "confirmed-full" if verified_dates else "confirmed-no-service"
+    elif coverage_dates:
+        coverage_status = "partial"
+    else:
+        lower = min(value for value in (
+            calendar_metadata["calendarValidFrom"], calendar_metadata["exceptionValidFrom"]
+        ) if value is not None) if any((calendar_metadata["calendarValidFrom"],
+                                        calendar_metadata["exceptionValidFrom"])) else None
+        upper = max(value for value in (
+            calendar_metadata["calendarValidThrough"], calendar_metadata["exceptionValidThrough"]
+        ) if value is not None) if any((calendar_metadata["calendarValidThrough"],
+                                        calendar_metadata["exceptionValidThrough"])) else None
+        coverage_status = (
+            "expired" if upper is not None and upper < days[0].strftime("%Y%m%d")
+            else "future" if lower is not None and lower > days[-1].strftime("%Y%m%d")
+            else "unknown"
+        )
+    return {
+        "checkedFrom": days[0].isoformat(), "checkedThrough": days[-1].isoformat(),
+        "serviceDates": verified_dates,
+        "noServiceDates": sorted(covered_set - service_set),
+        "uncoveredDates": sorted(set(requested_dates) - covered_set),
+        "coverageDates": coverage_dates, "coverageStatus": coverage_status,
+        "calendarSemantics": calendar_metadata["semantics"],
+        "calendarMetadata": calendar_metadata, "scratchBytes": pages * page_size,
+    }
 
 
 def validate_timetable(path, *, timezone_name, cities=(), find_cities=None, agency_id="", today=None, days=VALIDATION_DAYS):

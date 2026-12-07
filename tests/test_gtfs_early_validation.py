@@ -13,12 +13,12 @@ import tempfile
 import unittest
 import urllib.error
 import zipfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts.external_gtfs import matching_external_cities
-from scripts.gtfs_early_validation import UnusableGTFS, validate_timetable
+from scripts.gtfs_early_validation import CalendarCoverageUnproven, UnusableGTFS, validate_timetable
 from scripts.gtfs_failure_report import (
     MAX_REPORTS,
     record_source_failure,
@@ -74,6 +74,120 @@ class EarlyGTFSValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(UnusableGTFS, "no linked scheduled stop_times"):
             validate(removed)
         self.assertFalse(list(self.root.glob(".gtfs-check-*")))
+
+    def test_calendar_coverage_is_distinct_from_days_with_service(self):
+        no_service = "service_id,date,exception_type\n" + "".join(
+            f"SVC,{(BUILD_DATE + timedelta(days=offset)).strftime('%Y%m%d')},2\n"
+            for offset in range(7)
+        )
+        calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" \
+                   "SVC,1,1,1,1,1,1,1,20261202,20261208\n"
+        path = make_archive(self.root / "planned-closure.zip", {
+            "calendar.txt": calendar,
+            "calendar_dates.txt": no_service,
+        })
+
+        result = validate(path)
+
+        self.assertEqual(result["serviceDates"], [])
+        self.assertEqual(result["coverageStatus"], "confirmed-no-service")
+        self.assertEqual(result["calendarSemantics"], "DATED_SCHEDULE")
+        self.assertEqual(result["coverageDates"], result["noServiceDates"])
+
+    def test_calendar_rule_can_prove_a_no_service_window_without_active_weekdays(self):
+        calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" \
+                   "SVC,0,0,0,0,0,0,0,20261202,20261208\n"
+        path = make_archive(self.root / "no-weekday-service.zip", {
+            "calendar.txt": calendar,
+            "calendar_dates.txt": None,
+        })
+
+        result = validate(path)
+
+        self.assertEqual(result["coverageStatus"], "confirmed-no-service")
+        self.assertEqual(result["serviceDates"], [])
+        self.assertEqual(len(result["noServiceDates"]), 7)
+
+    def test_invalid_calendar_flags_are_rejected_even_without_active_days(self):
+        calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" \
+                   "SVC,2,0,0,0,0,0,0,20261202,20261208\n"
+        path = make_archive(self.root / "invalid-weekday-flag.zip", {
+            "calendar.txt": calendar,
+            "calendar_dates.txt": None,
+        })
+
+        with self.assertRaisesRegex(UnusableGTFS, "invalid weekday flag"):
+            validate(path)
+
+    def test_calendar_window_is_contiguous_across_daylight_saving_transition(self):
+        calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" \
+                   "SVC,1,1,1,1,1,1,1,20270327,20270330\n"
+        path = make_archive(self.root / "dst-window.zip", {
+            "calendar.txt": calendar,
+            "calendar_dates.txt": None,
+        })
+
+        result = validate_timetable(
+            path,
+            timezone_name="Europe/Berlin",
+            today=date(2027, 3, 27),
+            days=4,
+        )
+
+        self.assertEqual(result["coverageDates"], [
+            "2027-03-27", "2027-03-28", "2027-03-29", "2027-03-30",
+        ])
+        self.assertEqual(result["serviceDates"], result["coverageDates"])
+
+    def test_exception_only_schedule_is_explicit_and_partial(self):
+        path = make_archive(self.root / "exception-only.zip", {
+            "calendar.txt": None,
+            "calendar_dates.txt": "service_id,date,exception_type\nSVC,20261202,1\n",
+        })
+
+        result = validate(path)
+
+        self.assertEqual(result["calendarSemantics"], "EXCEPTION_ONLY")
+        self.assertEqual(result["coverageStatus"], "partial")
+        self.assertEqual(result["serviceDates"], ["2026-12-02"])
+        self.assertEqual(result["noServiceDates"], [])
+        self.assertEqual(len(result["uncoveredDates"]), 6)
+
+    def test_feed_info_validity_proves_a_no_service_gap(self):
+        calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" \
+                   "SVC,1,1,1,1,1,1,1,20261202,20261203\n"
+        feed_info = "feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date\n" \
+                    "Transit,https://example.invalid,en,20261202,20261208\n"
+        path = make_archive(self.root / "seasonal-gap.zip", {
+            "calendar.txt": calendar,
+            "calendar_dates.txt": None,
+            "feed_info.txt": feed_info,
+        })
+
+        result = validate(path)
+
+        self.assertEqual(result["coverageStatus"], "confirmed-full")
+        self.assertEqual(result["calendarMetadata"]["feedInfoValidThrough"], "20261208")
+        self.assertEqual(result["serviceDates"], ["2026-12-02", "2026-12-03"])
+        self.assertEqual(result["noServiceDates"], [
+            "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08",
+        ])
+
+    def test_expired_and_future_calendar_evidence_is_typed(self):
+        calendar_header = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+        for label, date_range, expected in (
+            ("expired", "20261001,20261130", "expired"),
+            ("future", "20261220,20270120", "future"),
+        ):
+            with self.subTest(state=expected):
+                calendar = calendar_header + f"SVC,1,1,1,1,1,1,1,{date_range}\n"
+                path = make_archive(self.root / f"{label}.zip", {
+                    "calendar.txt": calendar,
+                    "calendar_dates.txt": None,
+                })
+                with self.assertRaises(CalendarCoverageUnproven) as raised:
+                    validate(path)
+                self.assertEqual(raised.exception.coverage_status, expected)
 
     def test_empty_missing_and_corrupt_tables(self):
         corrupt = self.root / "bad.zip"

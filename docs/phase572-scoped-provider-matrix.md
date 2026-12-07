@@ -2,6 +2,8 @@
 
 Generated from `scripts.verified_upstream_manifest.configured_inputs` and the runtime SQL registry. A coverage test requires all 115 configured positions exactly once.
 
+Calendar periods, actual service days, exceptions, no-service dates, and recurring schedules use the shared contract in [Phase 5.7.3 calendar semantics](phase573-calendar-semantics.md). The generic calendar column below describes the evidence required by an operation; it is not proof of current production coverage for a provider.
+
 The integrated end-to-end scoped adapter currently supports only isolated external SQL providers with configured ID namespaces and the corresponding artifact pipeline. SQL importer code for Germany and Austria exists, but provider artifact integration is incomplete, so Bootstrap does not advertise `SCOPED_UPDATE` or `CALENDAR_ONLY` for those families. Merge groups, agency-filtered providers, composite feeds, topology/catalog dependencies, and specialized non-SQL generator roles remain fail-closed.
 
 A family fixture demonstrates the generic adapter contract, not provider-specific production equivalence. `SCOPED_UPDATE` requires published ownership closure, namespace and configuration fingerprints, calendar evidence, matching generator input receipt, and sealed output evidence. `CALENDAR_ONLY` requires the same end-to-end family support plus published operation evidence. `ADD_SOURCE` uses the same adapter-family gate. `REMOVE_SOURCE` is not enabled.

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from scripts.artifact_provenance import artifact_provenance, canonical_content_provenance
@@ -27,7 +27,7 @@ from scripts.disk_budget import free_bytes, run_guarded, supervised_worker
 from scripts.external_gtfs import (
     load_external_cities, matching_external_cities, validate_kyiv_supplemental_catalog,
 )
-from scripts.gtfs_early_validation import validate_timetable
+from scripts.gtfs_early_validation import CalendarCoverageUnproven, validate_timetable
 from scripts.gtfs_source_cache import validate_gtfs_archive
 from scripts.incremental_build_planner import Manifest, Window, load_baseline, read_object
 from scripts.incremental_unified_sqlite import REPO, source_registry
@@ -406,7 +406,22 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         )
     scheduled = evidence is not None and key != "rnv"
     required = {"validFrom": window.start.isoformat(), "validThrough": window.end.isoformat()} if scheduled else None
-    coverage = required if scheduled and len(evidence["coverageDates"]) == days else None
+    covered_dates = set(evidence.get("coverageDates", ())) if scheduled else set()
+    expected_dates = {
+        (window.start + timedelta(days=offset)).isoformat()
+        for offset in range(days)
+    } if scheduled else set()
+    coverage = required if scheduled and covered_dates == expected_dates else None
+    calendar_evidence = None
+    if scheduled:
+        calendar_evidence = evidence | {
+            "schemaVersion": 1,
+            "rawSHA256": checksum,
+            "requiredWindow": required,
+            "timezone": config.get("timezone", "Europe/Zurich" if key == "swiss" else
+                                   "Europe/Amsterdam" if key == "netherlands" else "Europe/Berlin"),
+            "complete": coverage is not None,
+        }
     if any(component["status"] == "preserved-stale" for component in components.values()):
         status = "preserved-stale"
     changed = previous is None or previous.archive.sha256 != checksum
@@ -434,7 +449,7 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         "dependencies": dependencies, "configurationFingerprint": dependencies["config"],
         "semanticFingerprints": current_semantics,
         "semanticChange": change_classification,
-        "requiredWindow": required, "coverage": coverage, "calendarEvidence": evidence,
+        "requiredWindow": required, "coverage": coverage, "calendarEvidence": calendar_evidence,
         "validation": "passed",
         "cacheReuseStatus": cache_status(entry),
         "reason": reason, **extra_provenance, **({} if components else transport(entry)),
@@ -466,8 +481,9 @@ def build_manifest(args, workspace: Path) -> dict:
     importers = fingerprints(IMPORTER, REPO / "scripts")
     sources, skipped = {}, {}
     for key, entry in sorted(records.items()):
+        optional = configs[key].get("source", {}).get("classification") == "optional"
         if entry.get("status") == "skipped-unavailable":
-            if configs[key].get("source", {}).get("classification") != "optional":
+            if not optional:
                 raise ValueError(f"{key}: only configured optional inputs may be unavailable")
             skipped[key] = {
                 "sourceID": key, "sourceRole": source_role(key, configs[key])[0],
@@ -491,10 +507,63 @@ def build_manifest(args, workspace: Path) -> dict:
             configs[key], REPO, generators, importers, previous.database_schema, source_id=key,
         )
         try:
-            sources[key] = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
+            verified = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
+        except CalendarCoverageUnproven as error:
+            if not optional:
+                raise ValueError(f"{key}: calendar coverage {error.coverage_status}") from None
+            prefix = "preserved-stale-calendar" if entry.get("status") == "preserved-stale" else "optional-calendar"
+            skipped[key] = {
+                "sourceID": key, "sourceRole": source_role(key, configs[key])[0],
+                "status": "skipped-unavailable", "classification": "optional",
+                "validation": "calendar-unavailable",
+                "reason": f"{prefix}-{error.coverage_status}",
+                "calendarEvidence": {
+                    "schemaVersion": 1,
+                    "coverageStatus": error.coverage_status,
+                    "calendarMetadata": error.calendar_metadata,
+                    "timezone": configs[key].get("timezone"),
+                },
+                "semanticFingerprints": {
+                    "schemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+                    "status": "unverified",
+                    "unsupportedDependencies": [{
+                        "name": "calendar", "reason": "preserved archive does not cover the requested window",
+                    }],
+                },
+                "semanticChange": {
+                    "classification": "UNVERIFIED", "changedGroups": ["calendar"],
+                    "reason": "optional preserved archive has no usable calendar window",
+                },
+            }
+            continue
         except (ValueError, KeyError, OSError, zipfile.BadZipFile) as error:
             reason = str(error) if isinstance(error, ValueError) else type(error).__name__
             raise ValueError(f"{key}: verification failed ({reason})") from None
+        calendar_evidence = verified.get("calendarEvidence")
+        if verified.get("requiredWindow") is not None and verified.get("coverage") is None:
+            status = (calendar_evidence or {}).get("coverageStatus", "unknown")
+            if not optional:
+                raise ValueError(f"{key}: required calendar coverage is {status}")
+            skipped[key] = {
+                "sourceID": key, "sourceRole": verified["sourceRole"],
+                "status": "skipped-unavailable", "classification": "optional",
+                "validation": "calendar-unavailable",
+                "reason": f"optional-calendar-coverage-{status}",
+                "calendarEvidence": calendar_evidence,
+                "semanticFingerprints": {
+                    "schemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+                    "status": "unverified",
+                    "unsupportedDependencies": [{
+                        "name": "calendar", "reason": "calendar evidence does not cover the required window",
+                    }],
+                },
+                "semanticChange": {
+                    "classification": "UNVERIFIED", "changedGroups": ["calendar"],
+                    "reason": "optional input calendar does not cover the required window",
+                },
+            }
+            continue
+        sources[key] = verified
         sources[key]["provenance"] = {
             "mode": "offline-replay" if args.offline_inputs else "online-verification",
             "sourceID": key,

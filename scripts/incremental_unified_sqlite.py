@@ -16,7 +16,7 @@ import time
 import uuid
 import zipfile
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from scripts.austrian_sources import load_austrian_sources
@@ -193,6 +193,171 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
                       "pinnedInputs": {str(path): identity(path) for path in pinned}}
 
 
+def calendar_adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path) -> dict:
+    supported = adapter.get("kind") == "germany" or (
+        adapter.get("kind") == "external" and adapter.get("sqlEnabled") is True
+        and not adapter.get("components") and not adapter.get("agencyID")
+        and not adapter.get("mergeGroup")
+    )
+    if not supported:
+        raise BuildBlocked(f"{source_id}: calendar-only importer is unsupported")
+    order = adapter.get("components", [])
+    components = raw.get("components", {})
+    if set(order) != set(components):
+        raise BuildBlocked(f"{source_id}: incomplete calendar input component evidence")
+    archives = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
+    fields = ("identifierPrefix", "agencyID")
+    return {name: adapter[name] for name in fields if name in adapter} | {
+        "archives": [str(path) for path in archives],
+        "pinnedInputs": {str(path): identity(path) for path in archives},
+    }
+
+
+def import_provider_calendar(
+    connection: sqlite3.Connection,
+    provider: str,
+    adapter: dict,
+) -> None:
+    """Replace only calendar rows owned by one isolated provider."""
+    if adapter.get("kind") not in {"external", "germany"}:
+        raise BuildBlocked(f"{provider}: calendar-only importer is unsupported")
+    if adapter.get("kind") == "external" and adapter.get("sqlEnabled") is not True:
+        raise BuildBlocked(f"{provider}: package-only source requires a full rebuild")
+    archive_paths = [Path(path) for path in adapter["archives"]]
+    if len(archive_paths) != 1:
+        raise BuildBlocked(f"{provider}: composite calendar inputs require a bounded adapter")
+
+    names = ("phase3_calendar_new", "phase3_calendar_dates_new", "phase3_calendar_services_new",
+             "phase3_calendar_services_old")
+    connection.execute("""CREATE TEMP TABLE phase3_calendar_new (
+        service_id TEXT PRIMARY KEY, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+        monday INTEGER NOT NULL, tuesday INTEGER NOT NULL, wednesday INTEGER NOT NULL,
+        thursday INTEGER NOT NULL, friday INTEGER NOT NULL, saturday INTEGER NOT NULL,
+        sunday INTEGER NOT NULL) WITHOUT ROWID""")
+    connection.execute("""CREATE TEMP TABLE phase3_calendar_dates_new (
+        service_id TEXT NOT NULL, service_date TEXT NOT NULL, exception_type INTEGER NOT NULL,
+        PRIMARY KEY(service_id, service_date)) WITHOUT ROWID""")
+    connection.execute("""CREATE TEMP TABLE phase3_calendar_services_new (
+        service_id TEXT PRIMARY KEY) WITHOUT ROWID""")
+    connection.execute("""CREATE TEMP TABLE phase3_calendar_services_old (
+        service_id TEXT PRIMARY KEY) WITHOUT ROWID""")
+
+    try:
+        prefix = adapter.get("identifierPrefix", "")
+        with zipfile.ZipFile(archive_paths[0]) as selected:
+            members = set(selected.namelist())
+            if not {"calendar.txt", "calendar_dates.txt"} & members:
+                raise BuildBlocked(f"{provider}: candidate contains no calendar tables")
+            if "calendar.txt" in members:
+                connection.executemany(
+                    "INSERT INTO phase3_calendar_new VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        (prefix + str(row.get("service_id", "")).strip(),
+                         str(row.get("start_date", "")).strip(), str(row.get("end_date", "")).strip(),
+                         *(int(row.get(day, "0") or 0) for day in
+                           ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")))
+                        for row in gtfs_rows(selected, "calendar.txt")
+                        if str(row.get("service_id", "")).strip()
+                    ),
+                )
+            if "calendar_dates.txt" in members:
+                connection.executemany(
+                    "INSERT INTO phase3_calendar_dates_new VALUES (?, ?, ?)",
+                    (
+                        (prefix + str(row.get("service_id", "")).strip(),
+                         str(row.get("date", "")).strip(), int(row.get("exception_type", "0") or 0))
+                        for row in gtfs_rows(selected, "calendar_dates.txt")
+                        if str(row.get("service_id", "")).strip() and str(row.get("date", "")).strip()
+                    ),
+                )
+
+        invalid_calendar = connection.execute(
+            """SELECT 1 FROM phase3_calendar_new
+               WHERE length(start_date)<>8 OR start_date GLOB '*[^0-9]*'
+                  OR length(end_date)<>8 OR end_date GLOB '*[^0-9]*' OR start_date>end_date
+                  OR monday NOT IN (0,1) OR tuesday NOT IN (0,1) OR wednesday NOT IN (0,1)
+                  OR thursday NOT IN (0,1) OR friday NOT IN (0,1)
+                  OR saturday NOT IN (0,1) OR sunday NOT IN (0,1) LIMIT 1""",
+        ).fetchone()
+        invalid_exceptions = connection.execute(
+            """SELECT 1 FROM phase3_calendar_dates_new
+               WHERE length(service_date)<>8 OR service_date GLOB '*[^0-9]*'
+                  OR exception_type NOT IN (1,2) LIMIT 1""",
+        ).fetchone()
+        if invalid_calendar or invalid_exceptions:
+            raise BuildBlocked(f"{provider}: candidate calendar rows are invalid")
+
+        connection.execute("""INSERT OR IGNORE INTO phase3_calendar_services_new
+            SELECT service_id FROM phase3_calendar_new
+            UNION SELECT service_id FROM phase3_calendar_dates_new""")
+        connection.execute("""INSERT OR IGNORE INTO phase3_calendar_services_old
+            SELECT key_1 FROM provider_entities
+            WHERE provider_id=? AND entity_type IN ('calendar','calendar_dates')""", (provider,))
+        if not connection.execute("SELECT 1 FROM phase3_calendar_services_new LIMIT 1").fetchone():
+            raise BuildBlocked(f"{provider}: candidate calendar tables contain no service IDs")
+
+        shared_old_service = connection.execute("""SELECT 1 FROM provider_entities mine
+            JOIN provider_entities other ON other.provider_id<>mine.provider_id
+             AND other.key_1=mine.key_1 AND other.entity_type IN ('calendar','calendar_dates','trips')
+            WHERE mine.provider_id=? AND mine.entity_type IN ('calendar','calendar_dates') LIMIT 1""",
+            (provider,),
+        ).fetchone()
+        incoming_service_collision = connection.execute("""SELECT 1
+            FROM provider_entities owner
+            JOIN phase3_calendar_services_new candidate ON candidate.service_id=owner.key_1
+            WHERE owner.provider_id<>? AND owner.entity_type IN ('calendar','calendar_dates')
+            UNION ALL
+            SELECT 1 FROM provider_entities trip_owner
+            JOIN trips other_trip ON other_trip.trip_id=trip_owner.key_1
+            JOIN phase3_calendar_services_new candidate ON candidate.service_id=other_trip.service_id
+            WHERE trip_owner.provider_id<>? AND trip_owner.entity_type='trips' LIMIT 1""",
+            (provider, provider),
+        ).fetchone()
+        if shared_old_service or incoming_service_collision:
+            raise BuildBlocked(f"{provider}: shared service IDs require a full rebuild")
+
+        uncovered_trip_service = connection.execute("""SELECT 1 FROM trips trip
+            JOIN provider_entities owner ON owner.provider_id=? AND owner.entity_type='trips'
+             AND owner.key_1=trip.trip_id
+            WHERE NOT EXISTS (SELECT 1 FROM phase3_calendar_services_new incoming
+                              WHERE incoming.service_id=trip.service_id) LIMIT 1""",
+            (provider,),
+        ).fetchone()
+        if uncovered_trip_service:
+            raise BuildBlocked(f"{provider}: candidate calendar does not cover every owned trip service")
+
+        connection.execute("""DELETE FROM active_services WHERE service_id IN
+            (SELECT service_id FROM phase3_calendar_services_old)""")
+        connection.execute("""DELETE FROM calendar WHERE service_id IN
+            (SELECT service_id FROM phase3_calendar_services_old)""")
+        connection.execute("""DELETE FROM calendar_dates WHERE EXISTS (
+            SELECT 1 FROM provider_entities owner JOIN phase3_calendar_services_old old
+              ON old.service_id=owner.key_1
+            WHERE owner.provider_id=? AND owner.entity_type='calendar_dates'
+              AND owner.key_1=calendar_dates.service_id AND owner.key_2=calendar_dates.service_date)""",
+            (provider,),
+        )
+        connection.execute("""DELETE FROM provider_entities WHERE provider_id=?
+            AND entity_type IN ('calendar','calendar_dates')""", (provider,))
+        connection.execute("""INSERT INTO calendar
+            SELECT service_id,start_date,end_date,monday,tuesday,wednesday,thursday,friday,saturday,sunday
+            FROM phase3_calendar_new""")
+        connection.execute("""INSERT INTO calendar_dates
+            SELECT service_id,service_date,exception_type FROM phase3_calendar_dates_new""")
+        connection.execute("""INSERT INTO provider_entities(entity_type,provider_id,key_1,key_2,key_3)
+            SELECT 'calendar',?,service_id,'','' FROM phase3_calendar_new""", (provider,))
+        connection.execute("""INSERT INTO provider_entities(entity_type,provider_id,key_1,key_2,key_3)
+            SELECT 'calendar_dates',?,service_id,service_date,CAST(exception_type AS TEXT)
+            FROM phase3_calendar_dates_new""", (provider,))
+
+        for path, expected in adapter["pinnedInputs"].items():
+            if tuple(expected) != identity(Path(path)):
+                raise BuildBlocked(f"{provider}: pinned calendar input changed")
+    finally:
+        for name in names:
+            connection.execute(f'DROP TABLE IF EXISTS temp."{name}"')
+
+
 def owned_count(connection: sqlite3.Connection, provider_ids: list[str]) -> int:
     if not provider_ids:
         return 0
@@ -208,10 +373,96 @@ def touched_ids(connection: sqlite3.Connection, providers: list[str]) -> set[str
     return set(provider_city_ids(connection, providers)) if providers else set()
 
 
-def update_window(connection: sqlite3.Connection, provider: str, window: dict) -> None:
+def uncovered_calendar_dates(connection: sqlite3.Connection, provider: str, dates: list[date]) -> list[date]:
+    uncovered = []
+    for day in dates:
+        compact = day.strftime("%Y%m%d")
+        calendar_rule = connection.execute(
+            """SELECT 1 FROM calendar AS c
+               JOIN provider_entities AS owner
+                 ON owner.provider_id=? AND owner.entity_type='calendar' AND owner.key_1=c.service_id
+               WHERE c.start_date<=? AND c.end_date>=?
+                 AND (c.monday=1 OR c.tuesday=1 OR c.wednesday=1 OR c.thursday=1
+                      OR c.friday=1 OR c.saturday=1 OR c.sunday=1)
+                 AND EXISTS (SELECT 1 FROM trips AS t WHERE t.service_id=c.service_id
+                     AND EXISTS (SELECT 1 FROM provider_entities AS trip_owner
+                         WHERE trip_owner.provider_id=? AND trip_owner.entity_type='trips'
+                           AND trip_owner.key_1=t.trip_id)
+                     AND EXISTS (SELECT 1 FROM stop_times AS st WHERE st.trip_id=t.trip_id))
+               LIMIT 1""",
+            (provider, compact, compact, provider),
+        ).fetchone()
+        explicit_service = connection.execute(
+            """SELECT 1 FROM calendar_dates AS d
+               JOIN provider_entities AS owner
+                 ON owner.provider_id=? AND owner.entity_type='calendar_dates'
+                AND owner.key_1=d.service_id AND owner.key_2=d.service_date
+               WHERE d.service_date=? AND d.exception_type=1
+                 AND EXISTS (SELECT 1 FROM trips AS t WHERE t.service_id=d.service_id
+                     AND EXISTS (SELECT 1 FROM provider_entities AS trip_owner
+                         WHERE trip_owner.provider_id=? AND trip_owner.entity_type='trips'
+                           AND trip_owner.key_1=t.trip_id)
+                     AND EXISTS (SELECT 1 FROM stop_times AS st WHERE st.trip_id=t.trip_id))
+               LIMIT 1""",
+            (provider, compact, provider),
+        ).fetchone()
+        if calendar_rule is None and explicit_service is None:
+            uncovered.append(day)
+    return uncovered
+
+
+def update_window(
+    connection: sqlite3.Connection,
+    provider: str,
+    window: dict,
+    calendar_evidence: dict | None = None,
+) -> None:
     from scripts.incremental_build_planner import Window
 
     dates = Window.parse(window)
+    allowed_no_service: set[str] = set()
+    if calendar_evidence is not None:
+        if calendar_evidence.get("schemaVersion") != 1 or calendar_evidence.get("complete") is not True:
+            raise BuildBlocked(f"{provider}: verified complete calendar evidence is required")
+        if calendar_evidence.get("coverageStatus") not in {"confirmed-full", "confirmed-no-service"}:
+            raise BuildBlocked(f"{provider}: calendar evidence status is not complete")
+        raw_sha = calendar_evidence.get("rawSHA256")
+        expected_sha = calendar_evidence.get("expectedRawSHA256")
+        if not isinstance(raw_sha, str) or raw_sha != expected_sha:
+            raise BuildBlocked(f"{provider}: calendar evidence is not bound to the verified input")
+        if calendar_evidence.get("requiredWindow") != {
+            "validFrom": dates.start.isoformat(), "validThrough": dates.end.isoformat(),
+        }:
+            raise BuildBlocked(f"{provider}: calendar evidence window differs from the requested window")
+        raw_no_service = calendar_evidence.get("noServiceDates")
+        raw_coverage = calendar_evidence.get("coverageDates")
+        raw_service = calendar_evidence.get("serviceDates")
+        if not all(isinstance(value, list) for value in (raw_no_service, raw_coverage, raw_service)):
+            raise BuildBlocked(f"{provider}: calendar evidence date sets are invalid")
+        for values in (raw_no_service, raw_coverage, raw_service):
+            if any(not isinstance(value, str) for value in values):
+                raise BuildBlocked(f"{provider}: calendar evidence contains a non-string date")
+            try:
+                if any(date.fromisoformat(value).isoformat() != value for value in values):
+                    raise ValueError("noncanonical date")
+            except ValueError as error:
+                raise BuildBlocked(f"{provider}: calendar evidence contains an invalid date") from error
+            if values != sorted(set(values)):
+                raise BuildBlocked(f"{provider}: calendar evidence dates are not unique and sorted")
+        expected_dates = {
+            (dates.start + timedelta(days=offset)).isoformat()
+            for offset in range((dates.end - dates.start).days + 1)
+        }
+        if (len(set(raw_no_service)) != len(raw_no_service)
+                or set(raw_no_service) & set(raw_service)
+                or set(raw_coverage) != set(raw_no_service) | set(raw_service)
+                or set(raw_coverage) != expected_dates):
+            raise BuildBlocked(f"{provider}: calendar evidence does not partition the requested window")
+        if (calendar_evidence["coverageStatus"] == "confirmed-no-service" and raw_service
+                or calendar_evidence["coverageStatus"] == "confirmed-full" and not raw_service):
+            raise BuildBlocked(f"{provider}: calendar evidence status conflicts with service dates")
+        allowed_no_service = set(raw_no_service)
+
     if connection.execute(
         """SELECT 1 FROM provider_entities mine JOIN provider_entities other
            ON mine.key_1=other.key_1 AND other.provider_id<>mine.provider_id
@@ -233,17 +484,13 @@ def update_window(connection: sqlite3.Connection, provider: str, window: dict) -
     # Include overnight service and allow for the local DST transition.
     lookback = [dates.start - timedelta(days=offset) for offset in range(max_departure // 86400 + 1, 0, -1)]
     populate_active_services(connection, [*lookback, *requested], [provider])
-    published = set(connection.execute(
-        """SELECT DISTINCT a.service_date FROM active_services a
-           JOIN provider_entities e ON e.key_1=a.service_id AND e.provider_id=?
-              AND e.entity_type IN ('calendar','calendar_dates')
-           WHERE EXISTS (SELECT 1 FROM trips t WHERE t.service_id=a.service_id
-                         AND EXISTS (SELECT 1 FROM stop_times s WHERE s.trip_id=t.trip_id))""",
-        (provider,),
-    ))
-    requested_dates = {day.strftime("%Y%m%d") for day in requested}
-    if not requested_dates.intersection(day for (day,) in published):
-        raise BuildBlocked(f"{provider}: no scheduled departures in the requested calendar window")
+    missing = uncovered_calendar_dates(connection, provider, requested)
+    missing = [day for day in missing if day.isoformat() not in allowed_no_service]
+    if missing:
+        raise BuildBlocked(
+            f"{provider}: calendar coverage is unproven for "
+            f"{missing[0].isoformat()} through {missing[-1].isoformat()}"
+        )
 
 
 
@@ -460,8 +707,10 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
                 connection.execute("""DELETE FROM agencies WHERE agency_id IN (SELECT agency_id FROM phase3_agencies)
                     AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=agencies.agency_id)""")
         with timed(metrics, "calendar"):
+            for provider, adapter in job.get("calendarAdapters", {}).items():
+                import_provider_calendar(connection, provider, adapter)
             for provider, window in job["windows"].items():
-                update_window(connection, provider, window)
+                update_window(connection, provider, window, job.get("calendarEvidence", {}).get(provider))
         connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
              (("releaseID", job["releaseID"]), ("databaseVersion", job["databaseVersion"]),
@@ -502,9 +751,17 @@ def track_keys(connection: sqlite3.Connection, provider: str, *, agencies: bool 
             WHERE p.provider_id=? AND p.entity_type='routes' AND r.agency_id<>''""", (provider,))
 
 
-def preparation(payload: dict, work: dict, baseline, candidate: Manifest, source_root: Path) -> tuple[dict, dict]:
+def preparation(
+    payload: dict,
+    work: dict,
+    baseline,
+    candidate: Manifest,
+    source_root: Path,
+    decisions: dict | None = None,
+) -> tuple[dict, dict, dict, dict]:
     registry = source_registry(REPO)
-    adapters, windows = {}, {}
+    adapters, calendar_adapters, windows, calendar_evidence = {}, {}, {}, {}
+    decisions = decisions or {}
     for provider, operation in work.items():
         if operation == Operation.REMOVE_SOURCE:
             if provider not in registry:
@@ -520,6 +777,9 @@ def preparation(payload: dict, work: dict, baseline, candidate: Manifest, source
             if source.get("requiredWindow") is None:
                 raise BuildBlocked(f"{provider}: verified calendar window is required")
             windows[provider] = source["requiredWindow"]
+            evidence = source.get("calendarEvidence")
+            if evidence is not None:
+                calendar_evidence[provider] = evidence | {"expectedRawSHA256": candidate.sources[provider].archive.sha256}
         if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
             from scripts.bootstrap_incremental_baseline import source_role
 
@@ -539,12 +799,18 @@ def preparation(payload: dict, work: dict, baseline, candidate: Manifest, source
             if baseline and provider in baseline.sources and source["dependencies"]["config"] != baseline.sources[provider].dependencies["config"]:
                 raise BuildBlocked(f"{provider}: configuration changes require a full rebuild")
             adapters[provider] = adapter_inputs(provider, configured, source, source_root, candidate.sources[provider])
+        elif operation == Operation.CALENDAR_ONLY and "calendar" in decisions.get(provider, {}).get(
+            "changedDependencyGroups", (),
+        ):
+            if source.get("calendarEvidence") is None:
+                raise BuildBlocked(f"{provider}: verified calendar evidence is required for a calendar update")
+            calendar_adapters[provider] = calendar_adapter_inputs(provider, configured, source, source_root)
         elif operation == Operation.REUSE:
             # The planner compares the accepted digest to the published one.
             # Recheck the pinned bytes without materializing an input database.
             for entry in source.get("components", {}).values() or (source,):
                 verified_input(source_root, entry)
-    return adapters, windows
+    return adapters, calendar_adapters, windows, calendar_evidence
 
 
 def sync_directory(path: Path) -> None:
@@ -585,7 +851,9 @@ def execute(args) -> dict:
             previous = baseline.sources[provider].window
             if (current is None) == (previous is None):
                 work[provider] = Operation.CALENDAR_ONLY if current and not previous.covers(current) else Operation.REUSE
-    adapters, windows = preparation(payload, work, baseline, candidate, args.inputs.resolve().parent)
+    adapters, calendar_adapters, windows, calendar_evidence = preparation(
+        payload, work, baseline, candidate, args.inputs.resolve().parent, plan["sources"],
+    )
     report = {"stage": "experimental-unified-sqlite", "baselineReleaseID": release_id,
               "plan": plan, "sqliteWork": work}
 
@@ -623,7 +891,8 @@ def execute(args) -> dict:
         result_path = result / DATABASE
         job = directory / "job.json"
         write_json(job, {"supervisorPID": os.getpid(), "baseline": str(database), "baselineIdentity": baseline_identity,
-                         "adapters": adapters, "windows": windows, "work": work,
+                         "adapters": adapters, "calendarAdapters": calendar_adapters,
+                         "calendarEvidence": calendar_evidence, "windows": windows, "work": work,
                          "baselineManifestSHA256": manifest_record["sha256"], "baselineReleaseID": release_id,
                          "releaseManifest": getattr(args, "release_manifest", None),
                          "germanyWindow": windows.get("germany"),
