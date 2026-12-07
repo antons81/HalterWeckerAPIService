@@ -45,6 +45,69 @@ if pointer is not None and pointer.resolve(strict=True) != expected_release:
 '''
 
 
+ROUTE_CAPABILITY_PROBE = '''
+import os
+import sys
+import types
+
+try:
+    import routerecall_api as api
+    import routerecall_transit_revalidation as transit
+except Exception:
+    print("unknown")
+    raise SystemExit(0)
+
+pool_type = getattr(transit, "TransitReleaseRepositoryPool", None)
+if pool_type is None or getattr(api, "TransitReleaseRepositoryPool", None) is None:
+    print("unsupported")
+    raise SystemExit(0)
+if getattr(api, "TransitReleaseRepositoryPool") is not pool_type:
+    print("unknown")
+    raise SystemExit(0)
+
+create_code = getattr(getattr(api, "create_server", None), "__code__", None)
+serve_code = getattr(getattr(api, "serve", None), "__code__", None)
+handler = getattr(api, "RouteRecallHandler", None)
+get_code = getattr(getattr(handler, "do_GET", None), "__code__", None)
+repository_code = getattr(getattr(pool_type, "repository", None), "__code__", None)
+create_defaults = getattr(getattr(api, "create_server", None), "__kwdefaults__", None)
+expected_pointer = os.environ.get("ROUTERECALL_RELEASE_POINTER")
+current_pointer = getattr(api, "CURRENT_RELEASE_POINTER", None)
+if any(code is None for code in (create_code, serve_code, get_code, repository_code)) \
+        or not isinstance(create_defaults, dict) or not expected_pointer or current_pointer is None:
+    print("unknown")
+    raise SystemExit(0)
+
+def contains_constant(code, expected):
+    pending = [code]
+    while pending:
+        value = pending.pop()
+        if value == expected:
+            return True
+        if isinstance(value, types.CodeType):
+            pending.extend(value.co_consts)
+        elif isinstance(value, (tuple, frozenset)):
+            pending.extend(value)
+    return False
+
+supported = (
+    str(current_pointer) == expected_pointer
+    and "create_server" in serve_code.co_names
+    and str(create_defaults.get("release_pointer")) == expected_pointer
+    and "release_pointer" in create_code.co_varnames
+    and "TransitReleaseRepositoryPool" in create_code.co_names
+    and contains_constant(create_code, "repository_pool")
+    and "getattr" in get_code.co_names
+    and "repository" in get_code.co_names
+    and contains_constant(get_code, "repository_pool")
+    and {"pointer", "resolve"}.issubset(repository_code.co_names)
+    and contains_constant(repository_code, "departures.sqlite")
+    and contains_constant(repository_code, "stop-data")
+)
+print("supported" if supported else "unknown")
+'''
+
+
 LEGACY_SMOKE_EXPECTATION = '''
 from datetime import datetime, timedelta
 import time
@@ -237,6 +300,21 @@ def docker(*arguments: str) -> str:
     return subprocess.check_output(["docker", *arguments], text=True)
 
 
+def route_capability(container: str) -> str:
+    command = [
+        "docker", "exec", "-e", "PYTHONDONTWRITEBYTECODE=1", container,
+        "python3", "-c", ROUTE_CAPABILITY_PROBE,
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, check=False, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if result.returncode != 0:
+        return "unknown"
+    capability = result.stdout.strip()
+    return capability if capability in {"supported", "unsupported", "unknown"} else "unknown"
+
+
 def container_state(container: str) -> dict:
     return json.loads(docker("inspect", container))[0]
 
@@ -326,7 +404,10 @@ def restore_route(container: str, image: str, identifier: str, *, reload: bool =
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("consumer", choices=("route", "shared-route", "haltewecker", "restore-route", "reload-route", "stop-data-root"))
+    parser.add_argument(
+        "consumer",
+        choices=("route", "shared-route", "haltewecker", "restore-route", "reload-route", "route-capability", "stop-data-root"),
+    )
     parser.add_argument("--container", default="")
     parser.add_argument("--image", default="")
     parser.add_argument("--container-id", default="")
@@ -344,7 +425,9 @@ def main() -> None:
         return
     if not args.container:
         parser.error("--container is required")
-    if args.consumer == "route":
+    if args.consumer == "route-capability":
+        print(route_capability(args.container))
+    elif args.consumer == "route":
         check_route(args.container, args.image, args.container_id)
     elif args.consumer == "shared-route":
         check_shared_route(args.container, args.image, args.container_id)

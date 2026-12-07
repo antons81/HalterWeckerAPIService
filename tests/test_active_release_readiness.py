@@ -6,15 +6,96 @@ Regression tests for the static API activation gate executed inside the consumer
 import io
 import json
 import os
+import subprocess
 import sys
 import types
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from scripts import active_release_readiness as readiness
+
+
+class RouteCapabilityTests(unittest.TestCase):
+    @staticmethod
+    def run_probe(api_module, transit_module):
+        output = io.StringIO()
+        with mock.patch.dict(sys.modules, {
+            "routerecall_api": api_module,
+            "routerecall_transit_revalidation": transit_module,
+        }), mock.patch.dict(os.environ, {
+            "ROUTERECALL_RELEASE_POINTER": "/data/haltewecker/current-release",
+        }), redirect_stdout(output):
+            try:
+                exec(compile(readiness.ROUTE_CAPABILITY_PROBE, "<route-capability-probe>", "exec"), {})
+            except SystemExit as error:
+                if error.code not in (None, 0):
+                    raise
+        return output.getvalue().strip()
+
+    def supported_modules(self):
+        class TransitReleaseRepositoryPool:
+            def repository(self):
+                release = self.pointer.resolve()
+                database = release / "departures.sqlite"
+                stop_data = release / "stop-data"
+                return database, stop_data
+
+        namespace = {"TransitReleaseRepositoryPool": TransitReleaseRepositoryPool}
+        exec(
+            "def create_server(*, release_pointer=\"/data/haltewecker/current-release\"):\n"
+            "    return TransitReleaseRepositoryPool(), {\"repository_pool\": True, \"push_subscriptions\": None}\n"
+            "def serve():\n"
+            "    return create_server()\n"
+            "def do_GET(self):\n"
+            "    return getattr(self, \"repository_pool\").repository()\n",
+            namespace,
+        )
+
+        class RouteRecallHandler:
+            do_GET = namespace["do_GET"]
+
+        api = types.ModuleType("routerecall_api")
+        api.TransitReleaseRepositoryPool = TransitReleaseRepositoryPool
+        api.create_server = namespace["create_server"]
+        api.serve = namespace["serve"]
+        api.CURRENT_RELEASE_POINTER = "/data/haltewecker/current-release"
+        api.RouteRecallHandler = RouteRecallHandler
+        transit = types.ModuleType("routerecall_transit_revalidation")
+        transit.TransitReleaseRepositoryPool = TransitReleaseRepositoryPool
+        return api, transit
+
+    def test_dynamic_capability_finds_repository_pool_inside_tuple_constant(self):
+        api, transit = self.supported_modules()
+        self.assertIn(("repository_pool", "push_subscriptions"), api.create_server.__code__.co_consts)
+        self.assertEqual(self.run_probe(api, transit), "supported")
+
+    def test_old_image_without_release_pool_is_explicitly_unsupported(self):
+        api = types.ModuleType("routerecall_api")
+        transit = types.ModuleType("routerecall_transit_revalidation")
+        self.assertEqual(self.run_probe(api, transit), "unsupported")
+
+    def test_unrecognized_pool_layout_is_unknown_and_fails_closed(self):
+        api, transit = self.supported_modules()
+
+        def create_server_without_pool():
+            return {"other": True}
+
+        api.create_server = create_server_without_pool
+        self.assertEqual(self.run_probe(api, transit), "unknown")
+
+    def test_release_pointer_mismatch_is_unknown_and_fails_closed(self):
+        api, transit = self.supported_modules()
+        api.CURRENT_RELEASE_POINTER = "/data/haltewecker/releases/pinned"
+        self.assertEqual(self.run_probe(api, transit), "unknown")
+
+    def test_route_capability_command_returns_unknown_on_inspection_failure(self):
+        failure = subprocess.CompletedProcess(["docker", "exec"], 1, "", "")
+        with mock.patch.object(readiness.subprocess, "run", return_value=failure):
+            self.assertEqual(readiness.route_capability("routerecall-api"), "unknown")
 
 
 class StaticReadinessTests(unittest.TestCase):

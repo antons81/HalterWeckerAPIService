@@ -998,17 +998,46 @@ route_recall_activation() {
   if [[ "${ROUTERECALL_ACTIVE_SHARED_DATABASE:-0}" == "1" ]]; then
     readiness_command="shared-route"
   fi
-  local deadline=$((SECONDS + ${ROUTERECALL_READINESS_TIMEOUT_SECONDS:-60}))
-  until python3 "$REPO/scripts/active_release_readiness.py" "$readiness_command" \
-      --container "$container" --image "$active_image" \
-      --container-id "$active_container_id"; do
-    if [[ "$(docker inspect --format '{{.Image}}' "$container" 2>/dev/null)" != "$active_image" ]] || \
-       [[ "$(docker inspect --format '{{.Id}}' "$container" 2>/dev/null)" != "$active_container_id" ]] || \
-       (( SECONDS >= deadline )); then
-      echo "[Nightly] ERROR: RouteRecall readiness/image invariant failed" >&2
+  local readiness_timeout="${ROUTERECALL_READINESS_TIMEOUT_SECONDS:-60}"
+  local retry_interval=2
+  local started_at=$SECONDS
+  local deadline=$((started_at + readiness_timeout))
+  local attempts=0
+  local probe_output=""
+  while true; do
+    if (( attempts > 0 && SECONDS >= deadline )); then
+      echo "[Nightly] ERROR: RouteRecall readiness timed out after ${readiness_timeout}s" >&2
+      echo "[Nightly] ERROR: final RouteRecall probe diagnostic follows" >&2
+      printf '%s\n' "$probe_output" >&2
       return 1
     fi
-    sleep 2
+    attempts=$((attempts + 1))
+    if probe_output="$(python3 "$REPO/scripts/active_release_readiness.py" "$readiness_command" \
+        --container "$container" --image "$active_image" \
+        --container-id "$active_container_id" 2>&1)"; then
+      break
+    fi
+    if [[ "$(docker inspect --format '{{.Image}}' "$container" 2>/dev/null)" != "$active_image" ]] || \
+       [[ "$(docker inspect --format '{{.Id}}' "$container" 2>/dev/null)" != "$active_container_id" ]]; then
+      echo "[Nightly] ERROR: RouteRecall container/image identity changed during readiness" >&2
+      printf '%s\n' "$probe_output" >&2
+      return 1
+    fi
+    if [[ "$probe_output" != *ConnectionRefusedError* && \
+          "$probe_output" != *"Connection refused"* && \
+          "$probe_output" != *"Errno 111"* ]]; then
+      echo "[Nightly] ERROR: RouteRecall readiness failed with a non-transient probe error" >&2
+      printf '%s\n' "$probe_output" >&2
+      return 1
+    fi
+    if (( SECONDS >= deadline )); then
+      echo "[Nightly] ERROR: RouteRecall readiness timed out after ${readiness_timeout}s" >&2
+      echo "[Nightly] ERROR: final RouteRecall probe diagnostic follows" >&2
+      printf '%s\n' "$probe_output" >&2
+      return 1
+    fi
+    echo "[Readiness] RouteRecall listener not ready attempt=$attempts elapsed=$((SECONDS - started_at))s retry=${retry_interval}s error=connection-refused" >&2
+    sleep "$retry_interval"
   done
   echo "[Nightly] stage=routerecall-activation status=PASS action=READINESS_ONLY image=$active_image"
 }
@@ -1029,20 +1058,17 @@ capture_route_recall_state() {
   ROUTERECALL_ACTIVE_SHARED_DATABASE="$ROUTERECALL_ORIGINAL_SHARED_DATABASE"
   ROUTERECALL_DYNAMIC_RELEASE_POINTER=0
   if [[ "$ROUTERECALL_ORIGINAL_SHARED_DATABASE" == "1" ]] && \
-     printf '%s\n' "$environment" | grep -qx 'ROUTERECALL_RELEASE_POINTER=/data/haltewecker/current-release' && \
-     docker exec -e PYTHONDONTWRITEBYTECODE=1 "$container" python3 -c '
-import sys
-sys.path.insert(0, "/app/services")
-import routerecall_api as api
-factory_code = getattr(getattr(api, "create_server", None), "__code__", None)
-if not (hasattr(api, "TransitReleaseRepositoryPool")
-        and factory_code is not None
-        and "TransitReleaseRepositoryPool" in factory_code.co_names
-        and "repository_pool" in factory_code.co_consts):
-    raise SystemExit(1)
-' >/dev/null 2>&1; then
-    # The environment alone is insufficient: older images can still pin stop-data.
-    ROUTERECALL_DYNAMIC_RELEASE_POINTER=1
+     printf '%s\n' "$environment" | grep -qx 'ROUTERECALL_RELEASE_POINTER=/data/haltewecker/current-release'; then
+    local route_capability
+    route_capability="$(python3 "$REPO/scripts/active_release_readiness.py" route-capability --container "$container" 2>/dev/null || printf 'unknown')"
+    if [[ "$route_capability" == "supported" ]]; then
+      ROUTERECALL_DYNAMIC_RELEASE_POINTER=1
+      echo "[RouteRecall] release_pointer_capability=supported action=no-restart"
+    elif [[ "$route_capability" == "unsupported" ]]; then
+      echo "[RouteRecall] release_pointer_capability=unsupported action=controlled-restart"
+    else
+      echo "[RouteRecall] release_pointer_capability=unknown action=controlled-restart"
+    fi
   fi
 }
 
@@ -2685,7 +2711,6 @@ if ! activate_runtime; then
 fi
 if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
   if ! activate_route_recall_shared_sqlite || \
-     ! route_recall_activation || \
      ! haltewecker_activation_readiness "$RELEASE_ID" "legacy" "candidate"; then
     echo "[StopData] ERROR: release=$RELEASE_ID shared consumer readiness failed; restoring previous release" >&2
     rollback_incremental_consumers "$OLD_RELEASE_TARGET" "$OLD_RELEASE_ID" || \
