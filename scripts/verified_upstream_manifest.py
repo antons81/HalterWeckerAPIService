@@ -606,6 +606,33 @@ def build_manifest(args, workspace: Path) -> dict:
         "sources": sources, "skippedSources": skipped,
     }
     Manifest.parse(payload, baseline=False)
+    geometry_contract_path = getattr(args, "external_geometry_contract", None)
+    if geometry_contract_path is not None:
+        from scripts.external_geometry_compatibility import planner_evidence
+
+        report = planner_evidence(
+            read_object(geometry_contract_path),
+            Manifest.parse(payload, baseline=False),
+        )
+        payload["externalGeometryEvidenceSchemaVersion"] = 1
+        payload["externalGeometryRegistrySHA256"] = report.get("registrySHA256")
+        for provider_id, evidence in report.get("providers", {}).items():
+            binding = evidence.get("upstreamBinding", {})
+            source_id = binding.get("sourceID") if isinstance(binding, dict) else None
+            source = sources.get(source_id)
+            if source is None:
+                continue
+            compact = {
+                key: value for key, value in evidence.items()
+                if key in {
+                    "status", "classification", "referenceArchiveSHA256", "candidateArchiveSHA256",
+                    "referenceFingerprints", "candidateFingerprints", "indexCompatibility",
+                    "geometryOperation", "runtimeIndexOperation", "geometryReuseAllowed",
+                    "indexReuseAllowed", "candidateReadiness", "upstreamBinding", "reason",
+                }
+            }
+            source.setdefault("externalGeometryEvidence", {})[provider_id] = compact
+        Manifest.parse(payload, baseline=False)
     return payload
 
 
@@ -622,6 +649,10 @@ def parse_args(argv=None):
     parser.add_argument("--seed-cache", type=Path)
     parser.add_argument("--seed-kyiv-cache", type=Path)
     parser.add_argument("--mvo-env", type=Path)
+    parser.add_argument(
+        "--external-geometry-contract", type=Path,
+        help="optional registry-backed RouteRecall index evidence contract",
+    )
     parser.add_argument("--maximum-workspace-gib", type=int, default=70, choices=range(1, 71), metavar="1..70")
     return parser.parse_args(argv)
 

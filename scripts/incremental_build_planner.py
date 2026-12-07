@@ -798,6 +798,9 @@ def source_decision(
     dependency_match = bool(previous and source.dependencies == previous.dependencies)
     return result | {
         "operation": Operation.PRESERVED_STALE if stale else permitted,
+        "sqliteOperation": Operation.PRESERVED_STALE if stale else permitted,
+        "geometryOperation": "NOT_EVALUATED",
+        "candidateReadiness": "NOT_EVALUATED",
         "work": permitted,
         "proposedOperation": proposed,
         "permittedOperation": permitted,
@@ -1030,7 +1033,9 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             if operation == Operation.FULL_REBUILD and decision["work"] != Operation.REMOVE_SOURCE
             else decision["work"]
         )
-    return {"operation": operation, "sources": decisions, "skippedSources": skipped,
+    return {"operation": operation, "sqliteOperation": operation,
+            "geometryOperation": "NOT_EVALUATED", "candidateReadiness": "NOT_EVALUATED",
+            "sources": decisions, "skippedSources": skipped,
             "calendarWindow": {
                 "status": calendar_status,
                 "published": ({"validFrom": baseline.calendar_window.start.isoformat(),
@@ -1045,26 +1050,47 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
 
 
 def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
+    external = (geometry_report or {}).get("externalGeometry", {})
+    providers = external.get("providers", {})
+    bound_sources: set[str] = set()
+    for provider_id, result in sorted(providers.items()):
+        binding = result.get("upstreamBinding", {})
+        source_id = binding.get("sourceID") if isinstance(binding, dict) else None
+        if not isinstance(source_id, str) or not source_id:
+            plan["blockers"].append(f"geometry:{provider_id}:upstream-source-binding-unverified")
+            continue
+        bound_sources.add(source_id)
+        decision = plan["sources"].get(source_id)
+        if decision is None:
+            plan["blockers"].append(f"geometry:{provider_id}:bound-source-missing-from-sqlite-plan")
+            continue
+        compatibility = result.get("indexCompatibility", result.get("status", "UNVERIFIED"))
+        operation = result.get("geometryOperation", "UNVERIFIED")
+        runtime_operation = result.get("runtimeIndexOperation", "UNVERIFIED")
+        readiness = result.get("candidateReadiness", "BLOCKED")
+        decision["geometryCompatibility"] = compatibility
+        decision["geometryOperation"] = operation
+        decision["runtimeIndexOperation"] = runtime_operation
+        decision["candidateReadiness"] = readiness
+        if result.get("indexReuseAllowed") is not True:
+            plan["blockers"].append(f"geometry:{provider_id}:current-index-not-proven-reusable")
+
     changed = [
         key for key, decision in plan["sources"].items()
         if "geometry" in decision.get("changedDependencyGroups", [])
     ]
-    if not changed:
-        return
-    external = (geometry_report or {}).get("externalGeometry", {})
-    providers = external.get("providers", {})
     for source_id in changed:
-        provider_id = "vbb" if source_id == "vbb" else None
-        if provider_id is None:
+        if source_id not in bound_sources:
             plan["blockers"].append(f"{source_id}:geometry-compatibility-not-bound-to-external-index")
             plan["sources"][source_id]["geometryCompatibility"] = "UNVERIFIED"
-            continue
-        result = providers.get(provider_id, {})
-        if result.get("status") == "COMPATIBLE" and external.get("mountReuseAllowed") is True:
-            plan["sources"][source_id]["geometryCompatibility"] = "COMPATIBLE"
-        else:
-            plan["blockers"].append(f"{source_id}:external-geometry-compatibility-unverified")
-            plan["sources"][source_id]["geometryCompatibility"] = result.get("status", "UNVERIFIED")
+            plan["sources"][source_id]["geometryOperation"] = "UNVERIFIED"
+            plan["sources"][source_id]["runtimeIndexOperation"] = "UNVERIFIED"
+            plan["sources"][source_id]["candidateReadiness"] = "BLOCKED"
+
+    plan["sqliteOperation"] = plan["operation"]
+    plan["geometryOperation"] = external.get("geometryOperation", "NOT_EVALUATED")
+    plan["runtimeIndexOperation"] = external.get("runtimeIndexOperation", "NOT_EVALUATED")
+    plan["candidateReadiness"] = external.get("candidateReadiness", "NOT_EVALUATED")
 
 
 def disk_plan(plan: dict, estimates: dict, active_database: int, available: int, minimum_gib: int) -> dict:
@@ -1136,11 +1162,16 @@ def main() -> int:
             raise ValueError("removedSources contains duplicate IDs")
         plan = build_plan(candidate, baseline, inventory, set(removals))
         geometry_report = {}
-        if args.external_geometry_contract is not None:
+        geometry_contract = (
+            read_object(args.external_geometry_contract)
+            if args.external_geometry_contract is not None
+            else payload.get("externalGeometryContract")
+        )
+        if geometry_contract is not None:
             from scripts.external_geometry_compatibility import planner_evidence
 
             geometry_report = {"externalGeometry": planner_evidence(
-                read_object(args.external_geometry_contract), candidate,
+                object_value(geometry_contract, "external geometry contract"), candidate,
             )}
         apply_geometry_evidence(plan, geometry_report or None)
         database = release / "departures.sqlite"
@@ -1151,9 +1182,14 @@ def main() -> int:
         if pointer.resolve(strict=True) != release:
             raise ValueError("active release changed while planning")
         geometry_ready = not geometry_report or geometry_report["externalGeometry"]["mountReuseAllowed"]
-        ready = not plan["blockers"] and budget["status"] == "PASS" and geometry_ready
+        sqlite_plan_ready = not plan["blockers"] and budget["status"] == "PASS"
+        candidate_readiness = plan.get("candidateReadiness", "NOT_EVALUATED")
+        candidate_ready = sqlite_plan_ready and candidate_readiness == "READY"
+        ready = sqlite_plan_ready and geometry_ready
         print(json.dumps({"stage": "incremental-build-plan", "dryRun": True, "baselineReleaseID": release_id,
-                          "ready": ready, **plan, **geometry_report, "disk": budget}, sort_keys=True))
+                          "ready": ready, "sqlitePlanReady": sqlite_plan_ready,
+                          "candidateReady": candidate_ready,
+                          **plan, **geometry_report, "disk": budget}, sort_keys=True))
         return 0 if ready else 75
     except (OSError, ValueError) as error:
         parser.exit(2, f"incremental build planner: {error}\n")

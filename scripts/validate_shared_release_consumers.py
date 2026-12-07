@@ -308,7 +308,10 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
         if len(mounted) != 1:
             raise ValueError("the active RouteRecall image must have one read-only GTFS shapes mount")
         gtfs_mount = Path(mounted[0]["Source"]).resolve(strict=True)
-        initial_gtfs = pin_mounted_indexes(gtfs_mount)
+        provider_ids = tuple(expected_geometry_indexes) if expected_geometry_indexes is not None else ()
+        if not provider_ids:
+            raise ValueError("geometry probes require the enabled provider IDs from the verified registry")
+        initial_gtfs = pin_mounted_indexes(gtfs_mount, provider_ids)
         if expected_geometry_indexes is not None and initial_gtfs != expected_geometry_indexes:
             raise ValueError("the active RouteRecall mounts do not match the verified geometry inputs")
     runtime_contract = image_runtime_contract(static_image, Path(__file__).resolve().parents[1])
@@ -429,7 +432,10 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
             results[-1].update(patternID=pattern, stopCount=len(payload["pattern"]["stops"]))
         geometry_results = None
         if geometry_probes is not None:
-            geometry_results = probe_consumer(get, route + "/routerecall", geometry_probes)
+            geometry_results = probe_consumer(
+                get, route + "/routerecall", geometry_probes,
+                tuple(expected_geometry_indexes or ()),
+            )
         if pointer.resolve() != initial_target or (geometry_root / "current/de/geometry.sqlite").resolve() != initial_geometry:
             raise RuntimeError("production pointers changed during preflight")
         return {"status": "PASS", "releaseID": manifest["releaseID"], "requirements": requirements,
@@ -447,7 +453,9 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
                            stderr=subprocess.DEVNULL)
             subprocess.run(["docker", "rm", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         pointer_workspace.cleanup()
-        if gtfs_mount is not None and pin_mounted_indexes(gtfs_mount) != initial_gtfs:
+        if gtfs_mount is not None and pin_mounted_indexes(
+            gtfs_mount, tuple(expected_geometry_indexes or ()),
+        ) != initial_gtfs:
             raise RuntimeError("external GTFS shape generations changed during preflight")
         if pointer.resolve(strict=True) != initial_target or (geometry_root / "current/de/geometry.sqlite").resolve(strict=True) != initial_geometry:
             raise RuntimeError("production pointers changed during preflight")
@@ -512,7 +520,7 @@ def main() -> None:
                         help="Verify the recovered rollback with a new image before deploying that image")
     parser.add_argument("--static-container", default="static-departures-api")
     parser.add_argument("--route-container", default="routerecall-api")
-    parser.add_argument("--geometry-probes", type=Path, help="Pinned VRR, VBB and VRS consumer expectations")
+    parser.add_argument("--geometry-probes", type=Path, help="Pinned consumer expectations for enabled geometry providers")
     arguments = parser.parse_args()
     probes = json.loads(arguments.geometry_probes.read_text()) if arguments.geometry_probes else None
     if arguments.reference_only:

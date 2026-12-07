@@ -192,19 +192,34 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         vbb_plan = self.plan({"vbb": current_vbb}, {"vbb": previous_vbb})
         compatible = {"externalGeometry": {
             "mountReuseAllowed": True,
-            "providers": {"vbb": {"status": "COMPATIBLE"}},
+            "geometryOperation": "NOOP", "candidateReadiness": "REQUIRES_CONSUMER_PREFLIGHT",
+            "providers": {"fixture-index": {
+                "status": "GEOMETRY_UNCHANGED", "indexCompatibility": "COMPATIBLE",
+                "indexReuseAllowed": True, "geometryOperation": "REUSE_CURRENT",
+                "candidateReadiness": "REQUIRES_CONSUMER_PREFLIGHT",
+                "upstreamBinding": {"sourceID": "vbb"},
+            }},
         }}
         apply_geometry_evidence(vbb_plan, compatible)
         self.assertEqual(vbb_plan["sources"]["vbb"]["geometryCompatibility"], "COMPATIBLE")
+        self.assertEqual(vbb_plan["sources"]["vbb"]["proposedOperation"], Operation.REUSE)
+        self.assertEqual(vbb_plan["sqliteOperation"], Operation.NOOP)
+        self.assertEqual(vbb_plan["geometryOperation"], "NOOP")
+        self.assertEqual(vbb_plan["candidateReadiness"], "REQUIRES_CONSUMER_PREFLIGHT")
         self.assertFalse(vbb_plan["blockers"])
 
         incompatible = {"externalGeometry": {
             "mountReuseAllowed": False,
-            "providers": {"vbb": {"status": "INCOMPATIBLE"}},
+            "geometryOperation": "REBUILD_DETACHED", "candidateReadiness": "BLOCKED",
+            "providers": {"fixture-index": {
+                "status": "GEOMETRY_CHANGED", "indexCompatibility": "INCOMPATIBLE",
+                "indexReuseAllowed": False, "geometryOperation": "REBUILD_DETACHED",
+                "candidateReadiness": "BLOCKED", "upstreamBinding": {"sourceID": "vbb"},
+            }},
         }}
         vbb_plan = self.plan({"vbb": current_vbb}, {"vbb": previous_vbb})
         apply_geometry_evidence(vbb_plan, incompatible)
-        self.assertIn("vbb:external-geometry-compatibility-unverified", vbb_plan["blockers"])
+        self.assertTrue(any("current-index-not-proven-reusable" in item for item in vbb_plan["blockers"]))
 
     def test_legacy_baseline_requires_exact_raw_match_or_proven_scoped_capability(self):
         previous = source("published", baseline=True, semanticFingerprints=None,

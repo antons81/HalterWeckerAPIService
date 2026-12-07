@@ -106,7 +106,12 @@ def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
         report = stage.execute(Namespace(data_root=root, inputs=payload_path, output=target,
                                         minimum_free_gib=minimum, release_manifest=manifest))
         if report["status"] == "NOOP":
-            return report
+            return report | {
+                "sqliteOperation": report.get("operation", "NOOP"),
+                "geometryOperation": "NOT_EVALUATED",
+                "runtimeIndexOperation": "NOT_EVALUATED",
+                "candidateReadiness": "NOT_EVALUATED",
+            }
         peak = max(peak, report["peak_disk_usage"])
         for name, expected in sorted(inventory.items()):
             source = regular_file(packages, name)
@@ -132,7 +137,20 @@ def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
         except BaseException:
             output.rmdir()
             raise
-    return report | {"status": "ASSEMBLED_CONSISTENCY_CHECKED", "peak_disk_usage": peak}
+    geometry_operation = consumer_report.get("geometryOperation", "NOT_EVALUATED") if consumer_report else "NOT_EVALUATED"
+    runtime_index_operation = consumer_report.get("runtimeIndexOperation", "NOT_EVALUATED") if consumer_report else "NOT_EVALUATED"
+    candidate_readiness = (
+        "READY" if consumer_report and consumer_report.get("status") == "PASS"
+        else "BLOCKED" if consumer_report else "NOT_EVALUATED"
+    )
+    return report | {
+        "status": "ASSEMBLED_CONSISTENCY_CHECKED",
+        "peak_disk_usage": peak,
+        "sqliteOperation": report.get("operation"),
+        "geometryOperation": geometry_operation,
+        "runtimeIndexOperation": runtime_index_operation,
+        "candidateReadiness": candidate_readiness,
+    }
 
 
 def main() -> None:
@@ -142,7 +160,7 @@ def main() -> None:
     parser.add_argument("--minimum-free-gib", type=int, default=20)
     parser.add_argument("--consumer-preflight", action="store_true",
                         help="run existing Docker consumer validation in the local environment")
-    parser.add_argument("--geometry-probes", type=Path, help="Pinned VRR, VBB and VRS consumer expectations")
+    parser.add_argument("--geometry-probes", type=Path, help="Pinned consumer expectations for enabled geometry providers")
     parser.add_argument("--external-geometry-contract", type=Path)
     args = parser.parse_args()
     if (args.consumer_preflight and not (args.geometry_probes and args.external_geometry_contract)
@@ -160,11 +178,17 @@ def main() -> None:
         probes = json.loads(args.geometry_probes.read_text(encoding="utf-8"))
 
         def preflight(candidate, baseline):
-            return validate_release_pair(
+            result = validate_release_pair(
                 candidate, baseline, (), (), "static-departures-api", "routerecall-api",
                 geometry_probes=probes,
                 expected_geometry_indexes={key: row["indexIdentity"] for key, row in geometry["providers"].items()},
             )
+            return result | {
+                "geometryOperation": geometry["geometryOperation"],
+                "runtimeIndexOperation": geometry["runtimeIndexOperation"],
+                "candidateReadiness": "READY" if result.get("status") == "PASS" else "BLOCKED",
+                "geometryRegistrySHA256": geometry.get("registrySHA256"),
+            }
 
     print(json.dumps(assemble(args.data_root, args.inputs, args.packages,
                              read_object(args.inventory), args.output, args.minimum_free_gib,

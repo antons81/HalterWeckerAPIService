@@ -105,6 +105,51 @@ class VerifiedUpstreamTests(unittest.TestCase):
                             prior, {"germany"}, set())
         self.assertEqual(result["operation"], Operation.SCOPED_UPDATE)
 
+    def test_external_geometry_evidence_is_attached_to_the_verified_source(self):
+        entry = self.receipt()
+        verified = self.verify(entry)
+        previous = Manifest.parse(evidence({"germany": verified | {
+            "publishedWindow": verified["coverage"],
+            "operations": ["REUSE", "SCOPED_UPDATE"],
+        }}), baseline=True)
+        contract = self.root / "geometry-contract.json"
+        contract.write_text("{}", encoding="utf-8")
+        geometry_report = {
+            "registrySHA256": sha("registry"),
+            "providers": {
+                "fixture-shapes": {
+                    "status": "VERIFIED",
+                    "classification": "SEMANTICALLY_UNCHANGED",
+                    "candidateArchiveSHA256": entry["sha256"],
+                    "geometryOperation": "REUSE_CURRENT",
+                    "runtimeIndexOperation": "REUSE_CURRENT",
+                    "geometryReuseAllowed": True,
+                    "indexReuseAllowed": True,
+                    "candidateReadiness": "REQUIRES_CONSUMER_PREFLIGHT",
+                    "upstreamBinding": {"sourceID": "germany"},
+                },
+            },
+        }
+        args = SimpleNamespace(
+            baseline=self.root, offline_inputs=self.root,
+            valid_from="2026-12-03", valid_through="2026-12-04",
+            external_geometry_contract=contract,
+        )
+        with patch.object(builder, "configured_inputs", return_value=self.configs), patch.object(
+            builder, "load_baseline", return_value=("baseline", {"germany"}, previous),
+        ), patch.object(builder, "collect_local", return_value={"germany": entry}), patch.object(
+            builder, "source_dependencies", return_value=self.dependencies,
+        ), patch("scripts.external_geometry_compatibility.planner_evidence", return_value=geometry_report):
+            payload = builder.build_manifest(args, self.root)
+
+        self.assertEqual(payload["externalGeometryEvidenceSchemaVersion"], 1)
+        self.assertEqual(payload["externalGeometryRegistrySHA256"], geometry_report["registrySHA256"])
+        self.assertEqual(
+            payload["sources"]["germany"]["externalGeometryEvidence"]["fixture-shapes"]["candidateArchiveSHA256"],
+            entry["sha256"],
+        )
+        Manifest.parse(payload, baseline=False)
+
     def test_corrupt_mismatched_and_empty_inputs_block(self):
         entry = self.receipt(httpStatus=304)
         with self.assertRaisesRegex(ValueError, "checksum"):
