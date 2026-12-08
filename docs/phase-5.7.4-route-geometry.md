@@ -19,6 +19,14 @@ The planner reports independent fields:
 
 Calendar, schedule-time, feed metadata, provider runtime configuration, and ZIP packaging changes do not by themselves change the geometry fingerprint. A changed trip-to-pattern or ordered trip-to-stop mapping is structural and requires a detached index rebuild. A calendar or feed identity change may reuse the geometry component while requiring a detached runtime-index refresh.
 
+## Missing or empty candidate geometry
+
+A missing `shapes.txt`, or one with no points for the candidate's referenced shape IDs, is recorded as `GEOMETRY_UNAVAILABLE`. It never replaces the mounted index. `PRESERVED_COMPATIBLE` is allowed only when the current index has a valid seal, the baseline geometry and runtime evidence match that seal, and every non-shape geometry input, trip-to-pattern mapping, importer setting, and runtime fingerprint is unchanged. The result remains `REQUIRES_CONSUMER_PREFLIGHT`; it is not an activation approval.
+
+When those proofs do not match, the planner reports `PRESERVED_UNVERIFIED`, keeps the current index untouched, and blocks candidate readiness. Geometry evidence is kept separate from SQLite blockers, so the planner can still classify independent `departures.sqlite` work without requesting a full rebuild solely because shape points are missing. Release activation stays blocked until a detached index is compatible or an explicit degraded consumer check is implemented and passes.
+
+RouteRecall's existing resolver can continue from unavailable provider geometry to its configured OSM geometry store and, if that cannot produce a line, to ordered stop coordinates. This fallback is diagnostic evidence only. A degraded release may be considered only after the actual RouteRecall API confirms the expected route and stop pattern and returns an acceptable fallback source and quality for every required probe. This planner does not automatically approve degraded activation.
+
 `ZIP_REPACK_ONLY` is emitted only when uncompressed member names and contents match while archive bytes differ. Otherwise, a semantic no-op is reported as `SEMANTICALLY_UNCHANGED`; raw archive SHA remains provenance evidence.
 
 ## Index trust

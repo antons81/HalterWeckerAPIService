@@ -478,7 +478,48 @@ class GeometryCompatibilityTests(unittest.TestCase):
         self.assertEqual(plan["sqliteOperation"], "NOOP")
         self.assertEqual(plan["geometryOperation"], "REBUILD_DETACHED")
         self.assertEqual(plan["candidateReadiness"], "BLOCKED")
-        self.assertTrue(any("current-index-not-proven-reusable" in item for item in plan["blockers"]))
+        self.assertEqual(plan["blockers"], [])
+        self.assertTrue(any("current-index-not-proven-reusable" in item
+                            for item in plan["geometryBlockers"]))
+
+    def test_missing_candidate_shapes_preserves_only_a_proven_unchanged_index(self):
+        candidate = self.archive("candidate-without-shapes")
+        with zipfile.ZipFile(candidate, "r") as source:
+            members = {name: source.read(name) for name in source.namelist() if name != "shapes.txt"}
+        with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_DEFLATED) as output:
+            for name, contents in members.items():
+                output.writestr(name, contents)
+        report = self.compare(candidate)
+        self.assertEqual(report["status"], "PRESERVED_COMPATIBLE")
+        self.assertEqual(report["geometryOperation"], "PRESERVE_CURRENT")
+        self.assertEqual(report["runtimeIndexOperation"], "PRESERVE_CURRENT")
+        self.assertTrue(report["indexReuseAllowed"])
+        self.assertEqual(report["candidateReadiness"], "REQUIRES_CONSUMER_PREFLIGHT")
+
+    def test_missing_candidate_shapes_with_mapping_change_remains_unverified(self):
+        candidate = self.archive(
+            "candidate-without-shapes-changed-trip",
+            **{"trips.txt": "route_id,service_id,trip_id,trip_headsign,direction_id,shape_id\n"
+                            "r,weekday,changed-trip,East,0,p\n"},
+        )
+        with zipfile.ZipFile(candidate, "r") as source:
+            members = {name: source.read(name) for name in source.namelist() if name != "shapes.txt"}
+        with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_DEFLATED) as output:
+            for name, contents in members.items():
+                output.writestr(name, contents)
+        report = self.compare(candidate)
+        self.assertEqual(report["status"], "PRESERVED_UNVERIFIED")
+        self.assertFalse(report["indexReuseAllowed"])
+        self.assertEqual(report["candidateReadiness"], "BLOCKED_GEOMETRY_UNAVAILABLE")
+
+    def test_empty_shapes_table_preserves_index_only_when_mapping_is_unchanged(self):
+        candidate = self.archive("candidate-empty-shapes", **{
+            "shapes.txt": "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n",
+        })
+        report = self.compare(candidate)
+        self.assertEqual(report["status"], "PRESERVED_COMPATIBLE")
+        self.assertEqual(report["classification"], "GEOMETRY_UNAVAILABLE")
+        self.assertEqual(report["indexCompatibility"], "PRESERVED_COMPATIBLE")
 
 
 if __name__ == "__main__":

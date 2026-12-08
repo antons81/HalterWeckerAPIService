@@ -635,7 +635,7 @@ def geometry_fingerprints(
                     },
                 },
                 root,
-                required=True,
+                required=False,
                 metrics=metrics,
             )
 
@@ -818,6 +818,7 @@ def geometry_fingerprints(
                 "selectedRoutes": routes["importedRoutes"]["rowCount"],
                 "selectedTrips": len(selected_trip_ids),
                 "selectedShapes": len(selected_shape_ids),
+                "referencedShapePoints": shapes["referencedShapes"]["rowCount"],
                 "importedStops": stops["importedStops"]["rowCount"],
                 "importedStopTimeRows": stop_times["orderedStops"]["rowCount"],
                 "peakTemporaryBytes": metrics["peakTemporaryBytes"],
@@ -1055,6 +1056,49 @@ def compare(
             and reference["runtimeMetadataFingerprint"] == candidate["runtimeMetadataFingerprint"]
             and reference["runtimeConfigurationFingerprint"] == candidate["runtimeConfigurationFingerprint"]
         )
+        candidate_has_geometry = candidate["rowCounts"]["referencedShapePoints"] > 0
+        if not candidate_has_geometry:
+            non_shape_geometry_inputs_match = all(
+                reference["geometryInputs"].get(key) == candidate["geometryInputs"].get(key)
+                for key in set(reference["geometryInputs"]) | set(candidate["geometryInputs"])
+                if key != "shapes"
+            )
+            preserved_index_matches = bool(
+                trusted_geometry
+                and trusted_runtime
+                and reference["rowCounts"]["referencedShapePoints"] > 0
+                and non_shape_geometry_inputs_match
+                and reference["mappingFingerprint"] == candidate["mappingFingerprint"]
+                and reference["configurationFingerprint"] == candidate["configurationFingerprint"]
+                and candidate_runtime_matches
+            )
+            if preserved_index_matches:
+                result.update({
+                    "status": "PRESERVED_COMPATIBLE",
+                    "classification": "GEOMETRY_UNAVAILABLE",
+                    "changedDependencies": ["candidate-shapes-unavailable"],
+                    "geometryReuseAllowed": True,
+                    "indexReuseAllowed": True,
+                    "geometryOperation": "PRESERVE_CURRENT",
+                    "runtimeIndexOperation": "PRESERVE_CURRENT",
+                    "candidateReadiness": "REQUIRES_CONSUMER_PREFLIGHT",
+                    "indexCompatibility": "PRESERVED_COMPATIBLE",
+                    "reason": "candidate has no referenced shapes; the sealed current geometry and all non-shape mappings remain unchanged",
+                })
+            else:
+                result.update({
+                    "status": "PRESERVED_UNVERIFIED",
+                    "classification": "GEOMETRY_UNAVAILABLE",
+                    "changedDependencies": ["candidate-shapes-unavailable"],
+                    "geometryReuseAllowed": False,
+                    "indexReuseAllowed": False,
+                    "geometryOperation": "PRESERVE_CURRENT",
+                    "runtimeIndexOperation": "PRESERVE_CURRENT",
+                    "candidateReadiness": "BLOCKED_GEOMETRY_UNAVAILABLE",
+                    "indexCompatibility": "UNVERIFIED",
+                    "reason": "candidate has no referenced shape points and the mounted index cannot be proven compatible with its route and stop mappings",
+                })
+            return result
         reusable = geometry_reusable and trusted_runtime and candidate_runtime_matches
         result["geometryReuseAllowed"] = geometry_reusable
         result["indexReuseAllowed"] = reusable
@@ -1212,19 +1256,29 @@ def planner_evidence(contract: dict, verified_candidate) -> dict:
             }
 
     all_reusable = bool(results) and all(item.get("indexReuseAllowed") is True for item in results.values())
-    all_proven = bool(results) and all(item.get("status") != "UNVERIFIED" for item in results.values())
+    all_preserved = bool(results) and all(
+        item.get("status") == "PRESERVED_COMPATIBLE" for item in results.values()
+    )
+    all_proven = bool(results) and all(
+        item.get("status") not in {"UNVERIFIED", "PRESERVED_UNVERIFIED"}
+        for item in results.values()
+    )
     geometry_reusable = bool(results) and all(item.get("geometryReuseAllowed") is True for item in results.values())
     geometry_operations = {item.get("geometryOperation", "UNVERIFIED") for item in results.values()}
     runtime_operations = {item.get("runtimeIndexOperation", "UNVERIFIED") for item in results.values()}
-    geometry_operation = "NOOP" if geometry_reusable else (
-        "REBUILD_DETACHED" if "REBUILD_DETACHED" in geometry_operations else "UNVERIFIED"
+    geometry_operation = "PRESERVE_CURRENT" if all_preserved else "NOOP" if geometry_reusable else (
+        "REBUILD_DETACHED" if "REBUILD_DETACHED" in geometry_operations else
+        "PRESERVE_CURRENT" if "PRESERVE_CURRENT" in geometry_operations else "UNVERIFIED"
     )
-    runtime_index_operation = "NOOP" if all_reusable else (
+    runtime_index_operation = "PRESERVE_CURRENT" if all_preserved else "NOOP" if all_reusable else (
         "REBUILD_DETACHED_INDEX" if "REBUILD_DETACHED_INDEX" in runtime_operations else
-        "REFRESH_DETACHED_INDEX" if "REFRESH_DETACHED_INDEX" in runtime_operations else "UNVERIFIED"
+        "REFRESH_DETACHED_INDEX" if "REFRESH_DETACHED_INDEX" in runtime_operations else
+        "PRESERVE_CURRENT" if "PRESERVE_CURRENT" in runtime_operations else "UNVERIFIED"
     )
     candidate_readiness = (
         "REQUIRES_CONSUMER_PREFLIGHT" if all_reusable else
+        "BLOCKED_GEOMETRY_UNAVAILABLE"
+        if any(item.get("candidateReadiness") == "BLOCKED_GEOMETRY_UNAVAILABLE" for item in results.values()) else
         "BLOCKED_UNVERIFIED_GEOMETRY" if not all_proven else "BLOCKED_INDEX_UPDATE"
     )
     return {
@@ -1241,7 +1295,7 @@ def planner_evidence(contract: dict, verified_candidate) -> dict:
             "activate": False,
             "unifiedSQLiteOperation": "UNCHANGED_BY_GEOMETRY",
             "providers": sorted(key for key, value in results.items()
-                                 if value.get("runtimeIndexOperation") != "REUSE_CURRENT"),
+                                 if value.get("runtimeIndexOperation") not in {"REUSE_CURRENT", "PRESERVE_CURRENT"}),
         },
         "allProvidersClassified": all_proven,
     }

@@ -1053,16 +1053,17 @@ def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
     external = (geometry_report or {}).get("externalGeometry", {})
     providers = external.get("providers", {})
     bound_sources: set[str] = set()
+    geometry_blockers: list[str] = []
     for provider_id, result in sorted(providers.items()):
         binding = result.get("upstreamBinding", {})
         source_id = binding.get("sourceID") if isinstance(binding, dict) else None
         if not isinstance(source_id, str) or not source_id:
-            plan["blockers"].append(f"geometry:{provider_id}:upstream-source-binding-unverified")
+            geometry_blockers.append(f"geometry:{provider_id}:upstream-source-binding-unverified")
             continue
         bound_sources.add(source_id)
         decision = plan["sources"].get(source_id)
         if decision is None:
-            plan["blockers"].append(f"geometry:{provider_id}:bound-source-missing-from-sqlite-plan")
+            geometry_blockers.append(f"geometry:{provider_id}:bound-source-missing-from-sqlite-plan")
             continue
         compatibility = result.get("indexCompatibility", result.get("status", "UNVERIFIED"))
         operation = result.get("geometryOperation", "UNVERIFIED")
@@ -1073,7 +1074,7 @@ def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
         decision["runtimeIndexOperation"] = runtime_operation
         decision["candidateReadiness"] = readiness
         if result.get("indexReuseAllowed") is not True:
-            plan["blockers"].append(f"geometry:{provider_id}:current-index-not-proven-reusable")
+            geometry_blockers.append(f"geometry:{provider_id}:current-index-not-proven-reusable")
 
     changed = [
         key for key, decision in plan["sources"].items()
@@ -1081,12 +1082,13 @@ def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
     ]
     for source_id in changed:
         if source_id not in bound_sources:
-            plan["blockers"].append(f"{source_id}:geometry-compatibility-not-bound-to-external-index")
+            geometry_blockers.append(f"{source_id}:geometry-compatibility-not-bound-to-external-index")
             plan["sources"][source_id]["geometryCompatibility"] = "UNVERIFIED"
             plan["sources"][source_id]["geometryOperation"] = "UNVERIFIED"
             plan["sources"][source_id]["runtimeIndexOperation"] = "UNVERIFIED"
             plan["sources"][source_id]["candidateReadiness"] = "BLOCKED"
 
+    plan["geometryBlockers"] = sorted(set(geometry_blockers))
     plan["sqliteOperation"] = plan["operation"]
     plan["geometryOperation"] = external.get("geometryOperation", "NOT_EVALUATED")
     plan["runtimeIndexOperation"] = external.get("runtimeIndexOperation", "NOT_EVALUATED")
