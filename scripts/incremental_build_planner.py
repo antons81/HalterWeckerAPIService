@@ -1092,7 +1092,10 @@ def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
     plan["sqliteOperation"] = plan["operation"]
     plan["geometryOperation"] = external.get("geometryOperation", "NOT_EVALUATED")
     plan["runtimeIndexOperation"] = external.get("runtimeIndexOperation", "NOT_EVALUATED")
-    plan["candidateReadiness"] = external.get("candidateReadiness", "NOT_EVALUATED")
+    plan["candidateReadiness"] = external.get(
+        "candidateReadiness",
+        "BLOCKED_GEOMETRY_UNVERIFIED" if plan["geometryBlockers"] else "NOT_EVALUATED",
+    )
 
 
 def disk_plan(plan: dict, estimates: dict, active_database: int, available: int, minimum_gib: int) -> dict:
@@ -1183,7 +1186,9 @@ def main() -> int:
                            database.stat().st_size, free_bytes(root), args.minimum_free_gib)
         if pointer.resolve(strict=True) != release:
             raise ValueError("active release changed while planning")
-        geometry_ready = not geometry_report or geometry_report["externalGeometry"]["mountReuseAllowed"]
+        geometry_ready = not plan.get("geometryBlockers") and (
+            not geometry_report or geometry_report["externalGeometry"]["mountReuseAllowed"]
+        )
         sqlite_plan_ready = not plan["blockers"] and budget["status"] == "PASS"
         candidate_readiness = plan.get("candidateReadiness", "NOT_EVALUATED")
         candidate_ready = sqlite_plan_ready and candidate_readiness == "READY"

@@ -183,7 +183,10 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(decision["permittedOperation"], Operation.REUSE)
         self.assertEqual(plan["operation"], Operation.NOOP)
         apply_geometry_evidence(plan, None)
-        self.assertIn("vienna:geometry-compatibility-not-bound-to-external-index", plan["blockers"])
+        self.assertEqual(plan["blockers"], [])
+        self.assertIn("vienna:geometry-compatibility-not-bound-to-external-index", plan["geometryBlockers"])
+        self.assertEqual(plan["sqliteOperation"], Operation.NOOP)
+        self.assertEqual(plan["candidateReadiness"], "BLOCKED_GEOMETRY_UNVERIFIED")
 
         previous_vbb = with_semantics(source("vbb-old", baseline=True, operations=["REUSE", "CALENDAR_ONLY"]))
         current_vbb = with_semantics(
@@ -219,7 +222,9 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         }}
         vbb_plan = self.plan({"vbb": current_vbb}, {"vbb": previous_vbb})
         apply_geometry_evidence(vbb_plan, incompatible)
-        self.assertTrue(any("current-index-not-proven-reusable" in item for item in vbb_plan["blockers"]))
+        self.assertEqual(vbb_plan["blockers"], [])
+        self.assertTrue(any("current-index-not-proven-reusable" in item
+                            for item in vbb_plan["geometryBlockers"]))
 
     def test_legacy_baseline_requires_exact_raw_match_or_proven_scoped_capability(self):
         previous = source("published", baseline=True, semanticFingerprints=None,
@@ -381,7 +386,10 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
                 self.assertEqual(result["sources"]["vienna"]["changedDependencies"], [key])
                 if key == "shapes":
                     apply_geometry_evidence(result, None)
-                    self.assertIn("vienna:geometry-compatibility-not-bound-to-external-index", result["blockers"])
+                    self.assertEqual(result["blockers"], [])
+                    self.assertIn("vienna:geometry-compatibility-not-bound-to-external-index",
+                                  result["geometryBlockers"])
+                    self.assertEqual(result["candidateReadiness"], "BLOCKED_GEOMETRY_UNVERIFIED")
 
     def test_calendar_dependency_without_semantic_proof_cannot_use_calendar_only(self):
         previous = source(baseline=True, operations=["REUSE", "CALENDAR_ONLY"])
