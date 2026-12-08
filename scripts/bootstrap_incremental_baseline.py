@@ -74,7 +74,7 @@ def source_dependencies(config, repository, generator_hashes, importer_hashes, s
         "namespace": [config.get("identifierPrefix"), config.get("stopPrefix")],
         "ownership": [OWNERSHIP_SCHEMA_VERSION, config.get("kind")],
         "stops": [city_hash, generator_hashes],
-        "shapes": [generator_hashes, configured.get("mergeGroup")],
+        "shapes": [generator_hashes, config.get("mergeGroup") or configured.get("mergeGroup")],
         "indexes": [schema_hash, importer_hashes],
         "calendar": [config.get("timezone"), importer_hashes],
     }

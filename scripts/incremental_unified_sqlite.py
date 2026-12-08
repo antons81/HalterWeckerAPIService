@@ -111,7 +111,10 @@ def clone_database(source: Path, target: Path) -> sqlite3.Connection:
 def source_registry(repository: Path) -> dict:
     sources = {"germany": {"kind": "germany", "identifierPrefix": "", "stopPrefix": "",
                             "timezone": "Europe/Berlin", "mode": "canonical"}}
-    for row in load_austrian_sources(repository / "config/austrian-sources.json"):
+    austrian_rows = load_austrian_sources(repository / "config/austrian-sources.json")
+    austrian_city_owners: dict[str, list[str]] = {}
+    austrian_row_by_id = {str(row["id"]): row for row in austrian_rows}
+    for row in austrian_rows:
         sources[row["id"]] = {
             "kind": "austria", "identifierPrefix": row["identifierPrefix"],
             "stopPrefix": "" if row.get("preserveStopIDs") else row["identifierPrefix"],
@@ -119,6 +122,30 @@ def source_registry(repository: Path) -> dict:
             "timezone": "Europe/Vienna", "mode": "exact-stop-with-parent-fallback",
             "cityIDs": sorted(row["cities"]),
         }
+        for city_id in row["cities"]:
+            austrian_city_owners.setdefault(str(city_id), []).append(str(row["id"]))
+    parent = {provider_id: provider_id for provider_id in austrian_row_by_id}
+
+    def find(provider_id: str) -> str:
+        while parent[provider_id] != provider_id:
+            parent[provider_id] = parent[parent[provider_id]]
+            provider_id = parent[provider_id]
+        return provider_id
+
+    for members in austrian_city_owners.values():
+        if len(members) > 1:
+            root = find(members[0])
+            for provider_id in members[1:]:
+                parent[find(provider_id)] = root
+    components: dict[str, list[str]] = {}
+    for provider_id in sorted(parent):
+        components.setdefault(find(provider_id), []).append(provider_id)
+    for members in components.values():
+        if len(members) < 2:
+            continue
+        group_id = "austria-city-overlap-" + "-".join(members)
+        for provider_id in members:
+            sources[provider_id]["mergeGroup"] = group_id
     for row in load_external_gtfs_sources(repository / "config/external-gtfs-sources.json"):
         prefix = str(row["identifierPrefix"])
         sources[row["id"]] = {
@@ -201,7 +228,7 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
 
 
 def calendar_adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path) -> dict:
-    supported = adapter.get("kind") == "germany" or (
+    supported = adapter.get("kind") in {"germany", "austria"} or (
         adapter.get("kind") == "external" and adapter.get("sqlEnabled") is True
         and not adapter.get("agencyID")
     )
@@ -226,7 +253,7 @@ def import_provider_calendar(
     adapter: dict,
 ) -> None:
     """Replace calendar rows owned by one provider inside the candidate transaction."""
-    if adapter.get("kind") not in {"external", "germany"}:
+    if adapter.get("kind") not in {"external", "germany", "austria"}:
         raise BuildBlocked(f"{provider}: calendar-only importer is unsupported")
     if adapter.get("kind") == "external" and adapter.get("sqlEnabled") is not True:
         raise BuildBlocked(f"{provider}: package-only source requires a full rebuild")

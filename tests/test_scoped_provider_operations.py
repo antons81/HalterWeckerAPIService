@@ -76,14 +76,14 @@ class ScopedProviderOperationTests(unittest.TestCase):
         self.assertEqual(counts["importer:external-composite"], 1)
         self.assertEqual(counts["importer:austrian-source-v1"], 8)
         self.assertEqual(counts["importer:germany-canonical-v1"], 1)
-        self.assertEqual(sum(row["scopedImplementation"] == "supported" for row in rows), 99)
+        self.assertEqual(sum(row["scopedImplementation"] == "supported" for row in rows), 107)
         self.assertEqual(sum(
             row["importerFamily"] == "importer:external-isolated-v1"
             and row["scopedImplementation"] == "supported" for row in rows
         ), 59)
         groups = {row["mergeGroup"] for row in rows if row["mergeGroup"]}
-        self.assertEqual(len(groups), 6)
-        self.assertEqual(sum(bool(row["mergeGroup"]) for row in rows), 38)
+        self.assertEqual(len(groups), 7)
+        self.assertEqual(sum(bool(row["mergeGroup"]) for row in rows), 40)
 
     def test_isolated_family_is_config_derived_and_special_families_fail_closed(self):
         registry = source_registry(ROOT)
@@ -119,12 +119,17 @@ class ScopedProviderOperationTests(unittest.TestCase):
             registry["germany"] | {"identifierPrefix": "de:"}, role,
         )["implementationSupported"])
 
-        for provider in ("vor", "ooevv"):
+        austrian_ids = [provider for provider, config in registry.items() if config["kind"] == "austria"]
+        for provider in austrian_ids:
             role, _ = source_role(provider, inputs[provider])
             result = classify_sql_adapter(registry[provider], role)
             self.assertTrue(result["sqliteImporterSupported"], provider)
-            self.assertFalse(result["implementationSupported"], provider)
-            self.assertIn("incremental-provider-artifact-family-not-integrated", result["reasons"])
+            self.assertTrue(result["implementationSupported"], provider)
+            self.assertTrue(result["localEquivalenceVerified"], provider)
+            self.assertEqual(result["importerFamily"], "austrian-source-v1")
+        self.assertEqual(configured_group_members(registry, "ooevv"), ("linz-ag", "ooevv"))
+        self.assertEqual(configured_group_members(registry, "linz-ag"), ("linz-ag", "ooevv"))
+        self.assertEqual(configured_group_members(registry, "vor"), ("vor",))
 
         for provider in ("wmata-bus", "finland-hsl", "poland-krakow-a", "mta-ny-nyct-bus"):
             role, _ = source_role(provider, inputs[provider])

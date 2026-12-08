@@ -19,6 +19,7 @@ LOCAL_EQUIVALENCE_FAMILIES = frozenset({
     EXTERNAL_SHARED_GROUP_FAMILY,
     EXTERNAL_AGENCY_FILTERED_FAMILY,
     GERMANY_FAMILY,
+    AUSTRIAN_FAMILY,
 })
 OWNED_ENTITY_TABLES = {
     "raw_stops": ("raw_stops", "stop_id"),
@@ -48,11 +49,16 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
             reasons.append("germany-input-is-not-a-single-canonical-feed")
     elif kind == "austria" and source_role == "austria":
         family = AUSTRIAN_FAMILY
-        reasons.append("incremental-provider-artifact-family-not-integrated")
         if not config.get("identifierPrefix"):
             reasons.append("austrian-trip-route-service-namespace-is-not-configured")
         if not config.get("stopPrefix") and config.get("preserveStopIDs") is not True:
             reasons.append("austrian-stop-namespace-is-not-configured")
+        if config.get("mode") != "exact-stop-with-parent-fallback" or config.get("timezone") != "Europe/Vienna":
+            reasons.append("austrian-static-departure-contract-changed")
+        if not isinstance(config.get("cityIDs"), list) or not config["cityIDs"]:
+            reasons.append("austrian-provider-city-membership-is-unconfigured")
+        if config.get("agencyID") or config.get("components"):
+            reasons.append("austrian-input-is-not-a-single-registered-feed")
     elif sql_enabled:
         family = EXTERNAL_ISOLATED_FAMILY
     else:
@@ -60,7 +66,7 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
     if kind == "external" and source_role != "external":
         reasons.append("specialized-output-role-has-independent-dependencies")
     shared_group = bool(config.get("mergeGroup"))
-    if shared_group:
+    if shared_group and kind == "external":
         if sql_enabled and not config.get("agencyID"):
             family = "external-composite" if config.get("components") else EXTERNAL_SHARED_GROUP_FAMILY
             reasons = [reason for reason in reasons if reason not in {
@@ -107,6 +113,7 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
                     EXTERNAL_SHARED_GROUP_FAMILY,
                     EXTERNAL_AGENCY_FILTERED_FAMILY,
                     GERMANY_FAMILY,
+                    AUSTRIAN_FAMILY,
                 }
                 or family == "external-composite" and shared_group and sql_enabled) and not reasons
     local_equivalence = family in LOCAL_EQUIVALENCE_FAMILIES or (

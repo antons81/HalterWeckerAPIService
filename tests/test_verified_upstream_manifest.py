@@ -60,8 +60,8 @@ class VerifiedUpstreamTests(unittest.TestCase):
             for key in inventory
             if builder.merge_group_fields(key, inventory)["mergeGroup"]
         }
-        self.assertEqual(len(grouped), 38)
-        self.assertEqual(len({entry["mergeGroup"] for entry in grouped.values()}), 6)
+        self.assertEqual(len(grouped), 40)
+        self.assertEqual(len({entry["mergeGroup"] for entry in grouped.values()}), 7)
         for key, fields in grouped.items():
             self.assertIn(key, fields["mergeGroupMembers"])
 

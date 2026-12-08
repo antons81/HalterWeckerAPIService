@@ -304,13 +304,17 @@ def cache_status(entry: dict) -> str:
 
 
 def merge_group_fields(source_id: str, configs: dict) -> dict:
-    source = configs.get(source_id, {}).get("source", {})
-    group = source.get("mergeGroup") if isinstance(source, dict) else None
+    config = configs.get(source_id, {})
+    source = config.get("source", {})
+    group = config.get("mergeGroup")
+    if not isinstance(group, str) or not group.strip():
+        group = source.get("mergeGroup") if isinstance(source, dict) else None
     if not isinstance(group, str) or not group.strip():
         return {"mergeGroup": None, "mergeGroupMembers": []}
     members = sorted(
         key for key, config in configs.items()
-        if isinstance(config.get("source"), dict)
+        if config.get("mergeGroup") == group
+        or isinstance(config.get("source"), dict)
         and config["source"].get("mergeGroup") == group
     )
     return {"mergeGroup": group, "mergeGroupMembers": members}

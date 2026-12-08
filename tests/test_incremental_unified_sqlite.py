@@ -14,7 +14,7 @@ import unittest
 import zipfile
 from argparse import Namespace
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -546,31 +546,88 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
         self.assertEqual(content(self.db), self.baseline_sha)
 
-    def test_austrian_sql_importer_is_not_advertised_as_end_to_end_scoped(self):
-        for provider in ("vor", "ooevv"):
-            with self.subTest(provider=provider):
-                self.args.output = self.root / f"{provider}-candidate"
-                if provider == "ooevv":
-                    PROVIDERS[provider] = self.registry[provider]["cityIDs"]
-                    self.addCleanup(PROVIDERS.pop, provider)
-                    self.set_feed(provider, 3, "austrian-prefixed-baseline")
-                    self.db.unlink()
-                    self.make_full(self.db, self.sources)
-                    self.save_baseline()
-                    self.baseline_sha = content(self.db)
-                self.set_feed(provider, 4, f"austrian-family-{provider}")
-                self.write_inputs()
-                with self.assertRaisesRegex(stage.BuildBlocked, "full rebuild required"):
-                    stage.execute(self.args)
-                self.assert_discarded()
-                self.args.output = self.root / "candidate"
+    def test_austrian_linz_sources_update_as_one_atomic_group(self):
+        providers = ("ooevv", "linz-ag")
+        previous_city_values = {provider: PROVIDERS.get(provider) for provider in providers}
 
-    def test_austrian_calendar_window_change_requires_full_build(self):
-        self.sources["vor"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+        def restore_city_values():
+            for provider, value in previous_city_values.items():
+                if value is None:
+                    PROVIDERS.pop(provider, None)
+                else:
+                    PROVIDERS[provider] = value
+
+        self.addCleanup(restore_city_values)
+        for provider in providers:
+            PROVIDERS[provider] = ["linz"]
+            self.set_feed(provider, 2, f"{provider}-linz-baseline")
+        self.db.unlink()
+        self.make_full(self.db, self.sources)
+        self.save_baseline()
+        self.baseline_sha = content(self.db)
+
+        self.set_feed("ooevv", 3, "ooevv-linz-update")
         self.write_inputs()
-        with self.assertRaisesRegex(stage.BuildBlocked, "full rebuild required"):
-            stage.execute(self.args)
-        self.assert_discarded()
+        report = self.build()
+        self.assertEqual(report["plan"]["operation"], stage.Operation.SCOPED_UPDATE)
+        for provider in providers:
+            self.assertEqual(report["sqliteWork"][provider], stage.Operation.SCOPED_UPDATE)
+            self.assertEqual(report["plan"]["sources"][provider]["atomicMergeGroupMembers"],
+                             sorted(providers))
+
+        full = self.root / "austrian-linz-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+            self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_austrian_calendar_only_updates_window_without_reimporting_structure(self):
+        provider = "vor"
+        required = window("2026-12-01", "2026-12-16")
+        archive = self.root / self.sources[provider]["path"]
+        raw_calendar = validate_timetable(
+            archive, timezone_name="Europe/Vienna", today=date(2026, 12, 1), days=16,
+        )
+        calendar_evidence = raw_calendar | {
+            "schemaVersion": 1,
+            "rawSHA256": content(archive),
+            "requiredWindow": required,
+            "timezone": "Europe/Vienna",
+            "complete": raw_calendar["coverageDates"] == [
+                (date(2026, 12, 1) + timedelta(days=offset)).isoformat() for offset in range(16)
+            ],
+        }
+        self.sources[provider] |= {"requiredWindow": required, "calendarEvidence": calendar_evidence}
+        with closing(stage.open_readonly(self.db)) as baseline:
+            structure_before = {
+                table: baseline.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                for table in ("raw_stops", "routes", "trips", "stop_times")
+            }
+        self.write_inputs()
+        report = self.build()
+        self.assertEqual(report["plan"]["sources"][provider]["operation"], stage.Operation.CALENDAR_ONLY)
+        self.assertEqual(report["metrics"]["rows"]["inserted_stop_times"], 0)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped:
+            structure_after = {
+                table: scoped.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                for table in ("raw_stops", "routes", "trips", "stop_times")
+            }
+        self.assertEqual(structure_after, structure_before)
+
+        full = self.root / "austrian-calendar-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("calendar", "calendar_dates", "active_services", "provider_entities"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
 
     def test_optional_pila_recovery_uses_add_source_and_matches_full_build(self):
         provider = "poland-pila"
