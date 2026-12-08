@@ -71,7 +71,8 @@ def source_dependencies(config, repository, generator_hashes, importer_hashes, s
     city_hash = artifact_provenance(repository / city_file)[0] if city_file else None
     groups = {
         "config": [config, city_hash],
-        "namespace": [config.get("identifierPrefix"), config.get("stopPrefix")],
+        "namespace": [config.get("identifierPrefix"), config.get("stopPrefix"),
+                      config.get("preserveNativeIDs")],
         "ownership": [OWNERSHIP_SCHEMA_VERSION, config.get("kind")],
         "stops": [city_hash, generator_hashes],
         "shapes": [generator_hashes, config.get("mergeGroup") or configured.get("mergeGroup")],

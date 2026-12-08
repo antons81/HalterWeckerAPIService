@@ -253,10 +253,17 @@ def source_matrix(repository: Path):
         source_config = adapter.get("source", {}) if isinstance(adapter.get("source"), dict) else {}
         availability = source_config.get("classification", "generator-specific or unspecified")
         if adapter.get("kind") == "external":
-            namespace = (
-                f"identifierPrefix={adapter.get('identifierPrefix') or 'unset'}; "
-                f"stopPrefix={adapter.get('stopPrefix') or 'preserved-or-unset'}"
-            )
+            if adapter.get("preserveNativeIDs"):
+                namespace = (
+                    "trip/route IDs preserve native values under a configured scoped feed; "
+                    f"stopPrefix={adapter.get('stopPrefix') or 'preserved-or-unset'}; "
+                    "exclusive ownership proof required"
+                )
+            else:
+                namespace = (
+                    f"identifierPrefix={adapter.get('identifierPrefix') or 'unset'}; "
+                    f"stopPrefix={adapter.get('stopPrefix') or 'preserved-or-unset'}"
+                )
         elif adapter.get("kind") == "austria":
             namespace = (
                 f"identifierPrefix={adapter.get('identifierPrefix') or 'unset'}; "

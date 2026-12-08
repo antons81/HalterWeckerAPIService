@@ -36,6 +36,9 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
     """Return the importer family and explicit reasons a scoped operation is unavailable."""
     kind = config.get("kind")
     sql_enabled = kind == "external" and config.get("sqlEnabled") is True
+    source_config = config.get("source")
+    if not isinstance(source_config, Mapping):
+        source_config = {}
     family = None
     reasons: list[str] = []
 
@@ -94,16 +97,22 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
     if config.get("components") and not (shared_group and sql_enabled and not config.get("agencyID")):
         family = "external-composite"
         reasons.append("composite-importer-needs-atomic-component-adapter")
-    source_config = config.get("source")
-    if not isinstance(source_config, Mapping):
-        source_config = {}
     if config.get("supplementalStopCatalog") or source_config.get("supplementalStopCatalog"):
         reasons.append("supplemental-stop-catalog-needs-atomic-artifact-adapter")
     if config.get("buildRadarTopology") or source_config.get("buildRadarTopology"):
         reasons.append("radar-topology-dependency-not-integrated")
     if kind == "external" and config.get("mode") not in ("canonical", "exact-stop-with-parent-fallback"):
         reasons.append("unsupported-static-departure-mode")
-    if family == EXTERNAL_ISOLATED_FAMILY and not config.get("identifierPrefix"):
+    native_ids_have_scoped_contract = (
+        config.get("preserveNativeIDs") is True
+        and isinstance(source_config.get("scopedURL"), str)
+        and bool(source_config["scopedURL"].strip())
+        and not config.get("agencyID")
+        and not config.get("components")
+        and not shared_group
+    )
+    if (family == EXTERNAL_ISOLATED_FAMILY and not config.get("identifierPrefix")
+            and not native_ids_have_scoped_contract):
         reasons.append("trip-route-service-namespace-is-not-configured")
     if family == EXTERNAL_ISOLATED_FAMILY and not config.get("stopPrefix"):
         reasons.append("stop-namespace-is-not-configured")

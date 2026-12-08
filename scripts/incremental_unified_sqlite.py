@@ -153,6 +153,7 @@ def source_registry(repository: Path) -> dict:
             "stopPrefix": str(row.get("staticStopIDPrefix", row.get("namespace") or prefix)),
             "timezone": row.get("timezone", "Europe/Berlin"), "mode": row.get("staticDepartureMode") or "canonical",
             "publicIdentifierPrefix": row.get("staticIdentifierPrefix", ""),
+            "preserveNativeIDs": row.get("preserveNativeIDs") is True,
             "sqlEnabled": row.get("importIntoStaticDepartures", False), "mergeGroup": row.get("mergeGroup"),
             "components": [item["id"] for item in row.get("feedBundle", [])],
             "agencyID": row.get("agencyID"), "source": row,

@@ -338,6 +338,42 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
 
+    def test_511_scoped_native_id_update_matches_full_build_with_ownership(self):
+        provider = "511-bay-area"
+        adapter = self.registry[provider]
+        previous_cities = PROVIDERS.get(provider)
+        PROVIDERS[provider] = [
+            city["id"] for city in stage.load_external_cities(adapter["source"], stage.REPO)
+        ]
+        self.addCleanup(
+            lambda: PROVIDERS.pop(provider, None)
+            if previous_cities is None else PROVIDERS.__setitem__(provider, previous_cities)
+        )
+        self.sources = {}
+        self.set_feed(provider, 3, "511-native-baseline")
+        self.db.unlink()
+        self.make_full(self.db, self.sources)
+        self.save_baseline()
+        self.baseline_sha = content(self.db)
+
+        self.set_feed(provider, 5, "511-native-update")
+        self.write_inputs()
+        report = self.build()
+        self.assertEqual(report["plan"]["sources"][provider]["operation"], "SCOPED_UPDATE")
+
+        full = self.root / "511-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+            self.assertEqual(scoped.execute("SELECT route_id FROM routes").fetchall(), [("r",)])
+            self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
+
     def test_mbta_calendar_only_import_applies_the_full_importer_agency_filter(self):
         provider = "mbta-boston"
         adapter = self.registry[provider]
