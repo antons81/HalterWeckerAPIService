@@ -176,14 +176,14 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(scoped["generatorInputSHA256"], f.sources[provider]["sha256"])
                 self.assertEqual(scoped["stopDataSHA256"], encoded["artifactDigests"]["stop-data"]["sha256"])
                 self.assertIn("SCOPED_UPDATE", encoded["sources"][provider]["operations"])
-        self.assertFalse(encoded["sources"]["germany"]["scopedOperationEvidence"]["implementationSupported"])
-        self.assertFalse(encoded["sources"]["germany"]["scopedOperationEvidence"]["supported"])
-        self.assertIn(
-            "incremental-provider-artifact-family-not-integrated",
-            encoded["sources"]["germany"]["scopedOperationEvidence"]["blockers"],
-        )
-        self.assertNotIn("SCOPED_UPDATE", encoded["sources"]["germany"]["operations"])
-        self.assertNotIn("CALENDAR_ONLY", encoded["sources"]["germany"]["operations"])
+        germany = encoded["sources"]["germany"]
+        self.assertTrue(germany["scopedOperationEvidence"]["implementationSupported"])
+        self.assertTrue(germany["scopedOperationEvidence"]["localEquivalenceVerified"])
+        self.assertTrue(germany["scopedOperationEvidence"]["productionEvidenceVerified"])
+        self.assertTrue(germany["scopedOperationEvidence"]["supported"])
+        self.assertEqual(germany["scopedOperationEvidence"]["blockers"], [])
+        self.assertIn("SCOPED_UPDATE", germany["operations"])
+        self.assertIn("CALENDAR_ONLY", germany["operations"])
         self.assertFalse(encoded["sources"]["kyiv:supplemental-stop-catalog"]["sqlOwnershipWitness"])
         _, inventory, baseline = load_baseline(f.release)
         for item in encoded["sources"].values():
