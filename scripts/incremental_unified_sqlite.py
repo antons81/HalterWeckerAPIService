@@ -956,6 +956,12 @@ def execute(args) -> dict:
     if plan["blockers"] or plan["operation"] == Operation.FULL_REBUILD:
         raise BuildBlocked("full rebuild required or input evidence incomplete: " +
                            ", ".join(plan["blockers"] + plan["fullRebuildReasons"]))
+    if plan.get("artifactBlockers"):
+        raise BuildBlocked("artifact-only inputs are not fully verified: " + ", ".join(plan["artifactBlockers"]))
+    if plan.get("artifactOperation") in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}:
+        raise BuildBlocked(
+            "artifact-only changes cannot be published with the current whole-release layout"
+        )
     work = {key: decision["effectiveWork"] for key, decision in plan["sources"].items()}
     validate_group_operation_closure(work, source_registry(REPO))
     for provider, decision in plan["sources"].items():

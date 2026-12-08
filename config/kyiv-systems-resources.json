@@ -1,4 +1,7 @@
 {
+  "sourceID": "kyiv-systems",
+  "artifactAdapter": "kyiv-systems",
+  "inputFile": "kyiv-systems.json",
   "expectedCounts": {
     "metroStations": 52,
     "funicularStations": 2,

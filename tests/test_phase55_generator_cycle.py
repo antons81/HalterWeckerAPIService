@@ -16,6 +16,7 @@ from scripts import build_swiss_departure_index as swiss
 from scripts import kyiv_open_data, release_state
 from scripts import verified_upstream_manifest as upstream
 from scripts.artifact_provenance import file_artifact_provenance
+from scripts.artifact_only_operations import rnv_dependency_evidence
 from scripts.incremental_build_planner import Manifest, Operation, build_plan
 from tests import test_incremental_unified_sqlite as fixtures
 from tests.test_city_line_catalogs import municipality
@@ -65,8 +66,10 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
         config = repository / "config"
         config.mkdir(parents=True)
         (repository / "scripts").symlink_to(upstream.REPO / "scripts", target_is_directory=True)
-        for key in ("city-id-aliases", "external-gtfs-sources", "austrian-sources"):
+        for key in ("city-id-aliases", "external-gtfs-sources", "austrian-sources",
+                    "incremental-artifact-sources"):
             (config / f"{key}.json").symlink_to(upstream.REPO / "config" / f"{key}.json")
+        (config / "kyiv-cities.json").symlink_to(upstream.REPO / "config/kyiv-cities.json")
         (config / "cities.json").write_text(json.dumps(cities))
         (config / "swiss-cities.json").write_text(json.dumps(swiss_cities))
         kyiv = json.loads((upstream.REPO / "config/kyiv-systems-resources.json").read_text())
@@ -84,7 +87,8 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
         for directory in release_state.REQUIRED_DIRECTORIES:
             (root / directory).mkdir(parents=True, exist_ok=True)
         (root / "transit-radar-cities.json").write_text("{}")
-        region = dict(minimumLatitude=47, maximumLatitude=50, minimumLongitude=15, maximumLongitude=18)
+        region = dict(minimumLatitude=48.1, maximumLatitude=48.3,
+                      minimumLongitude=16.2, maximumLongitude=16.4)
         cities = [city("berlin", transitRadar={"adapter": "vbb", "region": region}), city("rnv-12345678")]
         swiss_cities = [city("bern", packageMode="swiss")]
         repository, kyiv_resources = self.make_repository(case.root, cities, swiss_cities)
@@ -105,17 +109,47 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
                 packages.write_stop_package(root / "stops", entry["id"], packaged)
             packages.build_vbb_network_indexes(archive, root, cities)
             packages.record_input_provenance(root, "vbb", str(feed), archive)
-            _, actual_cities = packages.build_rnv_assets(
+            municipalities = [municipality("12345678", "rnv", 16, 48, 17, 49)]
+            rnv_cities, actual_cities = packages.build_rnv_assets(
                 archive, root, cities, [],
-                [municipality("12345678", "rnv", 16, 48, 17, 49)], "",
+                municipalities, "",
             )
             self.assertEqual(actual_cities, {"rnv-12345678"})
-            packages.record_input_provenance(root, "rnv", str(feed), archive, generated_cities=actual_cities)
+            rnv_evidence = rnv_dependency_evidence(municipalities, "")
+            packages.record_input_provenance(
+                root, "rnv", str(feed), archive, generated_cities=actual_cities,
+                extra_metadata={"rnvDependencyEvidence": rnv_evidence},
+            )
             packages.build_swiss_stop_packages(archive, swiss_cities, root)
         with patch.object(sys, "argv", ["swiss", "--gtfs-url", str(feed), "--cities",
                                        str(repository / "config/swiss-cities.json"), "--output",
                                        str(root / "swiss-static")]), patch.object(swiss, "datetime", DateForSwiss):
             swiss.main()
+        manifest = [
+            {"id": str(entry["id"]), "name": str(entry.get("name", entry["id"])),
+             "aliases": list(entry.get("aliases", []))}
+            for entry in cities
+        ]
+        if not any(str(entry.get("id")) == "bern" for entry in manifest):
+            manifest.append({"id": "bern", "name": "Bern", "aliases": [], "country": "CH"})
+        package_stops = {
+            city_id: json.loads((root / "stops" / f"{city_id}.json").read_text())
+            for city_id in {str(entry["id"]) for entry in manifest}
+            if (root / "stops" / f"{city_id}.json").is_file()
+        }
+        packages.build_city_line_catalogs(
+            output=root, manifest=manifest, package_stops_by_city_id=package_stops,
+            lines_by_stop_id={}, cities=cities + swiss_cities,
+            additional_city_ids=actual_cities,
+        )
+        (root / "cities.json").write_text(json.dumps(manifest))
+        (root / "attributions.json").write_text("[]")
+        (root / "transit-radar-cities.json").write_text(json.dumps(
+            packages.transit_radar_manifest(
+                cities, additional_cities=rnv_cities,
+                package_stops_by_city_id=package_stops, lines_by_stop_id={},
+            ),
+        ))
 
         def mock_resource(spec, **_):
             return kyiv_payload(kyiv_resources[spec["resourceID"]])
@@ -158,22 +192,35 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
                                   **checkpoint)
         release_state.write_state(release, completed_stage="commit", **checkpoint)
         _, inventory, baseline = upstream.load_baseline(release)
-        records = accepted | {"kyiv-systems": semantic_receipt | {
+        records = accepted | {"rnv": accepted["rnv"] | {
+            "rnvDependencyEvidence": rnv_evidence, "rnvDependencyStatus": "verified",
+        }, "kyiv-systems": semantic_receipt | {
             "path": str(fresh_kyiv), "artifactSha256": file_artifact_provenance(fresh_kyiv)[0],
         }}
         args = SimpleNamespace(offline_inputs=None, baseline=release, valid_from="2026-11-29",
                                valid_through="2026-11-30")
+        configured = upstream.configured_inputs(repository)
         with patch.object(upstream, "REPO", repository), patch.object(
             upstream, "collect_online", return_value=records,
         ), patch.object(upstream, "require_online_configuration"), patch.object(
-            upstream, "configured_inputs", return_value={key: {} for key in records},
+            upstream, "configured_inputs", return_value={key: configured[key] for key in records},
         ), patch.dict("os.environ", {"HALTEWECKER_GTFS_VALIDATION_WORKSPACE": str(case.root)}):
             payload = upstream.build_manifest(args, case.root)
         current = Manifest.parse(payload, baseline=False)
         verified = reuse.verified_baseline(release, baseline, current, repository)
-        self.assertEqual(build_plan(current, verified, inventory, set())["operation"], Operation.NOOP)
+        plan = build_plan(current, verified, inventory, set())
+        self.assertEqual(plan["sqliteOperation"], Operation.NOOP)
+        self.assertEqual(plan["artifactSources"]["vbb"]["operation"], "REUSE")
+        self.assertEqual(plan["artifactSources"]["swiss"]["operation"], "REUSE",
+                         {"decision": plan["artifactSources"]["swiss"],
+                          "evidence": verified.sources["swiss"].published_output_evidence})
+        self.assertEqual(plan["artifactSources"]["kyiv-systems"]["operation"], "REUSE")
+        self.assertEqual(plan["artifactSources"]["rnv"]["operation"], "REUSE")
+        self.assertNotIn("rnv:rnv-bkg-municipality-or-gateway-dependency-unproven", plan["artifactBlockers"])
+        self.assertEqual(plan["candidateReadiness"], "NOT_EVALUATED")
 
-        changed = json.loads(fresh_kyiv.read_text())
+        original_kyiv = fresh_kyiv.read_bytes()
+        changed = json.loads(original_kyiv)
         changed["systems"]["metro"]["periods"][0]["weekdayForward"] = "11"
         fresh_kyiv.write_text(json.dumps(changed))
         config = upstream.read_object(repository / "config/kyiv-systems-resources.json")
@@ -182,6 +229,7 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
         changed["systems"]["cityExpress"]["stopTimes"][0]["service"] = "unrecognized"
         fresh_kyiv.write_text(json.dumps(changed))
         self.assertIsNone(kyiv_open_data.recurring_schedule_fingerprint(fresh_kyiv, config))
+        fresh_kyiv.write_bytes(original_kyiv)
 
         for stale in (False, True):
             entry = dict(payload["sources"]["kyiv-systems"])
@@ -192,4 +240,33 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
             modified = Manifest.parse(payload | {"sources": payload["sources"] | {"kyiv-systems": entry}},
                                       baseline=False)
             verified = reuse.verified_baseline(release, baseline, modified, repository)
-            self.assertEqual(build_plan(modified, verified, inventory, set())["operation"], Operation.FULL_REBUILD)
+            plan = build_plan(modified, verified, inventory, set())
+            self.assertEqual(plan["sqliteOperation"], Operation.NOOP)
+            self.assertEqual(
+                plan["artifactSources"]["kyiv-systems"]["operation"],
+                "PRESERVED_STALE" if stale else "UNSUPPORTED",
+            )
+
+        changed_municipalities = [municipalities[0] | {
+            "geometry": {"type": "Polygon", "coordinates": [[[16.0, 48.0], [17.1, 48.0],
+                                                                          [17.1, 49.0], [16.0, 48.0]]]}
+        }]
+        changed_rnv_evidence = rnv_dependency_evidence(changed_municipalities, "")
+        changed_rnv = dict(payload["sources"]["rnv"])
+        changed_rnv_semantics = dict(changed_rnv["semanticFingerprints"])
+        changed_rnv_semantics["rnvDependencyFingerprint"] = changed_rnv_evidence["fingerprint"]
+        changed_rnv_semantics["providerSpecificFingerprint"] = upstream.digest({
+            "base": changed_rnv_semantics.get("providerSpecificFingerprint"),
+            "rnvDependencyFingerprint": changed_rnv_evidence["fingerprint"],
+        }, "rnv-provider-dependencies")
+        changed_rnv["semanticFingerprints"] = changed_rnv_semantics
+        changed_rnv["rnvDependencyEvidence"] = changed_rnv_evidence
+        changed_manifest = Manifest.parse(
+            payload | {"sources": payload["sources"] | {"rnv": changed_rnv}}, baseline=False,
+        )
+        verified = reuse.verified_baseline(release, baseline, changed_manifest, repository)
+        changed_plan = build_plan(changed_manifest, verified, inventory, set())
+        self.assertEqual(changed_plan["sqliteOperation"], Operation.NOOP)
+        self.assertEqual(changed_plan["artifactSources"]["rnv"]["operation"], "UNSUPPORTED")
+        self.assertIn("rnv:artifact-semantic-change-unverified",
+                      changed_plan["artifactBlockers"])

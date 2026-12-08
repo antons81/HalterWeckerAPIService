@@ -651,12 +651,15 @@ def main() -> None:
             try:
                 payload = load_kyiv_supplemental_catalog(supplemental, cache=KyivResourceCache(Path(resource_root)))
             except Exception as error:
+                catalog_source_id = supplemental.get("sourceID", f"{source_id}:supplemental-stop-catalog")
                 record_source_failure(
-                    f"{source_id}:supplemental-stop-catalog", reason=safe_error_reason(error),
+                    catalog_source_id, reason=safe_error_reason(error),
                     fallback="unavailable",
                 )
                 raise
-            catalog_path = args.release_root / "kyiv-supplemental-stop-catalog.json"
+            catalog_path = args.release_root / str(
+                supplemental.get("inputFile", "kyiv-supplemental-stop-catalog.json")
+            )
             # This input is not a report and has its own normal resource size.
             temporary = catalog_path.with_suffix(".tmp")
             try:

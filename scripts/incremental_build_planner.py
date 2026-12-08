@@ -145,6 +145,11 @@ class Source:
     calendar_evidence: dict | None = None
     merge_group: str | None = None
     merge_group_members: tuple[str, ...] = ()
+    artifact_adapter: str | None = None
+    artifact_dependencies: str | None = None
+    artifact_operations: frozenset[str] | None = None
+    artifact_group: str | None = None
+    artifact_optional: bool = False
 
     @classmethod
     def parse(cls, payload: dict, *, baseline: bool) -> Source:
@@ -213,6 +218,30 @@ class Source:
             raise ValueError("merge group membership is incomplete")
         if not merge_group and merge_members:
             raise ValueError("ungrouped source cannot declare merge group members")
+        artifact_adapter = payload.get("artifactAdapter")
+        if artifact_adapter is not None:
+            if not isinstance(artifact_adapter, str) or not artifact_adapter.strip():
+                raise ValueError("artifact adapter must be a nonempty string")
+            from scripts.artifact_only_operations import ADAPTERS
+            if artifact_adapter not in ADAPTERS:
+                raise ValueError("artifact adapter is not registered")
+        artifact_dependencies = payload.get("artifactDependencies")
+        if artifact_dependencies is not None:
+            artifact_dependencies = digest(artifact_dependencies, "artifact dependencies")
+        artifact_operations = payload.get("artifactOperations") if baseline else None
+        if artifact_operations is not None and (
+            not isinstance(artifact_operations, list)
+            or any(item not in {"REUSE", "CALENDAR_ONLY", "ARTIFACT_REBUILD"} for item in artifact_operations)
+        ):
+            raise ValueError("invalid published artifact operations")
+        artifact_group = payload.get("artifactGroup")
+        if artifact_group is not None and (not isinstance(artifact_group, str) or not artifact_group.strip()):
+            raise ValueError("artifact group must be a nonempty string")
+        artifact_optional = payload.get("artifactOptional", False)
+        if type(artifact_optional) is not bool:
+            raise ValueError("artifact source optionality must be boolean")
+        if baseline and artifact_adapter and not isinstance(output_evidence, dict):
+            raise ValueError("artifact baseline requires published output evidence")
         if baseline and merge_group and Operation.SCOPED_UPDATE.value in (operations or ()):
             if (not isinstance(output_evidence, dict)
                     or output_evidence.get("mergeGroupMembers") != list(merge_members)
@@ -303,7 +332,10 @@ class Source:
         return cls(archive, components, dependencies, window, coverage,
                    frozenset(operations) if operations is not None else None, live_recurring,
                    semantic_fingerprints, source_role, expects_sql, ownership_witness,
-                   namespace, output_evidence, calendar_evidence, merge_group, merge_members)
+                   namespace, output_evidence, calendar_evidence, merge_group, merge_members,
+                   artifact_adapter, artifact_dependencies,
+                   frozenset(artifact_operations) if artifact_operations is not None else None,
+                   artifact_group, artifact_optional)
 
     def archives(self) -> dict[str, Archive]:
         return {"archive": self.archive, **{f"component:{key}": value for key, value in self.components.items()}}
@@ -711,13 +743,14 @@ def source_decision(
 
 
     result = {"evidence": evidence, "blockers": [], "fullRebuildReasons": []}
-    if any(archive.status == "unavailable" for archive in archives.values()):
+    has_sql_ownership = source.expects_sql_trip_ownership is not False
+    if has_sql_ownership and any(archive.status == "unavailable" for archive in archives.values()):
         result["blockers"].append("verified-archive-unavailable")
     required_window = source.window
     if (required_calendar_window is not None and source.expects_sql_trip_ownership
             and (source.window is not None or (previous and previous.window is not None))):
         required_window = required_calendar_window
-    if required_window and (source.coverage is None or not source.coverage.covers(required_window)):
+    if has_sql_ownership and required_window and (source.coverage is None or not source.coverage.covers(required_window)):
         result["blockers"].append("required-calendar-coverage-unproven")
 
     if previous is None:
@@ -766,9 +799,12 @@ def source_decision(
         else:
             proposed, reason = Operation.SCOPED_UPDATE, f"semantic-change:{semantic_class.lower()}"
 
-    permitted = proposed
+    if not has_sql_ownership:
+        proposed, permitted, reason = Operation.REUSE, Operation.REUSE, "artifact-source-has-no-unified-sqlite-rows"
+    else:
+        permitted = proposed
     capability = False
-    if previous is not None and proposed in (Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
+    if has_sql_ownership and previous is not None and proposed in (Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
         capability = previous.operations is not None and proposed in previous.operations
         if not capability:
             permitted = Operation.FULL_REBUILD
@@ -783,7 +819,7 @@ def source_decision(
             result["fullRebuildReasons"].append("published-calendar-window-missing")
 
     stale = any(archive.status == "preserved-stale" for archive in archives.values())
-    if result["blockers"]:
+    if result["blockers"] and has_sql_ownership:
         permitted, reason = Operation.FULL_REBUILD, "source-evidence-incomplete"
     geometry_changed = "geometry" in change.get("changedGroups", [])
     ownership_evidence = {
@@ -798,10 +834,11 @@ def source_decision(
     dependency_match = bool(previous and source.dependencies == previous.dependencies)
     return result | {
         "operation": Operation.PRESERVED_STALE if stale else permitted,
-        "sqliteOperation": Operation.PRESERVED_STALE if stale else permitted,
+        "sqliteOperation": ("NOT_APPLICABLE" if not has_sql_ownership else
+                            Operation.PRESERVED_STALE if stale else permitted),
         "geometryOperation": "NOT_EVALUATED",
         "candidateReadiness": "NOT_EVALUATED",
-        "work": permitted,
+        "work": Operation.REUSE if not has_sql_ownership else permitted,
         "proposedOperation": proposed,
         "permittedOperation": permitted,
         "rawSHAChanged": bool(previous and not source.content_matches(previous)),
@@ -834,6 +871,26 @@ def source_decision(
         "reason": reason,
         "changedDependencies": changed,
     }
+
+
+def artifact_source_decision(source: Source, previous: Source | None, semantic_evidence: dict) -> dict:
+    if not source.artifact_adapter:
+        return {"operation": "NOT_APPLICABLE", "reason": "source-has-no-artifact-adapter", "blockers": []}
+    previous_evidence = previous.published_output_evidence if previous else None
+    output_verified = bool(
+        isinstance(previous_evidence, dict)
+        and previous_evidence.get("artifactEvidenceVerified") is True
+    )
+    output_reuse_verified = bool(
+        isinstance(previous_evidence, dict)
+        and previous_evidence.get("artifactReuseVerified") is True
+    )
+    from scripts.artifact_only_operations import classify_artifact_operation
+
+    return classify_artifact_operation(
+        source, previous, output_evidence_valid=output_verified,
+        output_reuse_verified=output_reuse_verified,
+    )
 
 def close_merge_group_operations(
     candidate: Manifest,
@@ -920,6 +977,54 @@ def close_merge_group_operations(
             decision["atomicMergeGroupOperation"] = expected_operation.value
     return sorted(set(blockers))
 
+
+def close_artifact_group_operations(candidate: Manifest, baseline: Manifest | None,
+                                    decisions: dict[str, dict]) -> list[str]:
+    groups: dict[str, tuple[str, ...]] = {}
+    blockers: list[str] = []
+    for source_id, source in candidate.sources.items():
+        if not source.artifact_group:
+            continue
+        members = tuple(sorted(
+            key for key, value in candidate.sources.items()
+            if value.artifact_group == source.artifact_group
+        ))
+        if source.artifact_group in groups and groups[source.artifact_group] != members:
+            blockers.append(f"{source.artifact_group}:artifact-group-membership-inconsistent")
+        groups[source.artifact_group] = members
+    for group_id, members in groups.items():
+        operations = {
+            decisions[key].get("operation", "UNSUPPORTED")
+            for key in members
+            if key in decisions
+        }
+        if not operations & {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}:
+            continue
+        if baseline is None:
+            blockers.append(f"{group_id}:published-artifact-group-evidence-missing")
+            continue
+        group_blockers: list[str] = []
+        for member in members:
+            current, previous = candidate.sources[member], baseline.sources.get(member)
+            if previous is None or previous.artifact_group != group_id:
+                group_blockers.append(f"{group_id}:published-artifact-group-member-missing:{member}")
+                continue
+            evidence = previous.published_output_evidence or {}
+            if (previous.artifact_operations is None
+                    or "ARTIFACT_REBUILD" not in previous.artifact_operations
+                    or not evidence.get("artifactEvidenceVerified")):
+                group_blockers.append(f"{group_id}:artifact-group-member-capability-unproven:{member}")
+        if group_blockers:
+            blockers.extend(group_blockers)
+            continue
+        operation = "ARTIFACT_REBUILD" if "ARTIFACT_REBUILD" in operations else "CALENDAR_ONLY"
+        for member in members:
+            if member in decisions:
+                decisions[member]["operation"] = operation
+                decisions[member]["reason"] = f"atomic-artifact-group-update:{group_id}"
+                decisions[member]["artifactGroupMembers"] = list(members)
+    return sorted(set(blockers))
+
 def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[str], removals: set[str]) -> dict:
     previous_skipped = set(baseline.skipped_sources) if baseline else set()
     absent = (inventory | previous_skipped) - candidate.sources.keys() - candidate.skipped_sources.keys()
@@ -937,6 +1042,8 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         rebuild.append("scoped-ownership-unverified")
 
     skipped = {}
+    artifact_decisions: dict[str, dict] = {}
+    artifact_blockers: list[str] = []
     for key, evidence in sorted(candidate.skipped_sources.items()):
         skipped[key] = {
             "sourceID": key,
@@ -965,6 +1072,21 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
                                             "publishedOperationCapability": []},
             "geometryCompatibility": "NOT_VERIFIED",
         }
+        artifact_adapter = evidence.get("artifactAdapter")
+        if isinstance(artifact_adapter, str):
+            previous = baseline.sources.get(key) if baseline else None
+            output_verified = bool(
+                previous and (previous.published_output_evidence or {}).get("artifactEvidenceVerified")
+            )
+            operation = "PRESERVED_STALE" if output_verified else "SKIPPED_UNAVAILABLE"
+            artifact_decisions[key] = {
+                "sourceID": key, "artifactAdapter": artifact_adapter,
+                "operation": operation,
+                "reason": evidence.get("reason", "optional-source-unavailable"),
+                "blockers": [],
+            }
+            if operation == "SKIPPED_UNAVAILABLE" and evidence.get("classification") != "optional":
+                artifact_blockers.append(f"{key}:required-artifact-source-unavailable")
     # Removing unavailable data transactionally is not yet a scoped build operation.
     rebuild.extend(f"{key}:optional-source-became-unavailable" for key in sorted(inventory & skipped.keys()))
     calendar_status = "unavailable"
@@ -997,10 +1119,20 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         )
         if key in previous_skipped:
             decision["reason"] = "previously-unavailable-source-recovered"
+        if source.artifact_adapter:
+            artifact_decision = artifact_source_decision(
+                source, previous, decision.get("semanticEvidence", {}),
+            )
+            artifact_decision.update({"sourceID": key, "artifactAdapter": source.artifact_adapter})
+            artifact_decisions[key] = artifact_decision
+            artifact_blockers.extend(
+                f"{key}:{reason}" for reason in artifact_decision.get("blockers", [])
+            )
         decisions[key] = decision
         blockers.extend(f"{key}:{reason}" for reason in decision["blockers"])
         rebuild.extend(f"{key}:{reason}" for reason in decision["fullRebuildReasons"])
     blockers.extend(close_merge_group_operations(candidate, baseline, decisions))
+    artifact_blockers.extend(close_artifact_group_operations(candidate, baseline, artifact_decisions))
     if calendar_horizon_changed:
         calendar_sources = [
             value for value in decisions.values()
@@ -1018,6 +1150,19 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         decisions[key] = {"operation": Operation.REMOVE_SOURCE, "work": Operation.REMOVE_SOURCE,
                           "reason": "explicit-source-removal"}
 
+    artifact_values = {item["operation"] for item in artifact_decisions.values()}
+    artifact_changes = artifact_values & {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}
+    if "ARTIFACT_REBUILD" in artifact_changes:
+        artifact_operation = "ARTIFACT_REBUILD"
+    elif "CALENDAR_ONLY" in artifact_changes:
+        artifact_operation = "CALENDAR_ONLY"
+    elif "PRESERVED_STALE" in artifact_values:
+        artifact_operation = "PRESERVED_STALE"
+    elif "SKIPPED_UNAVAILABLE" in artifact_values:
+        artifact_operation = "SKIPPED_UNAVAILABLE"
+    else:
+        artifact_operation = "REUSE" if artifact_decisions else "NOT_APPLICABLE"
+
     work = {value["work"] for value in decisions.values()} - {Operation.REUSE}
     if blockers or rebuild or Operation.FULL_REBUILD in work:
         operation = Operation.FULL_REBUILD
@@ -1033,8 +1178,25 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             if operation == Operation.FULL_REBUILD and decision["work"] != Operation.REMOVE_SOURCE
             else decision["work"]
         )
+    artifact_only = operation == Operation.NOOP and bool(artifact_changes)
+    if artifact_blockers:
+        candidate_readiness = "BLOCKED_ARTIFACT_EVIDENCE"
+    elif artifact_changes:
+        candidate_readiness = "BLOCKED_ARTIFACT_PUBLICATION_UNSUPPORTED"
+    else:
+        candidate_readiness = "NOT_EVALUATED"
     return {"operation": operation, "sqliteOperation": operation,
-            "geometryOperation": "NOT_EVALUATED", "candidateReadiness": "NOT_EVALUATED",
+            "artifactOperation": artifact_operation,
+            "artifactOnly": artifact_only,
+            "artifactPublicationSupported": False if artifact_changes else True,
+            "artifactOnlyPublication": (
+                "UNSUPPORTED_BY_CURRENT_WHOLE_RELEASE_LAYOUT" if artifact_only
+                else "COMBINED_WITH_SQLITE_CANDIDATE" if artifact_changes
+                else "NOT_REQUIRED"
+            ),
+            "artifactSources": artifact_decisions,
+            "artifactBlockers": sorted(set(artifact_blockers)),
+            "geometryOperation": "NOT_EVALUATED", "candidateReadiness": candidate_readiness,
             "sources": decisions, "skippedSources": skipped,
             "calendarWindow": {
                 "status": calendar_status,
@@ -1092,10 +1254,16 @@ def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
     plan["sqliteOperation"] = plan["operation"]
     plan["geometryOperation"] = external.get("geometryOperation", "NOT_EVALUATED")
     plan["runtimeIndexOperation"] = external.get("runtimeIndexOperation", "NOT_EVALUATED")
-    plan["candidateReadiness"] = external.get(
+    plan["geometryCandidateReadiness"] = external.get(
         "candidateReadiness",
         "BLOCKED_GEOMETRY_UNVERIFIED" if plan["geometryBlockers"] else "NOT_EVALUATED",
     )
+    if plan.get("artifactBlockers"):
+        plan["candidateReadiness"] = "BLOCKED_ARTIFACT_EVIDENCE"
+    elif plan.get("artifactOperation") in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}:
+        plan["candidateReadiness"] = "BLOCKED_ARTIFACT_PUBLICATION_UNSUPPORTED"
+    else:
+        plan["candidateReadiness"] = plan["geometryCandidateReadiness"]
 
 
 def disk_plan(plan: dict, estimates: dict, active_database: int, available: int, minimum_gib: int) -> dict:
@@ -1192,10 +1360,13 @@ def main() -> int:
         sqlite_plan_ready = not plan["blockers"] and budget["status"] == "PASS"
         candidate_readiness = plan.get("candidateReadiness", "NOT_EVALUATED")
         candidate_ready = sqlite_plan_ready and candidate_readiness == "READY"
-        ready = sqlite_plan_ready and geometry_ready
+        artifact_ready = not plan["artifactBlockers"] and not (
+            plan["artifactOperation"] in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}
+        )
+        ready = sqlite_plan_ready and geometry_ready and artifact_ready
         print(json.dumps({"stage": "incremental-build-plan", "dryRun": True, "baselineReleaseID": release_id,
                           "ready": ready, "sqlitePlanReady": sqlite_plan_ready,
-                          "candidateReady": candidate_ready,
+                          "candidateReady": candidate_ready, "artifactReady": artifact_ready,
                           **plan, **geometry_report, "disk": budget}, sort_keys=True))
         return 0 if ready else 75
     except (OSError, ValueError) as error:

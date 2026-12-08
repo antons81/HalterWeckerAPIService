@@ -17,16 +17,14 @@ from scripts.incremental_build_planner import (
     semantic_change as classify_source_semantic_change,
 )
 from scripts.release_state import read_state, verify_candidate_stop_data
-
-# These roles use dedicated artifacts instead of a scoped SQLite import adapter.
-OUTPUTS = {
-    "kyiv:supplemental-stop-catalog": ("stop-data/stops/kyiv.json",),
-    "kyiv-systems": ("stop-data/transit/kyiv-systems.json",),
-    "netherlands": ("stop-data/stops/{city}.json", "stop-data/routes/{city}.json", "stop-data/departures/{city}.json"),
-    "rnv": ("stop-data/transit/rnv/network.json", "stop-data/stops/{city}.json"),
-    "swiss": ("stop-data/swiss-static/manifest.json", "stop-data/swiss-static/stops", "stop-data/departures/{city}.json"),
-    "vbb": ("stop-data/transit/vbb", "stop-data/stops/{city}.json", "stop-data/provenance/vbb-calendar/{city}.json"),
-}
+from scripts.artifact_only_operations import (
+    configured_artifact_adapters,
+    output_contract_for_adapter,
+    output_inventory,
+    output_paths_for_source,
+    verify_artifact_evidence,
+    validate_rnv_dependency_evidence,
+)
 
 
 def file_record(path: Path) -> dict:
@@ -169,14 +167,63 @@ def validate_kyiv_systems_provenance(root: Path, checksum: str) -> None:
 def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, repository: Path) -> Manifest:
     """Recover REUSE evidence without changing the published manifest or granting write operations."""
 
+    from scripts.incremental_unified_sqlite import source_registry
+
     metadata = read_object(release / "release-metadata.json")
     verify_output_seals(release, metadata)
     sources = dict(baseline.sources)
+    for key, previous in tuple(sources.items()):
+        if previous.artifact_adapter is None:
+            continue
+        output_evidence = dict(previous.published_output_evidence or {})
+        output_evidence["artifactEvidenceVerified"] = False
+        output_evidence["artifactReuseVerified"] = False
+        output_evidence.pop("artifactReuseBlocker", None)
+        sources[key] = replace(previous, published_output_evidence=output_evidence)
     root = release / "stop-data"
-    for key in OUTPUTS:
+    for key, previous in baseline.sources.items():
+        current = candidate.sources.get(key)
+        if (previous.artifact_adapter is None or current is None
+                or current.artifact_adapter != previous.artifact_adapter
+                or current.artifact_dependencies is None
+                or previous.artifact_dependencies is None):
+            continue
+        evidence = (previous.published_output_evidence or {}).get("artifactEvidence")
+        if (not isinstance(evidence, dict)
+                or evidence.get("inputSHA256") != previous.archive.sha256
+                or evidence.get("dependencySHA256") != previous.artifact_dependencies):
+            continue
+        try:
+            receipt = generator_receipt(release, key)
+            paths = output_paths_for_source(
+                key, previous.artifact_adapter, repository, release, receipt,
+            )
+            outputs = output_inventory(release, paths)
+            if not verify_artifact_evidence(
+                evidence, adapter_id=previous.artifact_adapter,
+                dependency_fingerprint=previous.artifact_dependencies, outputs=outputs,
+            ):
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        output_evidence = dict(previous.published_output_evidence or {})
+        output_evidence["artifactEvidenceVerified"] = True
+        sources[key] = replace(previous, published_output_evidence=output_evidence)
+    try:
+        registry = source_registry(repository)
+        artifact_adapters = configured_artifact_adapters(repository, registry)
+    except (OSError, ValueError, KeyError, TypeError):
+        # A caller without the configured source registry cannot recover artifact reuse.
+        return replace(baseline, sources=sources)
+    for key, source_configuration in artifact_adapters.items():
         previous = sources.get(key)
         current = candidate.sources.get(key)
-        if previous is None or current is None or previous.dependencies != current.dependencies:
+        if (previous is None or current is None
+                or previous.dependencies != current.dependencies
+                or previous.artifact_dependencies != current.artifact_dependencies):
+            continue
+        adapter = source_configuration.get("artifactAdapter")
+        if not isinstance(adapter, str) or previous.artifact_adapter != adapter:
             continue
         semantic = classify_source_semantic_change(current, previous)
         raw_matches = current.content_matches(previous)
@@ -188,7 +235,7 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
         checksum = previous.archive.sha256
         window = None
         try:
-            if key == "kyiv-systems":
+            if adapter == "kyiv-systems":
                 from scripts.kyiv_open_data import recurring_schedule_fingerprint
 
                 published = metadata["incrementalBuild"]["sources"][key].get("publishedOutputEvidence", {})
@@ -202,32 +249,72 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
                 config = read_object(repository / "config/kyiv-systems-resources.json")
                 if recurring_schedule_fingerprint(root / "transit/kyiv-systems.json", config) != fingerprint:
                     continue
-            elif key in {"vbb", "swiss", "netherlands"}:
+            elif adapter in {"vbb-network-index", "swiss-departure-index", "netherlands-stop-packages"}:
                 if current.window is None or not matches_generator_receipt(release, key, checksum):
                     continue
-                if key == "vbb":
+                if adapter == "vbb-network-index":
                     window = vbb_window(root, repository, current.window)
-                elif key == "swiss":
+                elif adapter == "swiss-departure-index":
                     window = swiss_window(root, repository, current.window)
                 else:
                     window = dutch_window(release, repository, current.window, checksum)
                 if window is None:
                     continue
             else:
+                if adapter == "kyiv-external-package" and current.window is not None:
+                    # The current stop-package validator does not yet prove the dated output window.
+                    continue
                 if current.window is not None or previous.window is not None:
                     continue
                 receipt = generator_receipt(release, key)
                 if receipt.get("sha256") != checksum:
                     continue
-                if key == "rnv" and not rnv_static_output(root, receipt):
-                    continue
-                if key != "rnv" and not stop_ids(root, "kyiv"):
+                if adapter == "rnv-network-overlay":
+                    published = previous.published_output_evidence or {}
+                    receipt_evidence = receipt.get("rnvDependencyEvidence")
+                    receipt_dependency = receipt.get("rnvDependencyFingerprint")
+                    if validate_rnv_dependency_evidence(receipt_evidence):
+                        receipt_dependency = receipt_evidence["fingerprint"]
+                    candidate_dependency = (current.semantic_fingerprints or {}).get(
+                        "rnvDependencyFingerprint",
+                    )
+                    if (not isinstance(receipt_dependency, str)
+                            or receipt_dependency != published.get("rnvDependencyFingerprint")
+                            or receipt_dependency != candidate_dependency):
+                        output_evidence = dict(published)
+                        output_evidence["artifactEvidenceVerified"] = True
+                        output_evidence["artifactReuseVerified"] = False
+                        output_evidence["artifactReuseBlocker"] = (
+                            "rnv-bkg-municipality-or-gateway-dependency-unproven"
+                        )
+                        sources[key] = replace(previous, published_output_evidence=output_evidence)
+                        continue
+                    if not rnv_static_output(root, receipt):
+                        continue
+                if adapter in {"kyiv-supplemental-stop-catalog", "kyiv-external-package"}:
+                    try:
+                        stops = stop_ids(root, "kyiv")
+                        routes = json.loads((root / "routes/kyiv.json").read_text(encoding="utf-8"))
+                        departures = read_object(root / "departures/kyiv.json")
+                    except (OSError, ValueError, KeyError, TypeError):
+                        continue
+                    if not stops or not isinstance(routes, list) or not departures.get("stops"):
+                        continue
+                elif adapter != "rnv-network-overlay" and not stop_ids(root, "kyiv"):
                     continue
         except (OSError, ValueError, KeyError, TypeError):
             # Missing or malformed role-specific output never grants REUSE.
             continue
-        operations = (previous.operations or frozenset()) | {Operation.REUSE}
-        sources[key] = replace(previous, operations=operations, window=window)
+        output_evidence = dict(previous.published_output_evidence or {})
+        output_evidence["artifactEvidenceVerified"] = True
+        output_evidence["artifactReuseVerified"] = True
+        operations = previous.operations
+        if previous.expects_sql_trip_ownership is not False:
+            operations = (operations or frozenset()) | {Operation.REUSE}
+        sources[key] = replace(
+            previous, operations=operations, window=window,
+            published_output_evidence=output_evidence,
+        )
     return replace(baseline, sources=sources)
 
 
@@ -242,10 +329,12 @@ def source_matrix(repository: Path):
         generator_family,
     )
     from scripts.verified_upstream_manifest import configured_inputs
+    from scripts.artifact_only_operations import adapter_for_source
 
     registry = source_registry(repository)
     for key, config in sorted(configured_inputs(repository).items()):
         role, sql = source_role(key, config)
+        artifact_adapter = adapter_for_source(key, config)
         adapter = registry.get(key, {"kind": "unclassified"})
         scoped = classify_sql_adapter(adapter, role)
         group_members = configured_group_members(registry, key)
@@ -300,8 +389,51 @@ def source_matrix(repository: Path):
             calendar, reuse = "weekly rules without effective dates", "fresh matching recurring rules and sealed output"
         else:
             calendar, reuse = "published window and verified upstream coverage", "requires published operation evidence"
+        if artifact_adapter is None:
+            artifact_reuse_prerequisite = "not-applicable"
+            artifact_publication = "not-applicable"
+            artifact_execution = "not-applicable"
+        elif artifact_adapter.adapter_id == "rnv-network-overlay":
+            artifact_reuse_prerequisite = (
+                "sealed BKG municipality fingerprint and runtime gateway URL fingerprint in baseline and candidate"
+            )
+            artifact_publication = "unsupported-without-independent-atomic-release-publication"
+            artifact_execution = "planning-and-evidence-only; no artifact-only publisher"
+        else:
+            artifact_reuse_prerequisite = (
+                "verified semantic inputs, unchanged generator/config dependencies, sealed outputs, "
+                "and consumer/calendar proof"
+            )
+            artifact_publication = "unsupported-without-independent-atomic-release-publication"
+            artifact_execution = "planning-and-evidence-only; no artifact-only publisher"
+        sqlite_operations = (
+            "REUSE|CALENDAR_ONLY|SCOPED_UPDATE"
+            if sql and scoped["implementationSupported"] else
+            "verified REUSE only; update unsupported"
+            if sql else "not-applicable"
+        )
+        if artifact_adapter is not None:
+            remaining_blockers = [artifact_publication]
+            if artifact_adapter.adapter_id == "rnv-network-overlay":
+                remaining_blockers.append(
+                    "changed RNV dependencies remain fail-closed until a safe independent rebuild is proven"
+                )
+        elif sql and not scoped["implementationSupported"]:
+            remaining_blockers = list(scoped["reasons"])
+        else:
+            remaining_blockers = ["production ownership and consumer readiness evidence required"]
         yield {
             "sourceID": key, "role": role, "sqlOwnership": sql,
+            "sqliteOperations": sqlite_operations,
+            "artifactOnlyOperations": "|".join(artifact_adapter.operations) if artifact_adapter else "not-applicable",
+            "artifactExecution": artifact_execution,
+            "geometryStrategy": (
+                "separate contract-bound geometry evidence and consumer preflight; independent of SQLite operation"
+            ),
+            "productionEvidenceRequirements": artifact_reuse_prerequisite if artifact_adapter else (
+                "published provider ownership, namespace, calendar and generator evidence required"
+            ),
+            "remainingBlockers": "; ".join(remaining_blockers),
             "mergeGroup": adapter.get("mergeGroup"),
             "mergeGroupMembers": list(group_members) if atomic_group else [],
             "mergeGroupSize": len(group_members) if atomic_group else 0,
@@ -325,7 +457,19 @@ def source_matrix(repository: Path):
                 if scoped["implementationSupported"] else "not-applicable-until-adapter-is-supported"
             ),
             "inputDependencies": "|".join(DEPENDENCIES),
-            "outputArtifacts": "|".join(OUTPUTS.get(key, ("stop-data", "departures.sqlite") if sql else ("stop-data",))),
+            "outputArtifacts": "|".join(
+                output_contract_for_adapter(artifact_adapter.adapter_id, repository)
+                if artifact_adapter else
+                ("departures.sqlite", "stop-data/<provider-owned dependencies>") if sql else ("stop-data",)
+            ),
+            "artifactAdapter": artifact_adapter.adapter_id if artifact_adapter else "",
+            "artifactOperations": "|".join(artifact_adapter.operations) if artifact_adapter else "",
+            "artifactReusePrerequisite": artifact_reuse_prerequisite,
+            "artifactPublication": artifact_publication,
+            "artifactGroup": config.get("artifactGroup") or (
+                config.get("source", {}).get("artifactGroup", "")
+                if isinstance(config.get("source"), dict) else ""
+            ),
             "calendar": calendar, "reuse": reuse,
             "calendarOnly": (
                 "requires published operation evidence" if scoped["implementationSupported"]

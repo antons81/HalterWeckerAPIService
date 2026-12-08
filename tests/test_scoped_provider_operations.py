@@ -10,7 +10,12 @@ from pathlib import Path
 
 from scripts.artifact_reuse_evidence import source_matrix
 from scripts.bootstrap_incremental_baseline import source_role
-from scripts.incremental_unified_sqlite import source_registry
+from scripts.incremental_unified_sqlite import (
+    BuildBlocked,
+    Operation,
+    source_registry,
+    validate_group_operation_closure,
+)
 from scripts.scoped_provider_operations import (
     classify_sql_adapter,
     configured_family,
@@ -84,6 +89,24 @@ class ScopedProviderOperationTests(unittest.TestCase):
         groups = {row["mergeGroup"] for row in rows if row["mergeGroup"]}
         self.assertEqual(len(groups), 7)
         self.assertEqual(sum(bool(row["mergeGroup"]) for row in rows), 40)
+
+    def test_every_configured_merge_group_rejects_each_partial_structural_update(self):
+        registry = source_registry(ROOT)
+        groups = {}
+        for provider in registry:
+            members = configured_group_members(registry, provider)
+            if len(members) > 1:
+                groups[members] = members
+
+        self.assertEqual(len(groups), 7)
+        self.assertEqual(sum(len(members) for members in groups.values()), 40)
+        for members in groups.values():
+            for omitted in members:
+                work = {member: Operation.SCOPED_UPDATE for member in members}
+                work[omitted] = Operation.REUSE
+                with self.subTest(group=members, omitted=omitted):
+                    with self.assertRaisesRegex(BuildBlocked, "structural merge-group job is incomplete"):
+                        validate_group_operation_closure(work, registry)
 
     def test_isolated_family_is_config_derived_and_special_families_fail_closed(self):
         registry = source_registry(ROOT)

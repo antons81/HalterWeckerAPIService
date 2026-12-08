@@ -389,7 +389,13 @@
     },
     "staticIdentifierPrefix": "kyiv:",
     "staticStopIDPrefix": "",
+    "artifactAdapter": "kyiv-external-package",
+    "artifactGroup": "kyiv-surface-package",
     "supplementalStopCatalog": {
+      "sourceID": "kyiv:supplemental-stop-catalog",
+      "artifactAdapter": "kyiv-supplemental-stop-catalog",
+      "artifactGroup": "kyiv-surface-package",
+      "inputFile": "kyiv-supplemental-stop-catalog.json",
       "name": "kyiv-surface-stop-catalog",
       "resourceID": "269ffb2e-dac0-4978-9552-10d29a30724b",
       "isAPI": false,

@@ -27,29 +27,29 @@ from scripts.normalized_provider_artifact import (
 from scripts.gtfs_source_cache import validate_gtfs_archive
 from scripts.disk_budget import free_bytes, guard_threshold_bytes
 from scripts.validate_release_consistency import validate_release
+from scripts.artifact_only_operations import (
+    adapter_for_source,
+    configured_artifact_sources,
+    json_artifact_semantic_fingerprints,
+    output_inventory,
+    output_paths_for_source,
+    validate_rnv_dependency_evidence,
+    source_dependency_fingerprint,
+)
 
 IMPORTER = ("import_static_departures_database.py", "build_german_departure_index.py",
             "static_departures_ownership.py", "gtfs_agency.py", "gtfs_csv.py")
+SQL_GENERATORS = ("static_departures_coverage.py", "incremental_unified_sqlite.py",
+                  "scoped_provider_operations.py")
 GENERATORS = ("build_stop_packages.py", "external_gtfs.py", "external_staging.py",
               "build_swiss_departure_index.py", "prepare_gtfs_artifacts.py",
               "prepare_custom_gtfs_artifacts.py", "download_austrian_gtfs.py")
 
 
-# These inputs are consumed by package generators or a separate departure index.
-# They are not adapters that insert trips into the shared SQLite database.
-NON_SQL_SOURCE_ROLES = {
-    "kyiv:supplemental-stop-catalog": "supplemental-stop-catalog",
-    "kyiv-systems": "supplemental-transit-systems",
-    "netherlands": "stop-package-gtfs",
-    "rnv": "stop-package-gtfs",
-    "swiss": "separate-departure-index-gtfs",
-    "vbb": "stop-package-gtfs",
-}
-
-
 def source_role(source_id, config):
-    if source_id in NON_SQL_SOURCE_ROLES:
-        return NON_SQL_SOURCE_ROLES[source_id], False
+    artifact_adapter = adapter_for_source(source_id, config)
+    if artifact_adapter is not None and config.get("kind") == "artifact":
+        return artifact_adapter.role, False
     if config.get("kind") == "external":
         if config["sqlEnabled"]:
             return "external", True
@@ -79,6 +79,9 @@ def source_dependencies(config, repository, generator_hashes, importer_hashes, s
         "indexes": [schema_hash, importer_hashes],
         "calendar": [config.get("timezone"), importer_hashes],
     }
+    adapter = adapter_for_source(source_id or "", config)
+    if adapter is not None:
+        groups["config"].append(source_dependency_fingerprint(adapter.adapter_id, repository, config))
     if source_id == "kyiv-systems":
         groups["config"].append(artifact_provenance(repository / "config/kyiv-systems-resources.json")[0])
         groups["stops"].append(artifact_provenance(repository / "scripts/kyiv_open_data.py")[0])
@@ -244,6 +247,46 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
     expected_sha = entry.get("sha256")
     dependency_fingerprint = digest(dependencies, "semantic-provider-dependencies")
     try:
+        adapter = adapter_for_source(source_id, config)
+        if adapter is not None and adapter.adapter_id in {
+            "kyiv-systems", "kyiv-supplemental-stop-catalog",
+        }:
+            source_config = config.get("source", config)
+            relative = (
+                "stop-data/transit/kyiv-systems.json"
+                if adapter.adapter_id == "kyiv-systems"
+                else str(source_config.get("inputFile", ""))
+            )
+            path = release / relative
+            if not relative or not path.is_file() or path.is_symlink():
+                return unverified_semantic_fingerprints(
+                    expected_sha, dependencies, "published JSON artifact input is missing or unsafe",
+                )
+            raw_sha, _ = artifact_provenance(path)
+            payload = read_object(path) if adapter.adapter_id == "kyiv-systems" else json.loads(
+                path.read_text(encoding="utf-8"),
+            )
+            if adapter.adapter_id == "kyiv-systems":
+                from scripts.kyiv_open_data import validate_kyiv_systems_artifact
+
+                payload = validate_kyiv_systems_artifact(path)
+                content_sha = payload["source"]["contentDigest"]
+            else:
+                from scripts.external_gtfs import validate_kyiv_supplemental_catalog
+
+                validate_kyiv_supplemental_catalog(payload, source_config)
+                identity = ":".join(str(source_config.get(key, ""))
+                                    for key in ("resourceID", "downloadURL"))
+                content_sha = canonical_content_provenance(payload, identity=identity)[0]
+            if expected_sha != content_sha:
+                return unverified_semantic_fingerprints(
+                    expected_sha, dependencies, "published JSON artifact content differs from provenance",
+                )
+            return json_artifact_semantic_fingerprints(
+                source_id=source_id, adapter_id=adapter.adapter_id, payload=payload,
+                source_config=source_config, raw_sha256=raw_sha,
+                content_sha256=content_sha, dependencies=dependencies,
+            )
         primary = _fingerprint_published_input(observed, source_id, release)
         if primary is None:
             return unverified_semantic_fingerprints(
@@ -278,6 +321,21 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
             primary[2], components,
             provider_dependencies_fingerprint=dependency_fingerprint,
         )
+        if source_id == "rnv":
+            provenance_path = release / "stop-data/provenance/input-artifacts.json"
+            receipt = read_object(provenance_path).get("sources", {}).get("rnv", {})
+            rnv_evidence = receipt.get("rnvDependencyEvidence")
+            if validate_rnv_dependency_evidence(rnv_evidence):
+                semantic["rnvDependencyFingerprint"] = rnv_evidence["fingerprint"]
+                semantic["providerSpecificFingerprint"] = digest({
+                    "base": semantic.get("providerSpecificFingerprint"),
+                    "rnvDependencyFingerprint": rnv_evidence["fingerprint"],
+                }, "rnv-provider-dependencies")
+            else:
+                semantic["status"] = "unverified"
+                semantic["unsupportedDependencies"] = sorted(set(
+                    semantic.get("unsupportedDependencies", [])
+                ) | {"BKG municipality/gateway dependency receipt missing or invalid"})
         if semantic.get("status") != "verified":
             semantic["status"] = "unverified"
         return semantic
@@ -304,7 +362,9 @@ def make_evidence(release, repository, metadata):
             raise ValueError(f"conflicting release provenance for {key}")
         provenance[key] = value
     registry = source_registry(repository)
+    registry.update(configured_artifact_sources(repository, registry))
     generator_hashes = fingerprints(GENERATORS, repository / "scripts")
+    sql_generator_hashes = fingerprints(SQL_GENERATORS, repository / "scripts")
     importer_hashes = fingerprints(IMPORTER, repository / "scripts")
     assets = {}
     for name in ("stop-data", "gtfs-artifacts.json", "custom-gtfs-artifacts.json",
@@ -369,7 +429,7 @@ def make_evidence(release, repository, metadata):
                 components[component] = archive_fields(item)
             configured = config.get("source", {})
             dependencies = source_dependencies(
-                config, repository, generator_hashes, importer_hashes, schema_hash, source_id=key,
+                config, repository, sql_generator_hashes, importer_hashes, schema_hash, source_id=key,
             )
             receipt = generator_receipt(release, key)
             scope_evidence = scoped_operation_evidence(
@@ -458,19 +518,56 @@ def make_evidence(release, repository, metadata):
                 + (["SCOPED_UPDATE"] if scope else []),
                 "limitations": limitations,
             }
+            artifact_adapter = adapter_for_source(key, config)
+            if artifact_adapter is not None:
+                sources[key]["artifactAdapter"] = artifact_adapter.adapter_id
+                sources[key]["artifactDependencies"] = source_dependency_fingerprint(
+                    artifact_adapter.adapter_id, repository, config,
+                )
+                artifact_group = config.get("artifactGroup")
+                if artifact_group is None and isinstance(config.get("source"), dict):
+                    artifact_group = config["source"].get("artifactGroup")
+                if artifact_group is not None:
+                    sources[key]["artifactGroup"] = artifact_group
 
-    from scripts.artifact_reuse_evidence import OUTPUTS
-
-    for source_id in OUTPUTS.keys() & sources.keys():
-        entry = sources[source_id]
+    for source_id, entry in sources.items():
+        adapter = adapter_for_source(source_id, registry.get(source_id, {}))
+        if adapter is None:
+            continue
         receipt = generator_receipt(release, source_id)
-        entry["publishedOutputEvidence"] = {
+        prior_evidence = dict(entry.get("publishedOutputEvidence", {}))
+        prior_evidence.update({
             "seal": "stop-data",
             "generatorInputSHA256": receipt.get("sha256"),
-        }
+        })
+        rnv_dependency = receipt.get("rnvDependencyEvidence") if source_id == "rnv" else None
+        if validate_rnv_dependency_evidence(rnv_dependency):
+            prior_evidence["rnvDependencyFingerprint"] = rnv_dependency["fingerprint"]
+            prior_evidence["rnvBkgMunicipalitySHA256"] = rnv_dependency["bkgMunicipalitySHA256"]
+            prior_evidence["rnvGatewayURLSHA256"] = rnv_dependency["gatewayURLSHA256"]
+        entry["publishedOutputEvidence"] = prior_evidence
+        try:
+            paths = output_paths_for_source(source_id, adapter.adapter_id, repository, release, receipt)
+            inventory = output_inventory(release, paths)
+            prior_evidence["artifactEvidence"] = {
+                "schemaVersion": 1,
+                "adapter": adapter.adapter_id,
+                "dependencySHA256": entry["artifactDependencies"],
+                "inputSHA256": entry["sha256"],
+                "outputs": inventory,
+                "calendarEvidence": entry.get("calendarEvidence"),
+            }
+            entry["publishedOutputEvidence"] = prior_evidence
+            entry["artifactOperations"] = list(adapter.operations)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            prior_evidence["artifactEvidenceStatus"] = "unverified"
+            prior_evidence["artifactEvidenceFailure"] = f"{type(error).__name__}: {error}"
+            entry["publishedOutputEvidence"] = prior_evidence
+            entry["artifactOperations"] = []
     for source_id, entry in sources.items():
         if entry.get("expectsSqlTripOwnership"):
-            entry["publishedOutputEvidence"] = {
+            published_output_evidence = dict(entry.get("publishedOutputEvidence", {}))
+            published_output_evidence.update({
                 "seal": "stop-data",
                 "generatorInputSHA256": generator_receipt(release, source_id).get("sha256"),
                 "scopedCapability": entry["scopedOperationEvidence"]["supported"],
@@ -480,7 +577,8 @@ def make_evidence(release, repository, metadata):
                 "mergeGroupOwnershipVerified": entry["scopedOperationEvidence"].get(
                     "mergeGroupOwnershipVerified"
                 ),
-            }
+            })
+            entry["publishedOutputEvidence"] = published_output_evidence
         if source_id == "kyiv-systems":
             from scripts.kyiv_open_data import recurring_schedule_fingerprint, validate_kyiv_systems_artifact
 
@@ -506,11 +604,12 @@ def make_evidence(release, repository, metadata):
         "importerFingerprint": digest(importer_hashes, "importer"),
         "databaseSchemaFingerprint": schema_hash,
         "sharedInputsFingerprint": digest({
-            "generators": generator_hashes,
+            "generators": sql_generator_hashes,
             "sharedConfig": fingerprints(("cities.json", "swiss-cities.json", "city-id-aliases.json"), repository / "config"),
         }, "shared-inputs"),
         "ownershipVerified": ownership,
         "sources": sources, "artifactDigests": assets, "generatorFingerprints": generator_hashes,
+        "sqlGeneratorFingerprints": sql_generator_hashes,
         "importerFiles": importer_hashes, "databaseSchemaVersion": state.get("schemaVersion"),
         "databaseWindow": {key: state.get(key) for key in ("validFrom", "validThrough", "timezone")},
         "externalGeometryEvidence": "not-captured-by-full-sqlite-build",

@@ -50,11 +50,17 @@ class VerifiedUpstreamTests(unittest.TestCase):
         return builder.verify_source("germany", entry, self.configs, self.root,
                                      self.window, previous, self.dependencies)
 
+    @staticmethod
+    def artifact_source_id(adapter_id):
+        return builder.adapter_source_ids(builder.REPO, {adapter_id})[adapter_id]
+
     def test_inventory_covers_production_and_detects_unsupported_supplement(self):
         inventory = builder.configured_inputs(builder.REPO)
+        catalog = self.artifact_source_id("kyiv-supplemental-stop-catalog")
+        systems = self.artifact_source_id("kyiv-systems")
         self.assertEqual(len(inventory), 115)
         self.assertTrue({"poland-pila", "poland-suwalki", "vbb", "rnv", "swiss", "netherlands",
-                         builder.CATALOG, builder.SYSTEMS} <= inventory.keys())
+                         catalog, systems} <= inventory.keys())
         grouped = {
             key: builder.merge_group_fields(key, inventory)
             for key in inventory
@@ -180,9 +186,19 @@ class VerifiedUpstreamTests(unittest.TestCase):
             Path(old["path"]).read_bytes(), headers={"ETag": '"stable"'},
         )):
             head = active.resolve("germany", url, metadata_probe=False)
+        from scripts.build_stop_packages import BKG_MUNICIPALITIES_URL
+
+        municipality_name = "municipalities-" + __import__("hashlib").sha256(
+            BKG_MUNICIPALITIES_URL.encode("utf-8"),
+        ).hexdigest() + ".json"
+        municipality_cache = source / "bkg" / municipality_name
+        municipality_cache.parent.mkdir(parents=True)
+        municipality_cache.write_text('{"fixture":true}')
         builder.cache_seed(source, copy)
         cache = GTFSArtifactCache(copy)
         self.assertFalse(head.path.samefile(copy / "germany/current.zip"))
+        self.assertEqual((copy / "bkg" / municipality_name).read_bytes(), municipality_cache.read_bytes())
+        self.assertFalse(municipality_cache.samefile(copy / "bkg" / municipality_name))
         self.assertTrue((copy / "germany/.lock").is_file())
         state_file = head.path.with_name("state.json")
         original_state = state_file.read_bytes()
@@ -369,9 +385,10 @@ class VerifiedUpstreamTests(unittest.TestCase):
         row = {settings["idField"]: "10", settings["nameField"]: "Stop", settings["latitudeField"]: 50.45,
                settings["longitudeField"]: 30.52, settings.get("typeField", "type"): settings["allowedTypes"][0]}
         path.write_text(json.dumps([row]))
-        old, _, _ = builder.verify_catalog(builder.CATALOG, path, configs)
+        catalog = self.artifact_source_id("kyiv-supplemental-stop-catalog")
+        old, _, _ = builder.verify_catalog(catalog, path, configs)
         path.write_text(json.dumps([row | {settings["nameField"]: "New name"}]))
-        new, _, _ = builder.verify_catalog(builder.CATALOG, path, configs)
+        new, _, _ = builder.verify_catalog(catalog, path, configs)
         self.assertNotEqual(old, new)
 
     def test_offline_cli_verifies_full_configured_inventory_without_building(self):
@@ -380,15 +397,23 @@ class VerifiedUpstreamTests(unittest.TestCase):
         workspace = self.root / "work"
         workspace.mkdir()
         inventory = builder.configured_inputs(builder.REPO)
+        systems = self.artifact_source_id("kyiv-systems")
+        catalog = self.artifact_source_id("kyiv-supplemental-stop-catalog")
         records = {}
         for key, config in inventory.items():
-            if key in {builder.SYSTEMS, builder.CATALOG}:
+            if key in {systems, catalog}:
                 continue
             if key in {"poland-pila", "poland-suwalki"}:
                 records[key] = {"status": "skipped-unavailable", "reason": "HTTP 404"}
                 continue
             options = config.get("source")
-            cities = builder.load_external_cities(options, builder.REPO) if options else []
+            adapter = builder.adapter_for_source(key, config)
+            if adapter is not None and adapter.adapter_id in {
+                "netherlands-stop-packages", "swiss-departure-index", "vbb-network-index",
+            }:
+                cities, _ = builder.artifact_validation_cities(adapter.adapter_id, builder.REPO)
+            else:
+                cities = builder.load_external_cities(options, builder.REPO) if options and options.get("cities") else []
             positions = [(city["latitude"], city["longitude"]) for city in cities] or [(48.2, 16.3)]
             agency = config.get("agencyID") or "default"
             path = inputs / f"{key}.zip"
@@ -424,7 +449,7 @@ class VerifiedUpstreamTests(unittest.TestCase):
             "schemaVersion": 1, "cityID": "kyiv", "source": {"contentDigest": sha("systems"), "contentSize": 10},
             "systems": {"metro": metro, "funicular": metro, "cityExpress": schedule | {"platforms": [station]}},
         }))
-        records[builder.SYSTEMS] = {"artifactSha256": artifact_provenance(inputs / "kyiv-systems.json")[0]}
+        records[systems] = {"artifactSha256": artifact_provenance(inputs / "kyiv-systems.json")[0]}
         (inputs / "gtfs-artifacts.json").write_text(json.dumps({"external": records}))
         baseline = self.root / "baseline"
         baseline.mkdir()

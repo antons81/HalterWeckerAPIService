@@ -91,9 +91,13 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(incomplete["status"], "unverified")
 
     def test_package_inputs_are_not_missing_sql_imports(self):
+        registry = bootstrap.source_registry(bootstrap.Path(__file__).resolve().parents[1])
+        artifact_sources = bootstrap.configured_artifact_sources(
+            bootstrap.Path(__file__).resolve().parents[1], registry,
+        )
         for key in ("kyiv-systems", "netherlands", "rnv", "swiss", "vbb"):
             with self.subTest(source=key):
-                role, expects_sql = bootstrap.source_role(key, {})
+                role, expects_sql = bootstrap.source_role(key, artifact_sources[key])
                 self.assertNotEqual(role, "unclassified")
                 self.assertFalse(expects_sql)
         self.assertEqual(bootstrap.source_role("unknown", {}), ("unclassified", True))
@@ -200,5 +204,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(build_plan(Manifest.parse(encoded, baseline=False), baseline, inventory, set())["operation"],
                          Operation.SCOPED_UPDATE)
         encoded["sources"]["kyiv:supplemental-stop-catalog"]["sha256"] = sha("updated catalog")
-        self.assertEqual(build_plan(Manifest.parse(encoded, baseline=False), baseline, inventory, set())["operation"],
-                         Operation.FULL_REBUILD)
+        artifact_plan = build_plan(Manifest.parse(encoded, baseline=False), baseline, inventory, set())
+        self.assertEqual(artifact_plan["operation"], Operation.SCOPED_UPDATE)
+        self.assertNotEqual(artifact_plan["sqliteOperation"], Operation.FULL_REBUILD)
+        self.assertIn("kyiv:supplemental-stop-catalog", artifact_plan["artifactSources"])

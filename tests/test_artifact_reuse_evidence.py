@@ -1,5 +1,6 @@
 """Check read-only recovery of published REUSE proofs."""
 
+import hashlib
 import json
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 from scripts import artifact_reuse_evidence as reuse
 from scripts.incremental_build_planner import Manifest, Operation, build_plan
+from scripts.artifact_only_operations import output_inventory
 from tests.test_incremental_build_planner import evidence, source, window, with_semantics
 
 
@@ -24,24 +26,86 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         (directory / "kyiv.json").write_text(json.dumps([{"id": "stop"}]))
         provenance = self.release / "stop-data/provenance"
         provenance.mkdir()
-        (provenance / "input-artifacts.json").write_text(json.dumps({
-            "sources": {self.catalog: {"sha256": source()["sha256"]}, "netherlands": {"sha256": source()["sha256"]}},
+        (self.release / "stop-data/routes").mkdir()
+        (self.release / "stop-data/routes/kyiv.json").write_text("[]")
+        (self.release / "stop-data/departures").mkdir()
+        (self.release / "stop-data/departures/kyiv.json").write_text(json.dumps({"stops": {"stop": []}}))
+        (self.release / "stop-data/artifacts").mkdir()
+        (self.release / "stop-data/artifacts/sealed.json").write_text('{"sealed":true}')
+        self.write_generator_receipts({
+            self.catalog: source()["sha256"],
+            "netherlands": source()["sha256"],
+        })
+
+    def artifact_source(self, source_id, raw="first", *, baseline=False, content="same members",
+                        semantic_changes=None):
+        adapter = {
+            self.catalog: ("kyiv-supplemental-stop-catalog", "supplemental-stop-catalog"),
+            "netherlands": ("netherlands-stop-packages", "stop-package-gtfs"),
+        }[source_id]
+        published_window = None if source_id == self.catalog else window()
+        requested_window = None if source_id == self.catalog or baseline else window()
+        payload = source(raw, baseline=baseline, publishedWindow=published_window,
+                         requiredWindow=requested_window,
+                         operations=[] if baseline else None)
+        payload.update({
+            "sourceRole": adapter[1],
+            "expectsSqlTripOwnership": False,
+            "sqlOwnershipWitness": False,
+            "namespace": {"identifierPrefix": ""},
+            "artifactAdapter": adapter[0],
+            "artifactDependencies": hashlib.sha256(b"artifact-dependencies").hexdigest(),
+        })
+        payload = with_semantics(payload, content=content, changes=semantic_changes)
+        if baseline:
+            outputs = output_inventory(self.release, ["stop-data/artifacts/sealed.json"])
+            payload.update({
+                "artifactOperations": ["REUSE", "CALENDAR_ONLY", "ARTIFACT_REBUILD"],
+                "publishedOutputEvidence": {
+                    "artifactEvidence": {
+                        "schemaVersion": 1,
+                        "adapter": adapter[0],
+                        "dependencySHA256": payload["artifactDependencies"],
+                        "inputSHA256": payload["sha256"],
+                        "outputs": outputs,
+                    },
+                },
+            })
+        return payload
+
+    def write_generator_receipts(self, checksums):
+        path = self.release / "stop-data/provenance/input-artifacts.json"
+        path.write_text(json.dumps({
+            "sources": {key: {"sha256": checksum} for key, checksum in checksums.items()},
         }))
 
     def plan(self, *, change=None, proves_window=True):
-        old = Manifest.parse(evidence({
-            self.catalog: source(baseline=True, publishedWindow=None, operations=[]),
-            "netherlands": source(baseline=True, publishedWindow=None, operations=[]),
-        }), baseline=True)
+        old_sources = {
+            self.catalog: self.artifact_source(self.catalog, baseline=True),
+            "netherlands": self.artifact_source("netherlands", baseline=True),
+        }
+        self.write_generator_receipts({key: value["sha256"] for key, value in old_sources.items()})
+        old = Manifest.parse(evidence(old_sources), baseline=True)
+        current_content = change if change and change != "first" else "same members"
         new = Manifest.parse(evidence({
-            self.catalog: source(requiredWindow=None),
-            "netherlands": source(change or "first", requiredWindow=window()),
+            self.catalog: self.artifact_source(self.catalog),
+            "netherlands": self.artifact_source(
+                "netherlands", change or "first", content=current_content,
+                semantic_changes=(
+                    {"structure": hashlib.sha256(b"changed structure").hexdigest()}
+                    if change and change != "first" else None
+                ),
+            ),
         }), baseline=False)
         required = new.sources["netherlands"].window
         with patch.object(reuse, "verify_output_seals"), patch.object(
+            reuse, "output_paths_for_source", return_value=["stop-data/artifacts/sealed.json"],
+        ), patch.object(
             reuse, "dutch_window", return_value=required if proves_window else None,
         ):
-            verified = reuse.verified_baseline(self.release, old, new, self.release)
+            verified = reuse.verified_baseline(
+                self.release, old, new, Path(__file__).resolve().parents[1],
+            )
         return build_plan(new, verified, set(old.sources), set())
 
     def test_published_static_catalog_and_dutch_departures_allow_noop(self):
@@ -51,26 +115,34 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         self.assertEqual(self.payload.read_text(), "{}")
 
     def test_changed_source_and_missing_window_still_block(self):
-        for plan in (self.plan(change="new ZIP"), self.plan(proves_window=False)):
-            self.assertEqual(plan["operation"], Operation.FULL_REBUILD)
+        changed = self.plan(change="new ZIP")
+        self.assertEqual(changed["sqliteOperation"], Operation.NOOP)
+        self.assertEqual(changed["artifactOperation"], "ARTIFACT_REBUILD")
+        self.assertEqual(changed["candidateReadiness"], "BLOCKED_ARTIFACT_PUBLICATION_UNSUPPORTED")
+
+        uncovered = self.plan(proves_window=False)
+        self.assertEqual(uncovered["sqliteOperation"], Operation.NOOP)
+        self.assertTrue(uncovered["artifactBlockers"])
+        self.assertEqual(uncovered["candidateReadiness"], "BLOCKED_ARTIFACT_EVIDENCE")
 
     def test_published_reuse_proof_accepts_verified_semantically_equivalent_repack(self):
-        old = Manifest.parse(evidence({
-            self.catalog: source(baseline=True, publishedWindow=None, operations=[]),
-            "netherlands": with_semantics(source(
-                "original-zip", baseline=True, publishedWindow=None, operations=[],
-            ), content="same members"),
-        }), baseline=True)
+        old_sources = {
+            self.catalog: self.artifact_source(self.catalog, baseline=True),
+            "netherlands": self.artifact_source("netherlands", "original-zip", baseline=True),
+        }
+        self.write_generator_receipts({key: value["sha256"] for key, value in old_sources.items()})
+        old = Manifest.parse(evidence(old_sources), baseline=True)
         new = Manifest.parse(evidence({
-            self.catalog: source(requiredWindow=None),
-            "netherlands": with_semantics(source("repacked-zip", requiredWindow=window()),
-                                           content="same members"),
+            self.catalog: self.artifact_source(self.catalog),
+            "netherlands": self.artifact_source("netherlands", "repacked-zip"),
         }), baseline=False)
         required = new.sources["netherlands"].window
         with patch.object(reuse, "verify_output_seals"), patch.object(
-            reuse, "matches_generator_receipt", return_value=True,
+            reuse, "output_paths_for_source", return_value=["stop-data/artifacts/sealed.json"],
         ), patch.object(reuse, "dutch_window", return_value=required):
-            verified = reuse.verified_baseline(self.release, old, new, self.release)
+            verified = reuse.verified_baseline(
+                self.release, old, new, Path(__file__).resolve().parents[1],
+            )
         decision = build_plan(new, verified, set(old.sources), set())
         self.assertEqual(decision["operation"], Operation.NOOP)
         self.assertEqual(decision["sources"]["netherlands"]["semanticClassification"], "ZIP_REPACK_ONLY")
@@ -155,8 +227,8 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         (self.release / "config").mkdir()
         (self.release / "config/cities.json").write_text("[]")
         stop_data = self.release / "stop-data"
-        (stop_data / "routes").mkdir()
-        (stop_data / "departures").mkdir()
+        (stop_data / "routes").mkdir(exist_ok=True)
+        (stop_data / "departures").mkdir(exist_ok=True)
         (stop_data / "routes/amsterdam.json").write_text("{}")
         (stop_data / "stops/amsterdam.json").write_text('[{"id": "known"}]')
         (stop_data / "provenance/input-artifacts.json").write_text(
@@ -225,7 +297,7 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         (self.release / "config").mkdir()
         (self.release / "config/swiss-cities.json").write_text('[{"id":"kyiv"}]')
         (root / "swiss-static/stops").mkdir(parents=True)
-        (root / "departures").mkdir()
+        (root / "departures").mkdir(exist_ok=True)
         (root / "swiss-static/manifest.json").write_text(
             '{"schemaVersion":1,"stopCount":1,"stops":{"stop":"index.json"}}'
         )
@@ -267,7 +339,34 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         cities = [{"id": "amsterdam", "name": "Amsterdam", "aliases": [], "latitude": 48.2,
                    "longitude": 16.3, "radiusMeters": 30000, "transitRadar": {"adapter": "netherlands"}}]
         raw = release / "netherlands.zip"
-        fixtures.make_feed(raw, "Fixture", exceptions=True)
+        from scripts.build_stop_packages import load_cities, nl_city_ids
+
+        configured_cities = load_cities(upstream.REPO / "config/cities.json")
+        dutch_cities = [city for city in configured_cities if str(city["id"]) in nl_city_ids(configured_cities)]
+        stop_rows = [{
+            "stop_id": f"dutch-{index}",
+            "stop_name": str(city["name"]),
+            "stop_lat": str(city["latitude"]),
+            "stop_lon": str(city["longitude"]),
+        } for index, city in enumerate(dutch_cities)]
+        stop_rows.append({"stop_id": "s1", "stop_name": "Fixture", "stop_lat": "48.2", "stop_lon": "16.3"})
+        with zipfile.ZipFile(raw, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("agency.txt", "agency_id,agency_name\na,Fixture\n")
+            archive.writestr("routes.txt", "route_id,route_short_name,route_type,agency_id\nr,7,3,a\n")
+            archive.writestr("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\n" + "".join(
+                f"{row['stop_id']},{row['stop_name']},{row['stop_lat']},{row['stop_lon']}\n"
+                for row in stop_rows
+            ))
+            archive.writestr("trips.txt", "route_id,service_id,trip_id\n" + "".join(
+                f"r,svc,t{index}\n" for index in range(len(stop_rows))
+            ))
+            archive.writestr("stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n" + "".join(
+                f"t{index},{row['stop_id']},1,08:00:00\n" for index, row in enumerate(stop_rows)
+            ))
+            archive.writestr("calendar.txt",
+                             "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                             "svc,1,1,1,1,1,1,1,20261101,20261231\n")
+            archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nsvc,20261129,2\nsvc,20261204,1\n")
         with zipfile.ZipFile(raw) as archive, patch.object(packages, "datetime", FixedDateTime):
             generated = packages.build_nl_stop_packages(archive, cities, stop_data)
             packages.build_nl_route_index(archive, cities, stop_data)

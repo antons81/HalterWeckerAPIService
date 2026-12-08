@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -20,8 +21,17 @@ from pathlib import Path
 
 from scripts.artifact_provenance import artifact_provenance, canonical_content_provenance
 from scripts.bootstrap_incremental_baseline import (
-    GENERATORS, IMPORTER, NON_SQL_SOURCE_ROLES, accepted_records, digest, fingerprints,
+    GENERATORS, IMPORTER, SQL_GENERATORS, accepted_records, digest, fingerprints,
     source_dependencies, source_role,
+)
+from scripts.artifact_only_operations import (
+    adapter_for_source,
+    configured_artifact_sources,
+    json_artifact_semantic_fingerprints,
+    load_artifact_source_registry,
+    rnv_dependency_evidence,
+    source_dependency_fingerprint,
+    validate_rnv_dependency_evidence,
 )
 from scripts.disk_budget import free_bytes, run_guarded, supervised_worker
 from scripts.external_gtfs import (
@@ -45,9 +55,6 @@ from scripts.kyiv_open_data import (
 )
 
 GIB = 1024**3
-SYSTEMS = "kyiv-systems"
-CATALOG = "kyiv:supplemental-stop-catalog"
-CUSTOM_INPUTS = ("vbb", "rnv")
 WORKSPACE_PREFIX = "verified-upstream-"
 WORKSPACE_MARKER = ".verified-upstream-workspace.json"
 WORKSPACE_LOCK = ".verified-upstream-workspace.lock"
@@ -56,15 +63,16 @@ WORKSPACE_SCHEMA_VERSION = 1
 
 def configured_inputs(repository: Path) -> dict:
     registry = source_registry(repository)
-    supplemental = {
-        f"{key}:supplemental-stop-catalog"
-        for key, entry in registry.items() if entry.get("source", {}).get("supplementalStopCatalog")
+    return registry | configured_artifact_sources(repository, registry)
+
+
+def adapter_source_ids(repository: Path, adapter_ids: set[str]) -> dict[str, str]:
+    sources = configured_inputs(repository)
+    return {
+        str(config["artifactAdapter"]): source_id
+        for source_id, config in sources.items()
+        if config.get("artifactAdapter") in adapter_ids
     }
-    if supplemental != {CATALOG}:
-        raise ValueError(f"unsupported supplemental configuration: {sorted(supplemental ^ {CATALOG})}")
-    if registry.keys() & NON_SQL_SOURCE_ROLES.keys():
-        raise ValueError("provider registry overlaps a dedicated non-SQL input adapter")
-    return registry | {key: {} for key in NON_SQL_SOURCE_ROLES}
 
 
 def cache_seed(source: Path, destination: Path) -> None:
@@ -84,10 +92,23 @@ def cache_seed(source: Path, destination: Path) -> None:
             shutil.copyfile(archive, target / archive.name)
             shutil.copyfile(state, target / state.name)
             (target / ".lock").touch()
+    from scripts.build_stop_packages import BKG_MUNICIPALITIES_URL
+
+    municipality_name = "municipalities-" + hashlib.sha256(
+        BKG_MUNICIPALITIES_URL.encode("utf-8"),
+    ).hexdigest() + ".json"
+    municipality_source = source / "bkg" / municipality_name
+    if municipality_source.is_file() and not municipality_source.is_symlink():
+        municipality_target = destination / "bkg" / municipality_name
+        municipality_target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(municipality_source, municipality_target)
 
 
 def require_online_configuration(args) -> None:
-    required = ("GTFS_URL", "SWISS_GTFS_URL", "NL_GTFS_URL", "VBB_GTFS_URL", "RNV_GTFS_URL", "SWEDEN_GTFS_URL")
+    artifact_sources = load_artifact_source_registry(REPO)
+    required = ("GTFS_URL", "SWEDEN_GTFS_URL", *(
+        row["urlEnvironment"] for row in artifact_sources.values()
+    ))
     missing = [key for key in required if not os.environ.get(key)]
     if missing:
         raise ValueError(f"online verification requires environment variables: {', '.join(missing)}")
@@ -137,12 +158,19 @@ def collect_online(args, workspace: Path) -> dict:
         runpy.run_path(launcher, run_name="__main__")
     finally:
         sys.argv = previous_argv
+    artifact_registry = load_artifact_source_registry(REPO)
     custom = {
-        key: resolve_source(GTFSArtifactCache(cache), key, os.environ[f"{key.upper()}_GTFS_URL"])
-        for key in CUSTOM_INPUTS
+        key: resolve_source(GTFSArtifactCache(cache), key, os.environ[config["urlEnvironment"]])
+        for key, config in artifact_registry.items()
+        if config["artifactAdapter"] in {"rnv-network-overlay", "vbb-network-index"}
     }
     (inputs / "custom-gtfs-artifacts.json").write_text(json.dumps({"sources": custom}), encoding="utf-8")
-    systems_path = inputs / "kyiv-systems.json"
+    source_configs = configured_inputs(REPO)
+    systems_id = adapter_source_ids(REPO, {"kyiv-systems"})["kyiv-systems"]
+    catalog_id = adapter_source_ids(REPO, {"kyiv-supplemental-stop-catalog"})[
+        "kyiv-supplemental-stop-catalog"
+    ]
+    systems_path = inputs / source_configs[systems_id]["source"]["inputFile"]
     stale_systems = False
     try:
         build_kyiv_systems_artifact(
@@ -153,14 +181,36 @@ def collect_online(args, workspace: Path) -> dict:
         copy_validated_kyiv_systems_artifact(previous, systems_path)
         stale_systems = True
     records = collect_local(inputs)
-    records[SYSTEMS]["artifactSha256"] = artifact_provenance(systems_path)[0]
+    if "rnv" in records:
+        from scripts.build_stop_packages import BKG_MUNICIPALITIES_URL, load_municipalities
+
+        bkg_cache = cache / "bkg"
+        bkg_name = "municipalities-" + hashlib.sha256(
+            BKG_MUNICIPALITIES_URL.encode("utf-8"),
+        ).hexdigest() + ".json"
+        cached_path = bkg_cache / bkg_name
+        before = cached_path.stat().st_mtime_ns if cached_path.is_file() else None
+        try:
+            municipalities = load_municipalities(
+                BKG_MUNICIPALITIES_URL, cache_root=bkg_cache,
+            )
+            after = cached_path.stat().st_mtime_ns if cached_path.is_file() else None
+            records["rnv"]["rnvDependencyEvidence"] = rnv_dependency_evidence(
+                municipalities, os.environ.get("RNV_GATEWAY_URL", ""),
+            )
+            records["rnv"]["rnvDependencyStatus"] = (
+                "verified" if before is None or after != before else "preserved-stale"
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            records["rnv"]["rnvDependencyStatus"] = "unverified"
+    records[systems_id]["artifactSha256"] = artifact_provenance(systems_path)[0]
     resource_cache = KyivResourceCache(kyiv_cache)
     systems_specs = read_object(REPO / "config/kyiv-systems-resources.json")["resources"]
     if stale_systems or any(used_catalog_cache(resource_cache, spec) for spec in systems_specs.values()):
-        records[SYSTEMS]["status"] = "preserved-stale"
-    catalog_spec = configured_inputs(REPO)["kyiv"]["source"]["supplementalStopCatalog"]
+        records[systems_id]["status"] = "preserved-stale"
+    catalog_spec = source_configs[catalog_id]["source"]
     if used_catalog_cache(resource_cache, catalog_spec):
-        records[CATALOG]["status"] = "preserved-stale"
+        records[catalog_id]["status"] = "preserved-stale"
     for key, entry in records.items():
         attach_transport(entry, cache / key)
         attach_transport(entry, cache / "austria" / key)
@@ -186,25 +236,77 @@ def attach_transport(entry: dict, directory: Path) -> None:
 
 def collect_local(inputs: Path) -> dict:
     records = accepted_records(inputs)
-    for source_id, filename in ((SYSTEMS, "kyiv-systems.json"), (CATALOG, "kyiv-supplemental-stop-catalog.json")):
+    artifact_sources = configured_artifact_sources(REPO, source_registry(REPO))
+    for source_id, config in artifact_sources.items():
+        filename = config.get("source", {}).get("inputFile") if isinstance(config.get("source"), dict) else None
+        if not isinstance(filename, str):
+            continue
         path = inputs / filename
         if path.is_file():
-            records[source_id] = records.get(source_id, {}) | {"path": str(path)}
+            checksum, size, status = verify_catalog(source_id, path, artifact_sources)
+            raw_sha, raw_size = artifact_provenance(path)
+            records[source_id] = records.get(source_id, {}) | {
+                "path": str(path), "sha256": checksum, "size": size,
+                "rawArtifactSHA256": raw_sha, "rawArtifactSize": raw_size,
+                "status": "preserved-stale" if status == "preserved-stale" else "verified",
+            }
     return records
 
 
 def verify_catalog(source_id: str, path: Path, configs: dict) -> tuple[str, int, str]:
-    if source_id == SYSTEMS:
+    config = configs[source_id]
+    adapter = adapter_for_source(source_id, config)
+    if adapter is not None and adapter.adapter_id == "kyiv-systems":
         systems = validate_kyiv_systems_artifact(path)
         fields = systems["source"]
         status = "preserved-stale" if fields.get("provenanceStatus") == "preserved-stale" else "verified"
         return fields["contentDigest"], fields["contentSize"], status
-    settings = configs["kyiv"]["source"]["supplementalStopCatalog"]
+    settings = config["source"]
     payload = json.loads(path.read_text(encoding="utf-8"))
     validate_kyiv_supplemental_catalog(payload, settings)
     identity = ":".join(str(settings.get(key, "")) for key in ("resourceID", "downloadURL"))
     checksum, size = canonical_content_provenance(payload, identity=identity)
     return checksum, size, "verified"
+
+
+def artifact_validation_cities(adapter_id: str, repository: Path) -> tuple[list[dict], object]:
+    from scripts.external_gtfs import matching_external_cities
+    from scripts.build_stop_packages import load_cities, nl_city_ids, transit_radar_configurations
+
+    if adapter_id == "netherlands-stop-packages":
+        cities = load_cities(repository / "config/cities.json")
+        selected = set(nl_city_ids(cities))
+        return [city for city in cities if str(city["id"]) in selected], matching_external_cities
+    if adapter_id == "swiss-departure-index":
+        return load_cities(repository / "config/swiss-cities.json"), matching_external_cities
+    if adapter_id == "vbb-network-index":
+        cities = load_cities(repository / "config/cities.json")
+        selected = []
+        for city in cities:
+            radar = city.get("transitRadar")
+            if not isinstance(radar, dict):
+                continue
+            if any(row.get("adapter") == "vbb" for row in transit_radar_configurations(radar)):
+                selected.append(city)
+
+        def find_vbb_city(latitude, longitude, values):
+            matches = []
+            for city in values:
+                radar = city.get("transitRadar", {})
+                for row in transit_radar_configurations(radar):
+                    if row.get("adapter") != "vbb":
+                        continue
+                    region = row.get("region", {})
+                    if (region.get("minimumLatitude", 91) <= latitude <= region.get("maximumLatitude", -91)
+                            and region.get("minimumLongitude", 181) <= longitude <= region.get("maximumLongitude", -181)):
+                        matches.append(city)
+                        break
+            return tuple(matches)
+
+        return selected, find_vbb_city
+    if adapter_id == "kyiv-external-package":
+        return [], matching_external_cities
+    return [], matching_external_cities
 
 
 def verify_archive(
@@ -332,54 +434,39 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
     evidence = None
     extra_provenance = {}
     status = "preserved-stale" if entry.get("status") == "preserved-stale" else "verified"
-    if key in (SYSTEMS, CATALOG):
-        if key == SYSTEMS:
-            artifact_sha = artifact_provenance(path)[0]
-            if entry.get("artifactSha256") != artifact_sha:
+    adapter = adapter_for_source(key, config)
+    if adapter is not None and adapter.adapter_id in {"kyiv-systems", "kyiv-supplemental-stop-catalog"}:
+        raw_checksum, raw_size = artifact_provenance(path)
+        if adapter.adapter_id == "kyiv-systems":
+            recorded_raw = entry.get("rawArtifactSHA256")
+            legacy_raw = entry.get("artifactSha256")
+            if ((recorded_raw is not None and recorded_raw != raw_checksum)
+                    or (legacy_raw is not None and legacy_raw != raw_checksum)):
                 raise ValueError("Kyiv systems file differs from its verified artifact fingerprint")
+            artifact_payload = read_object(path)
             extra_provenance.update({
-                "artifactSha256": artifact_sha,
+                "rawArtifactSHA256": raw_checksum,
+                "rawArtifactSize": raw_size,
                 "calendarSemantics": "RECURRING_SCHEDULE",
                 "scheduleFingerprint": recurring_schedule_fingerprint(
                     path, read_object(REPO / "config/kyiv-systems-resources.json"),
                 ),
             })
+        else:
+            artifact_payload = json.loads(path.read_text(encoding="utf-8"))
+            if entry.get("rawArtifactSHA256", raw_checksum) != raw_checksum:
+                raise ValueError("Kyiv supplemental catalog differs from its verified artifact fingerprint")
         checksum, size, catalog_status = verify_catalog(key, path, configs)
         if entry.get("sha256", checksum) != checksum or entry.get("size", size) != size:
             raise ValueError("catalog provenance mismatch")
         if catalog_status == "preserved-stale":
             status = catalog_status
-        if key == CATALOG:
-            empty = digest([], "empty semantic group")
-            current_semantics = {
-                "schemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
-                "status": "verified",
-                "rawArtifactSHA256": checksum,
-                "rawArchiveFingerprint": checksum,
-                "memberSetFingerprint": checksum,
-                "contentFingerprint": checksum,
-                "structureFingerprint": checksum,
-                "scheduleFingerprint": empty,
-                "calendarFingerprint": empty,
-                "geometryFingerprint": empty,
-                "metadataFingerprint": empty,
-                "providerSpecificFingerprint": empty,
-                "providerDependenciesFingerprint": digest(
-                    dependencies, "semantic-provider-dependencies",
-                ),
-                "components": {},
-                "files": [],
-                "unsupportedDependencies": [],
-                "semanticKind": "canonical-stop-catalog",
-            }
-        else:
-            current_semantics = unverified_semantic_fingerprints(
-                checksum, dependencies,
-                "recurring Kyiv systems require a provider-specific structural contract",
-            ) | {
-                "semanticKind": "RECURRING_SCHEDULE",
-                "scheduleFingerprint": extra_provenance["scheduleFingerprint"],
-            }
+        source_configuration = configs[key].get("source", configs[key])
+        current_semantics = json_artifact_semantic_fingerprints(
+            source_id=key, adapter_id=adapter.adapter_id, payload=artifact_payload,
+            source_config=source_configuration, raw_sha256=raw_checksum,
+            content_sha256=checksum, dependencies=dependencies,
+        )
     else:
         checksum, size, primary_semantics = verify_archive(
             path, entry, include_semantic_fingerprints=True,
@@ -407,21 +494,60 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
                 **({"reason": outage_reason(item, fallback=True)} if item.get("status") == "preserved-stale" else {}),
             }
         days = (window.end - window.start).days + 1
-        cities = load_external_cities(options, REPO) if options else []
+        adapter = adapter_for_source(key, config)
+        if adapter is not None and adapter.adapter_id in {
+            "netherlands-stop-packages", "swiss-departure-index", "vbb-network-index",
+        }:
+            cities, city_matcher = artifact_validation_cities(adapter.adapter_id, REPO)
+        elif options and options.get("cities"):
+            cities = load_external_cities(options, REPO)
+            city_matcher = lambda latitude, longitude, items: matching_external_cities(
+                latitude, longitude, items, exclusive=bool(options.get("exclusiveCityPartition")),
+            )
+        else:
+            cities, city_matcher = [], matching_external_cities
         evidence = validate_timetable(
             path, timezone_name=config.get("timezone", "Europe/Zurich" if key == "swiss" else
                                            "Europe/Amsterdam" if key == "netherlands" else "Europe/Berlin"),
             cities=cities,
-            find_cities=lambda latitude, longitude, items: matching_external_cities(
-                latitude, longitude, items, exclusive=bool(options.get("exclusiveCityPartition")),
-            ),
+            find_cities=city_matcher,
             agency_id=options.get("agencyID") or "",
             today=window.start, days=days,
         )
         current_semantics = compose_semantic_fingerprints(
             primary_semantics, component_semantics_by_id, dependencies,
         )
-    scheduled = evidence is not None and key != "rnv"
+    adapter = adapter_for_source(key, config)
+    if adapter is not None and adapter.adapter_id == "rnv-network-overlay":
+        dependency_evidence = entry.get("rnvDependencyEvidence")
+        if validate_rnv_dependency_evidence(dependency_evidence):
+            dependency_fingerprint = dependency_evidence["fingerprint"]
+            current_semantics["rnvDependencyFingerprint"] = dependency_fingerprint
+            current_semantics["providerSpecificFingerprint"] = digest({
+                "base": current_semantics.get("providerSpecificFingerprint"),
+                "rnvDependencyFingerprint": dependency_fingerprint,
+            }, "rnv-provider-dependencies")
+            dependency_status = entry.get("rnvDependencyStatus", "verified")
+            if dependency_status not in {"verified", "preserved-stale"}:
+                dependency_status = "unverified"
+            extra_provenance["rnvDependencyEvidence"] = dependency_evidence
+            extra_provenance["rnvDependencyStatus"] = dependency_status
+            if dependency_status == "preserved-stale":
+                status = "preserved-stale"
+            elif dependency_status == "unverified":
+                current_semantics["status"] = "unverified"
+                current_semantics.setdefault("unsupportedDependencies", []).append(
+                    "BKG municipality/gateway dependency is not current"
+                )
+        else:
+            current_semantics["status"] = "unverified"
+            current_semantics.setdefault("unsupportedDependencies", []).append(
+                "BKG municipality/gateway dependency evidence is missing or invalid"
+            )
+            extra_provenance["rnvDependencyStatus"] = "unverified"
+    scheduled = evidence is not None and not (
+        adapter is not None and adapter.calendar_mode in {"STATIC_CATALOG", "RECURRING_SCHEDULE"}
+    )
     required = {"validFrom": window.start.isoformat(), "validThrough": window.end.isoformat()} if scheduled else None
     covered_dates = set(evidence.get("coverageDates", ())) if scheduled else set()
     expected_dates = {
@@ -466,6 +592,13 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         "status": status, "sha256": checksum, "size": size, "components": components,
         "dependencies": dependencies, "configurationFingerprint": dependencies["config"],
         "semanticFingerprints": current_semantics,
+        **({"rnvDependencyEvidence": extra_provenance["rnvDependencyEvidence"]}
+           if "rnvDependencyEvidence" in extra_provenance else {}),
+        **({"rnvDependencyStatus": extra_provenance["rnvDependencyStatus"]}
+           if "rnvDependencyStatus" in extra_provenance else {}),
+        **({"rawArtifactSHA256": extra_provenance["rawArtifactSHA256"],
+            "rawArtifactSize": extra_provenance["rawArtifactSize"]}
+           if "rawArtifactSHA256" in extra_provenance else {}),
         "semanticChange": change_classification,
         "requiredWindow": required, "coverage": coverage, "calendarEvidence": calendar_evidence,
         "validation": "passed",
@@ -496,6 +629,7 @@ def build_manifest(args, workspace: Path) -> dict:
     if extra or missing:
         raise ValueError(f"upstream inventory mismatch: unexpected={sorted(extra)} missing={sorted(missing)}")
     generators = fingerprints(GENERATORS, REPO / "scripts")
+    sql_generators = fingerprints(SQL_GENERATORS, REPO / "scripts")
     importers = fingerprints(IMPORTER, REPO / "scripts")
     sources, skipped = {}, {}
     for key, entry in sorted(records.items()):
@@ -521,9 +655,15 @@ def build_manifest(args, workspace: Path) -> dict:
                     "reason": "source unavailable; no current input can be compared",
                 },
             }
+            adapter = adapter_for_source(key, configs[key])
+            if adapter is not None:
+                skipped[key]["artifactAdapter"] = adapter.adapter_id
+                skipped[key]["artifactDependencies"] = source_dependency_fingerprint(
+                    adapter.adapter_id, REPO, configs[key],
+                )
             continue
         dependencies = source_dependencies(
-            configs[key], REPO, generators, importers, previous.database_schema, source_id=key,
+            configs[key], REPO, sql_generators, importers, previous.database_schema, source_id=key,
         )
         try:
             verified = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
@@ -591,6 +731,17 @@ def build_manifest(args, workspace: Path) -> dict:
         }
         if key in previous.skipped_sources:
             sources[key]["reason"] = "optional-source-recovered"
+        adapter = adapter_for_source(key, configs[key])
+        if adapter is not None:
+            sources[key]["artifactAdapter"] = adapter.adapter_id
+            sources[key]["artifactDependencies"] = source_dependency_fingerprint(
+                adapter.adapter_id, REPO, configs[key],
+            )
+            artifact_group = configs[key].get("artifactGroup")
+            if artifact_group is None and isinstance(configs[key].get("source"), dict):
+                artifact_group = configs[key]["source"].get("artifactGroup")
+            if artifact_group is not None:
+                sources[key]["artifactGroup"] = artifact_group
     payload = {
         "schemaVersion": 1, "baselineReleaseID": release_id,
         "semanticFingerprintSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
@@ -604,7 +755,7 @@ def build_manifest(args, workspace: Path) -> dict:
         "databaseSchemaFingerprint": previous.database_schema,
         "importerFingerprint": digest(importers, "importer"),
         "sharedInputsFingerprint": digest({
-            "generators": generators,
+            "generators": sql_generators,
             "sharedConfig": fingerprints(("cities.json", "swiss-cities.json", "city-id-aliases.json"), REPO / "config"),
         }, "shared-inputs"),
         "sources": sources, "skippedSources": skipped,

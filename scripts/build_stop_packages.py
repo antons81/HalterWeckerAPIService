@@ -37,6 +37,11 @@ except ImportError:
     from artifact_provenance import artifact_provenance, provenance_record, update_input_provenance
 
 try:
+    from .artifact_only_operations import rnv_dependency_evidence
+except ImportError:
+    from artifact_only_operations import rnv_dependency_evidence
+
+try:
     from .gtfs_source_cache import DEFAULT_CACHE_ROOT, GTFSArtifactCache
 except ImportError:
     from gtfs_source_cache import DEFAULT_CACHE_ROOT, GTFSArtifactCache
@@ -241,6 +246,7 @@ def record_input_provenance(
     archive: zipfile.ZipFile | DirectoryGTFSArchive,
     *,
     generated_cities: set[str] | None = None,
+    extra_metadata: dict[str, object] | None = None,
 ) -> None:
     if isinstance(archive, DirectoryGTFSArchive):
         source_path = archive.root
@@ -261,6 +267,11 @@ def record_input_provenance(
     )
     if generated_cities is not None:
         record["generatedCities"] = sorted(generated_cities)
+    if extra_metadata:
+        conflicts = record.keys() & extra_metadata.keys()
+        if conflicts:
+            raise ValueError(f"input provenance metadata conflicts: {', '.join(sorted(conflicts))}")
+        record.update(extra_metadata)
     update_input_provenance(output, sources={source_id: record})
 
 
@@ -3133,7 +3144,7 @@ def parse_build_stop_packages_args(argv: list[str] | None = None) -> argparse.Na
         "--rnv-gtfs-url",
         default="https://gtfs-sandbox-dds.rnv-online.de/latest/gtfs.zip"
     )
-    parser.add_argument("--rnv-gateway-url", default="")
+    parser.add_argument("--rnv-gateway-url", default=os.environ.get("RNV_GATEWAY_URL", ""))
     parser.add_argument("--vag-gateway-url", default="")
     parser.add_argument("--cities", default="config/cities.json")
     parser.add_argument("--municipalities-url", default=BKG_MUNICIPALITIES_URL)
@@ -3449,7 +3460,12 @@ def main(argv: list[str] | None = None) -> None:
                 )
             )
             record_input_provenance(output, "rnv", args.rnv_gtfs_url, rnv_archive,
-                                    generated_cities=rnv_city_ids)
+                                    generated_cities=rnv_city_ids,
+                                    extra_metadata={
+                                        "rnvDependencyEvidence": rnv_dependency_evidence(
+                                            municipalities, args.rnv_gateway_url,
+                                        ),
+                                    })
         finally:
             rnv_archive.close()
 

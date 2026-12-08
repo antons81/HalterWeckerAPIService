@@ -252,6 +252,18 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.assertEqual(result["sqliteWork"]["cta-chicago"], "REUSE")
         self.assert_discarded()
 
+    def test_artifact_only_update_cannot_be_reported_as_sqlite_noop(self):
+        plan = {
+            "blockers": [], "fullRebuildReasons": [], "operation": "NOOP",
+            "artifactOperation": "ARTIFACT_REBUILD", "artifactBlockers": [], "sources": {},
+        }
+        with patch.object(stage, "build_plan", return_value=plan):
+            with self.assertRaisesRegex(
+                stage.BuildBlocked, "artifact-only changes cannot be published",
+            ):
+                stage.execute(self.args)
+        self.assert_discarded()
+
     def test_multiple_supported_sizes_and_full_equivalence(self):
         self.set_feed("cta-chicago", 3, "small")
         self.set_feed("stm-montreal", 2500, "large")
@@ -509,6 +521,25 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
         self.assertEqual(metrics["rows"]["deleted_stop_times"], 8)
+
+        # A failed second participant must roll back the entire staged group.
+        baseline_sha = content(self.db)
+        candidate_database.unlink()
+        job["adapters"]["stm-montreal"]["archives"] = [
+            str(self.root / "missing-group-member.zip"),
+        ]
+        with patch.object(stage, "source_registry", return_value=registry):
+            with self.assertRaises(FileNotFoundError):
+                stage.build_database(self.db, candidate_database, job)
+        self.assertEqual(content(self.db), baseline_sha)
+        with closing(stage.open_readonly(self.db)) as baseline, \
+                closing(stage.open_readonly(candidate_database)) as rolled_back:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(rollback_table=table):
+                    self.assertEqual(sorted(rolled_back.execute(f"SELECT * FROM {table}")),
+                                     sorted(baseline.execute(f"SELECT * FROM {table}")))
+            self.assertEqual(rolled_back.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
     def test_scoped_gtfs_import_preserves_callers_transaction_for_rollback(self):
         transaction_database = self.root / "transaction-probe.sqlite"

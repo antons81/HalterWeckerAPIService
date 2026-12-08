@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "sources": [
+    {
+      "id": "netherlands",
+      "artifactAdapter": "netherlands-stop-packages",
+      "role": "stop-package-gtfs",
+      "urlEnvironment": "NL_GTFS_URL",
+      "timezone": "Europe/Amsterdam"
+    },
+    {
+      "id": "rnv",
+      "artifactAdapter": "rnv-network-overlay",
+      "role": "rnv-network-overlay",
+      "urlEnvironment": "RNV_GTFS_URL",
+      "timezone": "Europe/Berlin"
+    },
+    {
+      "id": "swiss",
+      "artifactAdapter": "swiss-departure-index",
+      "role": "separate-departure-index-gtfs",
+      "urlEnvironment": "SWISS_GTFS_URL",
+      "timezone": "Europe/Zurich"
+    },
+    {
+      "id": "vbb",
+      "artifactAdapter": "vbb-network-index",
+      "role": "vbb-network-overlay",
+      "urlEnvironment": "VBB_GTFS_URL",
+      "timezone": "Europe/Berlin"
+    }
+  ]
+}
