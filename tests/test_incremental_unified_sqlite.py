@@ -371,6 +371,37 @@ class UnifiedSQLiteTests(unittest.TestCase):
             connection.rollback()
         self.assertEqual(service_ids, {"mbta-boston:svc"})
 
+    def test_germany_calendar_only_matches_full_build_without_reimporting_structure(self):
+        provider = "germany"
+        structure_tables = ("raw_stops", "routes", "trips", "stop_times", "provider_entities")
+        with closing(stage.open_readonly(self.db)) as baseline:
+            before = {
+                table: baseline.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                for table in structure_tables
+            }
+
+        self.sources[provider]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+        self.write_inputs()
+        report = self.build()
+        self.assertEqual(report["plan"]["sources"][provider]["operation"], "CALENDAR_ONLY")
+        self.assertEqual(report["metrics"]["rows"]["inserted_stop_times"], 0)
+
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped:
+            after = {
+                table: scoped.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                for table in structure_tables
+            }
+        self.assertEqual(after, before)
+
+        full = self.root / "germany-calendar-only-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("calendar", "calendar_dates", "active_services", "provider_entities"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+
     def test_shared_merge_group_update_is_atomic_and_matches_full_build(self):
         providers = ("cta-chicago", "stm-montreal")
         previous_city_values = {provider: PROVIDERS[provider] for provider in providers}

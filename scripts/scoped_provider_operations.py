@@ -18,6 +18,7 @@ LOCAL_EQUIVALENCE_FAMILIES = frozenset({
     EXTERNAL_ISOLATED_FAMILY,
     EXTERNAL_SHARED_GROUP_FAMILY,
     EXTERNAL_AGENCY_FILTERED_FAMILY,
+    GERMANY_FAMILY,
 })
 OWNED_ENTITY_TABLES = {
     "raw_stops": ("raw_stops", "stop_id"),
@@ -39,7 +40,12 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
 
     if kind == "germany" and source_role == "germany":
         family = GERMANY_FAMILY
-        reasons.append("incremental-provider-artifact-family-not-integrated")
+        if config.get("identifierPrefix") != "" or config.get("stopPrefix") != "":
+            reasons.append("germany-canonical-identifier-contract-changed")
+        if config.get("mode") != "canonical" or config.get("timezone") != "Europe/Berlin":
+            reasons.append("germany-canonical-runtime-contract-changed")
+        if config.get("agencyID") or config.get("components") or config.get("mergeGroup"):
+            reasons.append("germany-input-is-not-a-single-canonical-feed")
     elif kind == "austria" and source_role == "austria":
         family = AUSTRIAN_FAMILY
         reasons.append("incremental-provider-artifact-family-not-integrated")
@@ -100,6 +106,7 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
                     EXTERNAL_ISOLATED_FAMILY,
                     EXTERNAL_SHARED_GROUP_FAMILY,
                     EXTERNAL_AGENCY_FILTERED_FAMILY,
+                    GERMANY_FAMILY,
                 }
                 or family == "external-composite" and shared_group and sql_enabled) and not reasons
     local_equivalence = family in LOCAL_EQUIVALENCE_FAMILIES or (

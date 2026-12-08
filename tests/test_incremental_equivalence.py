@@ -124,7 +124,7 @@ class CanonicalEquivalenceTests(unittest.TestCase):
         with patch.object(sys, "argv", args), patch.object(full_import, "service_window", return_value=freeze_dates()):
             full_import.main()
 
-    def test_germany_family_requires_full_build_and_full_builder_outputs_match_apis(self):
+    def test_germany_scoped_update_matches_full_build_and_both_apis(self):
         f = fixture(self)
         f.sources = {"germany": f.sources["germany"]}
         packages = f.root / "stop-data"
@@ -141,22 +141,20 @@ class CanonicalEquivalenceTests(unittest.TestCase):
         source["sha256"] = fixtures.content(archive)
         f.write_inputs()
         f.args.output = f.root / "fixture-comparison"
-        with self.assertRaisesRegex(stage.BuildBlocked, "full rebuild required"):
-            stage.execute(f.args)
-        self.assertFalse(f.args.output.exists())
+        scoped_report = stage.execute(f.args)
+        self.assertEqual(scoped_report["status"], "DETACHED_READY")
+        self.assertEqual(scoped_report["plan"]["operation"], stage.Operation.SCOPED_UPDATE)
         self.assertEqual(fixtures.content(f.db), f.baseline_sha)
         self.assertEqual(f.pointer.readlink(), Path("releases/baseline"))
         canonical = f.root / "canonical" / stage.DATABASE
         self.canonical(f, canonical, packages)
-        reference = f.root / "reference" / stage.DATABASE
-        self.canonical(f, reference, packages)
-        canonical_schema, canonical_tables = sqlite_content(canonical)
-        reference_schema, reference_tables = sqlite_content(reference)
-        self.assertEqual(canonical_schema, reference_schema)
-        self.assertEqual(set(canonical_tables), set(reference_tables))
-        for table in canonical_tables:
+        full_schema, full_tables = sqlite_content(canonical)
+        scoped_schema, scoped_tables = sqlite_content(f.args.output / stage.DATABASE)
+        self.assertEqual(full_schema, scoped_schema)
+        self.assertEqual(set(full_tables), set(scoped_tables))
+        for table in full_tables:
             with self.subTest(table=table):
-                self.assertEqual(canonical_tables[table], reference_tables[table])
+                self.assertEqual(full_tables[table], scoped_tables[table])
         bounds = {"cityID": "berlin", "stopID": "s1", "from": "2026-12-01T00:00:00+01:00",
                   "to": "2026-12-01T01:00:00+01:00"}
         requests = [
@@ -167,21 +165,21 @@ class CanonicalEquivalenceTests(unittest.TestCase):
             "/static-stop-data/cities.json",
         ]
         full = bridge(ROOT, packages, canonical, requests, "haltewecker")
-        rebuilt = bridge(ROOT, packages, reference, requests, "haltewecker")
+        rebuilt = bridge(ROOT, packages, f.args.output / stage.DATABASE, requests, "haltewecker")
         self.assertEqual(comparable(full["responses"]), comparable(rebuilt["responses"]))
         self.assertTrue(all(item[0] == 200 for item in full["responses"]))
         self.assertTrue(full["responses"][0][1]["departures"])
         requests = ["/routerecall/v1/cities?query=Berlin", "/routerecall/v1/lines/search?city=Berlin&line=7",
                     "/routerecall/v1/lines/r", "/routerecall/v1/lines/r/geometry?city=Berlin"]
         full = bridge(ROUTERECALL, packages, canonical, requests, "routerecall")
-        rebuilt = bridge(ROUTERECALL, packages, reference, requests, "routerecall")
+        rebuilt = bridge(ROUTERECALL, packages, f.args.output / stage.DATABASE, requests, "routerecall")
         self.assertEqual(comparable(full["responses"]), comparable(rebuilt["responses"]))
         self.assertTrue(all(item[0] == 200 for item in full["responses"]))
         line = full["responses"][1][1]["lines"][0]
         pattern_id = quote(line["patterns"][0]["id"], safe="")
         pattern = f"/routerecall/v1/lines/r/patterns/{pattern_id}?city=Berlin"
         full_pattern = bridge(ROUTERECALL, packages, canonical, [pattern], "routerecall")
-        rebuilt_pattern = bridge(ROUTERECALL, packages, reference, [pattern], "routerecall")
+        rebuilt_pattern = bridge(ROUTERECALL, packages, f.args.output / stage.DATABASE, [pattern], "routerecall")
         self.assertEqual(comparable(full_pattern["responses"]), comparable(rebuilt_pattern["responses"]))
         self.assertEqual(full_pattern["responses"][0][0], 200)
         self.assertTrue(full["responses"][3][1]["patterns"])

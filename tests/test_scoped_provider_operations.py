@@ -76,7 +76,7 @@ class ScopedProviderOperationTests(unittest.TestCase):
         self.assertEqual(counts["importer:external-composite"], 1)
         self.assertEqual(counts["importer:austrian-source-v1"], 8)
         self.assertEqual(counts["importer:germany-canonical-v1"], 1)
-        self.assertEqual(sum(row["scopedImplementation"] == "supported" for row in rows), 98)
+        self.assertEqual(sum(row["scopedImplementation"] == "supported" for row in rows), 99)
         self.assertEqual(sum(
             row["importerFamily"] == "importer:external-isolated-v1"
             and row["scopedImplementation"] == "supported" for row in rows
@@ -110,7 +110,16 @@ class ScopedProviderOperationTests(unittest.TestCase):
         unsafe_mbta = registry["mbta-boston"] | {"components": ["one", "two"]}
         self.assertFalse(classify_sql_adapter(unsafe_mbta, "external")["implementationSupported"])
 
-        for provider in ("germany", "vor", "ooevv"):
+        role, _ = source_role("germany", inputs["germany"])
+        germany = classify_sql_adapter(registry["germany"], role)
+        self.assertTrue(germany["implementationSupported"])
+        self.assertTrue(germany["localEquivalenceVerified"])
+        self.assertEqual(germany["importerFamily"], "germany-canonical-v1")
+        self.assertFalse(classify_sql_adapter(
+            registry["germany"] | {"identifierPrefix": "de:"}, role,
+        )["implementationSupported"])
+
+        for provider in ("vor", "ooevv"):
             role, _ = source_role(provider, inputs[provider])
             result = classify_sql_adapter(registry[provider], role)
             self.assertTrue(result["sqliteImporterSupported"], provider)
@@ -150,7 +159,8 @@ class ScopedProviderOperationTests(unittest.TestCase):
         self.assertEqual(rows["mta-ny-nyct-bus"]["scopedImplementation"], "supported")
         germany = rows["germany"]
         self.assertEqual(germany["sqliteImporter"], "implemented")
-        self.assertEqual(germany["scopedImplementation"], "unsupported")
+        self.assertEqual(germany["scopedImplementation"], "supported")
+        self.assertIn("family-fixture-verified", germany["localEquivalence"])
         self.assertIn("generator-owned namespace", rows["rnv"]["namespace"])
 
     def test_pila_and_suwalki_remain_optional_and_removal_is_not_a_family_capability(self):
