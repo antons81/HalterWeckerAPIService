@@ -42,9 +42,9 @@ ARTIFACT_SCHEMA_VERSION = 2
 SEMANTIC_FINGERPRINT_SCHEMA_VERSION = 1
 SEMANTIC_FINGERPRINT_CHUNK_ROWS = 100_000
 
-# These names are drawn from the static GTFS tables consumed by the current
-# importers and generators. Unrecognized members are retained as provider
-# dependencies and make changed-input classification fail closed.
+# These names include reviewed standard GTFS tables and provider-specific
+# extensions. Unrecognized members are retained as provider dependencies and
+# make changed-input classification fail closed.
 GTFS_TABLE_DOMAINS = {
     "agency.txt": "structure",
     "attributions.txt": "metadata",
@@ -74,6 +74,8 @@ GTFS_TABLE_DOMAINS = {
     "stop_extensions.txt": "structure",
     "stop_times.txt": "schedule",
     "stops.txt": "structure",
+    "timepoint_times.txt": "providerSpecific",
+    "timepoints.txt": "providerSpecific",
     "timeframes.txt": "providerSpecific",
     "transfers.txt": "structure",
     "translations.txt": "metadata",
@@ -110,6 +112,11 @@ GTFS_KNOWN_COLUMNS = {
                    "stop_timezone", "wheelchair_boarding", "level_id", "platform_code"},
     "transfers.txt": {"from_stop_id", "to_stop_id", "from_route_id", "to_route_id", "from_trip_id",
                        "to_trip_id", "transfer_type", "min_transfer_time"},
+    "timepoint_times.txt": {"trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence",
+                             "stop_headsign", "pickup_type", "drop_off_type", "shape_dist_traveled",
+                             "timepoint"},
+    "timepoints.txt": {"stop_id", "stop_code", "stop_name", "stop_desc", "stop_lat", "stop_lon",
+                       "zone_id", "stop_url"},
     "trips.txt": {"route_id", "service_id", "trip_id", "trip_headsign", "trip_short_name",
                   "direction_id", "block_id", "shape_id", "wheelchair_accessible", "bikes_allowed",
                   "cars_allowed", "exceptional"},

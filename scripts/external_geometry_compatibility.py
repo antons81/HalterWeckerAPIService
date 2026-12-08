@@ -21,10 +21,10 @@ from urllib.parse import quote, urlencode
 
 from scripts.artifact_provenance import file_artifact_provenance
 
-GEOMETRY_EVIDENCE_SCHEMA_VERSION = 1
+GEOMETRY_EVIDENCE_SCHEMA_VERSION = 2
 INDEX_SCHEMA_VERSIONS = {"1", "2"}
 FINGERPRINT_CHUNK_ROWS = 100_000
-MAX_IDENTIFIER_ROWS = 5_000_000
+MAX_LAST_WINS_KEYS = 100_000
 MAX_TEMPORARY_BYTES = 70 * 1024**3
 MINIMUM_FREE_BYTES = 25 * 1024**3
 GEOMETRY_TABLE_COLUMNS = {
@@ -129,7 +129,7 @@ class _HashingReader(io.RawIOBase):
 
 
 class _ProjectionAccumulator:
-    """Build a stable multiset digest with bounded in-memory sorting chunks."""
+    """Build stable multiset digests and verify unique keys with bounded memory."""
 
     def __init__(self, table: str, name: str, columns: tuple[str, ...], root: Path, metrics: dict) -> None:
         self.table = table
@@ -139,17 +139,18 @@ class _ProjectionAccumulator:
         self.metrics = metrics
         self.buffer: list[bytes] = []
         self.chunks: list[Path] = []
+        self.unique_buffer: list[bytes] = []
+        self.unique_chunks: list[Path] = []
         self.row_count = 0
-        self.seen: set[tuple[str, ...]] = set()
         self.prefix = hashlib.sha256(f"{table}/{name}".encode()).hexdigest()[:20]
 
     def add(self, values: tuple[object, ...], unique_key: tuple[str, ...] | None = None) -> None:
         if unique_key is not None:
-            if unique_key in self.seen:
-                raise ValueError(f"{self.table} contains an order-sensitive duplicate key")
-            if len(self.seen) >= MAX_IDENTIFIER_ROWS:
-                raise ValueError("geometry fingerprint identifier limit exceeded")
-            self.seen.add(unique_key)
+            self.unique_buffer.append(json.dumps(
+                unique_key, ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8"))
+            if len(self.unique_buffer) >= FINGERPRINT_CHUNK_ROWS:
+                self._flush_unique_keys()
         payload = json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.buffer.append(hashlib.sha256(payload).digest())
         self.row_count += 1
@@ -168,6 +169,28 @@ class _ProjectionAccumulator:
         self.chunks.append(chunk)
         self.buffer.clear()
 
+    def _flush_unique_keys(self) -> None:
+        if not self.unique_buffer:
+            return
+        size = sum(8 + len(value) for value in self.unique_buffer)
+        _check_temporary_budget(self.root, self.metrics, size)
+        self.unique_buffer.sort()
+        chunk = self.root / f"{self.prefix}-keys-{len(self.unique_chunks)}.bin"
+        with chunk.open("xb") as output:
+            for value in self.unique_buffer:
+                output.write(len(value).to_bytes(8, "big"))
+                output.write(value)
+        self.unique_chunks.append(chunk)
+        self.unique_buffer.clear()
+
+    def _assert_unique_keys(self) -> None:
+        self._flush_unique_keys()
+        previous: bytes | None = None
+        for value in heapq.merge(*(_iter_unique_key_chunk(path) for path in self.unique_chunks)):
+            if previous is not None and value == previous:
+                raise ValueError(f"{self.table} contains an order-sensitive duplicate key")
+            previous = value
+
     def finish(self) -> dict:
         self._flush()
         digest = hashlib.sha256(json.dumps({
@@ -181,7 +204,29 @@ class _ProjectionAccumulator:
         for chunk in self.chunks:
             self.metrics["temporaryBytes"] -= chunk.stat().st_size
             chunk.unlink(missing_ok=True)
+        try:
+            self._assert_unique_keys()
+        finally:
+            for chunk in self.unique_chunks:
+                if chunk.exists():
+                    self.metrics["temporaryBytes"] -= chunk.stat().st_size
+                    chunk.unlink(missing_ok=True)
         return {"sha256": digest.hexdigest(), "rowCount": self.row_count}
+
+
+def _iter_unique_key_chunk(path: Path):
+    with path.open("rb") as source:
+        while True:
+            size_bytes = source.read(8)
+            if not size_bytes:
+                return
+            if len(size_bytes) != 8:
+                raise ValueError("geometry fingerprint unique-key chunk is truncated")
+            size = int.from_bytes(size_bytes, "big")
+            value = source.read(size)
+            if len(value) != size:
+                raise ValueError("geometry fingerprint unique-key record is truncated")
+            yield value
 
 
 def _fingerprint_member_projections(
@@ -194,7 +239,7 @@ def _fingerprint_member_projections(
     metrics: dict,
     on_row=None,
 ) -> dict:
-    """Scan a GTFS member once while deriving independent importer dependency digests."""
+    """Scan one member and model reviewed importer-level last-row-wins tables."""
     try:
         info = member(archive, table)
     except ValueError:
@@ -211,7 +256,13 @@ def _fingerprint_member_projections(
     accumulators = {
         name: _ProjectionAccumulator(table, name, tuple(spec["columns"]), temporary_root, metrics)
         for name, spec in projections.items()
+        if spec.get("lastWinsUniqueKey") is None
     }
+    last_wins_rows: dict[str, dict[str, tuple[object, ...]]] = {
+        name: {} for name, spec in projections.items()
+        if spec.get("lastWinsUniqueKey") is not None
+    }
+    last_wins_row_counts = {name: 0 for name in last_wins_rows}
     raw_digest = hashlib.sha256()
     with archive.open(info) as binary:
         raw = _HashingReader(binary, raw_digest)
@@ -235,11 +286,41 @@ def _fingerprint_member_projections(
                         row.get(column).strip() if isinstance(row.get(column), str) else None
                         for column in spec["columns"]
                     )
-                    key_builder = spec.get("uniqueKey")
-                    unique_key = key_builder(row) if key_builder is not None else None
-                    accumulators[name].add(tuple(values), unique_key)
+                    last_wins_key_builder = spec.get("lastWinsUniqueKey")
+                    if last_wins_key_builder is not None:
+                        key = str(last_wins_key_builder(row) or "").strip()
+                        if not key:
+                            raise ValueError(f"{table} contains an empty importer key")
+                        target = last_wins_rows[name]
+                        if key not in target and len(target) >= MAX_LAST_WINS_KEYS:
+                            raise ValueError(f"{table} exceeds the bounded last-wins key limit")
+                        target[key] = tuple(values)
+                        last_wins_row_counts[name] += 1
+                    else:
+                        key_builder = spec.get("uniqueKey")
+                        unique_key = key_builder(row) if key_builder is not None else None
+                        accumulators[name].add(tuple(values), unique_key)
 
     result = {name: accumulator.finish() for name, accumulator in accumulators.items()}
+    for name, rows in last_wins_rows.items():
+        duplicate_row_count = last_wins_row_counts[name] - len(rows)
+        digest = hashlib.sha256(json.dumps({
+            "schemaVersion": GEOMETRY_EVIDENCE_SCHEMA_VERSION,
+            "table": table,
+            "projection": name,
+            "columns": tuple(projections[name]["columns"]),
+            "rows": len(rows),
+            "duplicateRows": duplicate_row_count,
+            "duplicateResolution": "last-row-wins",
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        for key in sorted(rows):
+            payload = json.dumps((key, rows[key]), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            digest.update(hashlib.sha256(payload).digest())
+        result[name] = {
+            "sha256": digest.hexdigest(),
+            "rowCount": len(rows),
+            "duplicateRowCount": duplicate_row_count,
+        }
     result["rawSHA256"] = raw_digest.hexdigest()
     return result
 
@@ -340,7 +421,7 @@ def geometry_fingerprints(
                         "columns": ("route_id", "agency_id", "route_short_name", "route_long_name", "route_type"),
                         "requiredColumns": ("route_id", "route_type"),
                         "selector": imported_route,
-                        "uniqueKey": lambda row: ((row.get("route_id") or "").strip(),),
+                        "lastWinsUniqueKey": lambda row: (row.get("route_id") or "").strip(),
                         "normalize": lambda row: (
                             (row.get("route_id") or "").strip(),
                             (row.get("agency_id") or "").strip() or None,

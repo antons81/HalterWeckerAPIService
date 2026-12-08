@@ -328,6 +328,20 @@ class GeometryCompatibilityTests(unittest.TestCase):
         missing = self.compare(self.original, index=self.root / "missing.sqlite")
         self.assertEqual(missing["status"], "UNVERIFIED")
 
+    def test_previous_geometry_evidence_schema_cannot_authorize_reuse(self):
+        legacy = self.write_index("legacy-fingerprint-schema", self.original)
+        manifest_path = legacy.parent / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["importSummary"]["geometryEvidence"]["schemaVersion"] = 1
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        report = self.compare(self.original, index=legacy)
+
+        self.assertEqual(report["status"], "UNVERIFIED")
+        self.assertFalse(report["geometryReuseAllowed"])
+        self.assertFalse(report["indexReuseAllowed"])
+        self.assertEqual(report["geometryOperation"], "REBUILD_DETACHED")
+
     def test_namespace_and_importer_contract_changes_are_not_ignored(self):
         namespace = self.compare(self.original, reference_namespace="one", candidate_namespace="two")
         self.assertEqual(namespace["classification"], "MAPPING_CHANGED")
@@ -335,17 +349,57 @@ class GeometryCompatibilityTests(unittest.TestCase):
         self.assertEqual(importer["classification"], "SEMANTICALLY_UNCHANGED")
         self.assertEqual(importer["geometryOperation"], "REBUILD_DETACHED")
 
-    def test_invalid_archive_and_order_sensitive_duplicates_fail_closed(self):
+    def test_invalid_archives_fail_closed_and_duplicate_routes_follow_importer_last_wins(self):
         bad = self.root / "bad.zip"
         bad.write_bytes(b"not zip")
         self.assertEqual(self.compare(bad)["status"], "UNVERIFIED")
-        duplicate = self.archive("duplicate-route", **{
+        first_order = self.archive("duplicate-route-first-order", **{
             "routes.txt": (
                 "route_id,agency_id,route_short_name,route_long_name,route_type\n"
                 "r,a,10,Route 10,3\nr,a,10,Route 10 changed,3\n"
             ),
         })
-        self.assertEqual(self.compare(duplicate)["status"], "UNVERIFIED")
+        second_order = self.archive("duplicate-route-second-order", **{
+            "routes.txt": (
+                "route_id,agency_id,route_short_name,route_long_name,route_type\n"
+                "r,a,10,Route 10 changed,3\nr,a,10,Route 10,3\n"
+            ),
+        })
+        first = geometry.geometry_fingerprints(
+            first_order, provider_config=PROVIDER_CONFIG, importer_fingerprint=IMPORTER_SHA,
+        )
+        second = geometry.geometry_fingerprints(
+            second_order, provider_config=PROVIDER_CONFIG, importer_fingerprint=IMPORTER_SHA,
+        )
+        self.assertEqual(first["status"], "verified")
+        self.assertEqual(second["status"], "verified")
+        self.assertNotEqual(first["geometryFingerprint"], second["geometryFingerprint"])
+        self.assertEqual(self.compare(first_order)["classification"], "STRUCTURE_CHANGED")
+
+    def test_order_sensitive_unique_keys_are_checked_across_external_sort_chunks(self):
+        duplicate = self.archive("duplicate-stop-time-key", **{
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "x,09:00:00,09:00:00,s,1\n"
+                "x,09:05:00,09:05:00,t,1\n"
+                "x,09:10:00,09:10:00,t,2\n"
+            ),
+        })
+        with patch.object(geometry, "FINGERPRINT_CHUNK_ROWS", 1):
+            valid = geometry.geometry_fingerprints(
+                self.original,
+                provider_config=PROVIDER_CONFIG,
+                importer_fingerprint=IMPORTER_SHA,
+                temporary_root=self.root,
+            )
+            self.assertEqual(valid["status"], "verified")
+            with self.assertRaisesRegex(ValueError, "order-sensitive duplicate key"):
+                geometry.geometry_fingerprints(
+                    duplicate,
+                    provider_config=PROVIDER_CONFIG,
+                    importer_fingerprint=IMPORTER_SHA,
+                    temporary_root=self.root,
+                )
 
     def test_registry_drives_provider_inventory_and_source_binding(self):
         registry_path = self.root / "registry.json"

@@ -60,7 +60,95 @@ def _write_feed(
             archive.writestr(info, files[filename])
 
 
+def _write_timepoint_feed(
+    path: Path,
+    *,
+    timepoint_stop_id: str = "S1",
+    timepoint_departure: str = "08:00:00",
+    extra_timepoint_column: bool = False,
+) -> None:
+    base = path.with_name(path.stem + ".base.zip")
+    _write_feed(
+        base,
+        order=(
+            "agency.txt", "stops.txt", "routes.txt", "trips.txt", "stop_times.txt",
+            "calendar.txt", "calendar_dates.txt", "transfers.txt", "pathways.txt",
+        ),
+        compression=zipfile.ZIP_DEFLATED,
+    )
+    with zipfile.ZipFile(base) as source, zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            target.writestr(info, source.read(info.filename))
+        if extra_timepoint_column:
+            target.writestr(
+                "timepoints.txt",
+                "stop_id,stop_code,stop_name,stop_desc,stop_lat,stop_lon,zone_id,stop_url,wmata_new_field\n"
+                f"{timepoint_stop_id},S1,Station,,0,0,,https://example.test/stop,unknown\n",
+            )
+        else:
+            target.writestr(
+                "timepoints.txt",
+                "stop_id,stop_code,stop_name,stop_desc,stop_lat,stop_lon,zone_id,stop_url\n"
+                f"{timepoint_stop_id},S1,Station,,0,0,,https://example.test/stop\n",
+            )
+        target.writestr(
+            "timepoint_times.txt",
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign,pickup_type,"
+            "drop_off_type,shape_dist_traveled,timepoint\n"
+            f"T1,{timepoint_departure},{timepoint_departure},{timepoint_stop_id},1,,,,,1\n",
+        )
+
+
+def _fingerprint_archive(path: Path) -> dict:
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with zipfile.ZipFile(path) as archive:
+        return artifact.fingerprint_gtfs_archive(archive, raw_zip_sha256=digest)
+
+
 class NormalizedProviderArtifactTests(unittest.TestCase):
+    def test_wmata_timepoint_extensions_are_reviewed_provider_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base = root / "base.zip"
+            changed_timepoints = root / "changed-timepoints.zip"
+            changed_times = root / "changed-times.zip"
+            _write_timepoint_feed(base)
+            _write_timepoint_feed(changed_timepoints, timepoint_stop_id="S2")
+            _write_timepoint_feed(changed_times, timepoint_departure="08:01:00")
+
+            baseline = _fingerprint_archive(base)
+            self.assertEqual(baseline["status"], "verified")
+            records = {record["name"]: record for record in baseline["files"]}
+            for name in ("timepoints.txt", "timepoint_times.txt"):
+                with self.subTest(table=name):
+                    self.assertEqual(records[name]["kind"], "gtfs-table")
+                    self.assertIn("providerSpecific", records[name]["domainFingerprints"])
+                    self.assertNotIn("unsupportedReason", records[name])
+
+            for candidate_path, changed_table in (
+                (changed_timepoints, "timepoints.txt"),
+                (changed_times, "timepoint_times.txt"),
+            ):
+                with self.subTest(table=changed_table):
+                    candidate = _fingerprint_archive(candidate_path)
+                    result = artifact.classify_semantic_change(
+                        baseline, candidate, dependencies_unchanged=True,
+                    )
+                    self.assertEqual(result["classification"], "UNVERIFIED")
+                    self.assertIn("providerSpecific", result["changedGroups"])
+
+    def test_wmata_timepoint_extension_schema_changes_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "feed.zip"
+            _write_timepoint_feed(feed, extra_timepoint_column=True)
+            semantic = _fingerprint_archive(feed)
+            self.assertEqual(semantic["status"], "unverified")
+            self.assertIn(
+                {"name": "timepoints.txt", "reason": "unreviewed-columns"},
+                semantic["unsupportedDependencies"],
+            )
+
     def test_deleted_artifact_rebuilds_and_then_hits(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
