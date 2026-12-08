@@ -76,7 +76,7 @@ class ScopedProviderOperationTests(unittest.TestCase):
         self.assertEqual(counts["importer:external-composite"], 1)
         self.assertEqual(counts["importer:austrian-source-v1"], 8)
         self.assertEqual(counts["importer:germany-canonical-v1"], 1)
-        self.assertEqual(sum(row["scopedImplementation"] == "supported" for row in rows), 97)
+        self.assertEqual(sum(row["scopedImplementation"] == "supported" for row in rows), 98)
         self.assertEqual(sum(
             row["importerFamily"] == "importer:external-isolated-v1"
             and row["scopedImplementation"] == "supported" for row in rows
@@ -95,11 +95,20 @@ class ScopedProviderOperationTests(unittest.TestCase):
             self.assertTrue(observed[provider]["implementationSupported"], provider)
             self.assertEqual(observed[provider]["importerFamily"], "external-isolated-v1")
 
-        for provider in ("mbta-boston", "511-bay-area", "kyiv"):
+        mbta_role, _ = source_role("mbta-boston", inputs["mbta-boston"])
+        mbta = classify_sql_adapter(registry["mbta-boston"], mbta_role)
+        self.assertTrue(mbta["implementationSupported"])
+        self.assertTrue(mbta["localEquivalenceVerified"])
+        self.assertEqual(mbta["importerFamily"], "external-agency-filtered")
+
+        for provider in ("511-bay-area", "kyiv"):
             role, _ = source_role(provider, inputs[provider])
             result = classify_sql_adapter(registry[provider], role)
             self.assertFalse(result["implementationSupported"], provider)
             self.assertTrue(result["reasons"], provider)
+
+        unsafe_mbta = registry["mbta-boston"] | {"components": ["one", "two"]}
+        self.assertFalse(classify_sql_adapter(unsafe_mbta, "external")["implementationSupported"])
 
         for provider in ("germany", "vor", "ooevv"):
             role, _ = source_role(provider, inputs[provider])

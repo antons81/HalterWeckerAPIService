@@ -242,6 +242,84 @@ class IsolatedExternalConsumerEquivalenceTests(unittest.TestCase):
         actual = bridge(ROOT, packages, f.output / stage.DATABASE, haltewecker_requests, "haltewecker")
         self.assertEqual(comparable(expected["responses"]), comparable(actual["responses"]))
         self.assertTrue(all(status == 200 for status, _ in actual["responses"]))
+        route_id = quote(adapter["identifierPrefix"] + "r", safe="")
+        routerecall_requests = [
+            "/routerecall/v1/cities?query=" + quote(city_name),
+            "/routerecall/v1/lines/search?" + urlencode({"city": city_name, "line": "7"}),
+            f"/routerecall/v1/lines/{route_id}",
+        ]
+        expected = bridge(ROUTERECALL, packages, full, routerecall_requests, "routerecall")
+        actual = bridge(ROUTERECALL, packages, f.output / stage.DATABASE, routerecall_requests, "routerecall")
+        self.assertEqual(comparable(expected["responses"]), comparable(actual["responses"]))
+        self.assertTrue(all(status == 200 for status, _ in actual["responses"]))
+
+
+class AgencyFilteredConsumerEquivalenceTests(unittest.TestCase):
+    def test_mbta_scoped_update_matches_both_consumer_apis(self):
+        f = fixture(self)
+        provider = "mbta-boston"
+        adapter = f.registry[provider]
+        city = stage.load_external_cities(adapter["source"], ROOT)[0]
+        city_id, city_name = city["id"], city["name"]
+        previous_cities = fixtures.PROVIDERS.get(provider)
+        fixtures.PROVIDERS[provider] = [
+            item["id"] for item in stage.load_external_cities(adapter["source"], ROOT)
+        ]
+        self.addCleanup(
+            lambda: fixtures.PROVIDERS.pop(provider, None)
+            if previous_cities is None else fixtures.PROVIDERS.__setitem__(provider, previous_cities)
+        )
+        f.sources = {}
+        f.set_feed(provider, 3, "mbta-api-baseline", agency="1", other_agency="9")
+        f.db.unlink()
+        f.make_full(f.db, f.sources)
+        f.save_baseline()
+        f.baseline_sha = fixtures.content(f.db)
+        f.set_feed(provider, 5, "mbta-api-update", agency="1", other_agency="9")
+        f.write_inputs()
+        report = f.build()
+        self.assertEqual(report["plan"]["sources"][provider]["operation"], "SCOPED_UPDATE")
+
+        full = f.root / "mbta-api-full.sqlite"
+        f.make_full(full, f.sources)
+        with sqlite3.connect(full) as database:
+            database.execute("INSERT INTO metadata(key,value) VALUES('releaseID',?)", (f.output.name,))
+        packages = f.root / "mbta-api-packages"
+        (packages / "stops").mkdir(parents=True)
+        city_entry = {
+            "id": city_id,
+            "name": city_name,
+            "country": city.get("country", "US"),
+            "url": f"stops/{city_id}.json",
+        }
+        stops = [
+            {"id": adapter["stopPrefix"] + "s1", "name": "Central", "latitude": 42.35,
+             "longitude": -71.06},
+            {"id": adapter["stopPrefix"] + "s2", "name": "Terminal", "latitude": 42.36,
+             "longitude": -71.06},
+        ]
+        (packages / f"stops/{city_id}.json").write_text(json.dumps(stops))
+        (packages / "manifest.json").write_text(json.dumps({
+            "version": "frozen", "releaseID": "fixture", "cities": [city_entry],
+        }))
+        (packages / "cities.json").write_text(json.dumps([city_entry]))
+        stop_id = adapter["stopPrefix"] + "s1"
+        board = "/static-departures/board?" + urlencode({
+            "cityID": city_id, "stopID": stop_id, "from": "2026-12-02T00:00:00-05:00",
+            "to": "2026-12-02T01:00:00-05:00",
+        })
+        haltewecker_requests = [
+            board,
+            "/static-departures/lines?" + urlencode({"cityID": city_id, "stopID": stop_id}),
+            "/static-departures/trip?" + urlencode({
+                "cityID": city_id, "tripID": adapter["identifierPrefix"] + "t0",
+                "serviceDate": "2026-12-01",
+            }),
+        ]
+        expected = bridge(ROOT, packages, full, haltewecker_requests, "haltewecker")
+        actual = bridge(ROOT, packages, f.output / stage.DATABASE, haltewecker_requests, "haltewecker")
+        self.assertEqual(comparable(expected["responses"]), comparable(actual["responses"]))
+        self.assertTrue(all(status == 200 for status, _ in actual["responses"]))
         self.assertTrue(actual["responses"][0][1]["departures"])
 
         route_id = quote(adapter["identifierPrefix"] + "r", safe="")

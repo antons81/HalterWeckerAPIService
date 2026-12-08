@@ -253,47 +253,48 @@ def import_provider_calendar(
         prefix = adapter.get("identifierPrefix", "")
         saw_calendar_table = False
         for archive_path in archive_paths:
-            with zipfile.ZipFile(archive_path) as selected:
-                members = set(selected.namelist())
-                if {"calendar.txt", "calendar_dates.txt"} & members:
-                    saw_calendar_table = True
-                if "calendar.txt" in members:
-                    for row in gtfs_rows(selected, "calendar.txt"):
-                        service_id = prefix + str(row.get("service_id", "")).strip()
-                        if not service_id:
-                            continue
-                        values = (
-                            service_id,
-                            str(row.get("start_date", "")).strip(),
-                            str(row.get("end_date", "")).strip(),
-                            *(int(row.get(day, "0") or 0) for day in
-                              ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")),
-                        )
-                        existing = connection.execute(
-                            "SELECT * FROM phase3_calendar_new WHERE service_id=?", (service_id,),
-                        ).fetchone()
-                        if existing is not None and tuple(existing) != values:
-                            raise BuildBlocked(f"{provider}: conflicting duplicate calendar service {service_id}")
-                        if existing is None:
-                            connection.execute("INSERT INTO phase3_calendar_new VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                               values)
-                if "calendar_dates.txt" in members:
-                    for row in gtfs_rows(selected, "calendar_dates.txt"):
-                        service_id = prefix + str(row.get("service_id", "")).strip()
-                        service_date = str(row.get("date", "")).strip()
-                        if not service_id or not service_date:
-                            continue
-                        values = (service_id, service_date, int(row.get("exception_type", "0") or 0))
-                        existing = connection.execute(
-                            """SELECT * FROM phase3_calendar_dates_new
-                               WHERE service_id=? AND service_date=?""", values[:2],
-                        ).fetchone()
-                        if existing is not None and tuple(existing) != values:
-                            raise BuildBlocked(
-                                f"{provider}: conflicting duplicate calendar exception {service_id}/{service_date}"
+            with zipfile.ZipFile(archive_path) as raw_archive:
+                with closing(agency_scoped_archive(raw_archive, adapter.get("agencyID"))) as selected:
+                    members = set(selected.namelist())
+                    if {"calendar.txt", "calendar_dates.txt"} & members:
+                        saw_calendar_table = True
+                    if "calendar.txt" in members:
+                        for row in gtfs_rows(selected, "calendar.txt"):
+                            service_id = prefix + str(row.get("service_id", "")).strip()
+                            if not service_id:
+                                continue
+                            values = (
+                                service_id,
+                                str(row.get("start_date", "")).strip(),
+                                str(row.get("end_date", "")).strip(),
+                                *(int(row.get(day, "0") or 0) for day in
+                                  ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")),
                             )
-                        if existing is None:
-                            connection.execute("INSERT INTO phase3_calendar_dates_new VALUES (?, ?, ?)", values)
+                            existing = connection.execute(
+                                "SELECT * FROM phase3_calendar_new WHERE service_id=?", (service_id,),
+                            ).fetchone()
+                            if existing is not None and tuple(existing) != values:
+                                raise BuildBlocked(f"{provider}: conflicting duplicate calendar service {service_id}")
+                            if existing is None:
+                                connection.execute("INSERT INTO phase3_calendar_new VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                                   values)
+                    if "calendar_dates.txt" in members:
+                        for row in gtfs_rows(selected, "calendar_dates.txt"):
+                            service_id = prefix + str(row.get("service_id", "")).strip()
+                            service_date = str(row.get("date", "")).strip()
+                            if not service_id or not service_date:
+                                continue
+                            values = (service_id, service_date, int(row.get("exception_type", "0") or 0))
+                            existing = connection.execute(
+                                """SELECT * FROM phase3_calendar_dates_new
+                                   WHERE service_id=? AND service_date=?""", values[:2],
+                            ).fetchone()
+                            if existing is not None and tuple(existing) != values:
+                                raise BuildBlocked(
+                                    f"{provider}: conflicting duplicate calendar exception {service_id}/{service_date}"
+                                )
+                            if existing is None:
+                                connection.execute("INSERT INTO phase3_calendar_dates_new VALUES (?, ?, ?)", values)
         if not saw_calendar_table:
             raise BuildBlocked(f"{provider}: candidate contains no calendar tables")
 

@@ -37,7 +37,17 @@ from tests.test_incremental_build_planner import evidence, sha, source, window
 PROVIDERS = {"cta-chicago": ["chicago"], "stm-montreal": ["montreal"], "germany": ["berlin"], "vor": ["st-poelten", "wien"]}
 
 
-def make_feed(path, label, count=2, *, missing_stop=False, exceptions=False, native_prefix="", agency="a"):
+def make_feed(
+    path,
+    label,
+    count=2,
+    *,
+    missing_stop=False,
+    exceptions=False,
+    native_prefix="",
+    agency="a",
+    other_agency=None,
+):
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         tables = {
             "agency": f"agency_id,agency_name\n{agency},{label}\n",
@@ -50,6 +60,12 @@ def make_feed(path, label, count=2, *, missing_stop=False, exceptions=False, nat
             "calendar": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
                         "svc,1,1,1,1,1,1,1,20261001,20261231\n",
         }
+        if other_agency is not None:
+            tables["agency"] += f"{other_agency},{label} Other\n"
+            tables["routes"] += f"other-route,Other,3,{other_agency}\n"
+            tables["trips"] += "other-route,other-svc,other-trip\n"
+            tables["stop_times"] += "other-trip,s2,1,09:00:00\n"
+            tables["calendar"] += "other-svc,1,1,1,1,1,1,1,20261001,20261231\n"
         if exceptions:
             tables["calendar_dates"] = "service_id,date,exception_type\nsvc,20261129,2\nsvc,20261204,1\n"
         for name, contents in tables.items():
@@ -188,9 +204,11 @@ class UnifiedSQLiteTests(unittest.TestCase):
             """)
             for key, entry in sources.items():
                 adapter = self.registry[key]
-                with zipfile.ZipFile(self.root / entry["path"]) as archive:
-                    populate_gtfs(connection, archive, provider_id=key,
-                                  identifier_prefix=adapter["identifierPrefix"], stop_id_prefix=adapter["stopPrefix"])
+                with zipfile.ZipFile(self.root / entry["path"]) as raw_archive:
+                    with closing(stage.agency_scoped_archive(raw_archive, adapter.get("agencyID"))) as archive:
+                        populate_gtfs(connection, archive, provider_id=key,
+                                      identifier_prefix=adapter["identifierPrefix"],
+                                      stop_id_prefix=adapter["stopPrefix"])
                 for city, stops in json.loads((self.root / entry["sqliteMemberships"]["path"]).read_text()).items():
                     register_city_stops(connection, key, ((city, stop) for stop in stops))
                     register_city_mode(connection, key, city, adapter["mode"], adapter["timezone"],
@@ -283,6 +301,75 @@ class UnifiedSQLiteTests(unittest.TestCase):
                                      sorted(canonical.execute(f"SELECT * FROM {table}")))
             self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_mbta_agency_filtered_update_matches_full_build(self):
+        provider = "mbta-boston"
+        adapter = self.registry[provider]
+        previous_cities = PROVIDERS.get(provider)
+        PROVIDERS[provider] = [
+            city["id"] for city in stage.load_external_cities(adapter["source"], stage.REPO)
+        ]
+        self.addCleanup(
+            lambda: PROVIDERS.pop(provider, None)
+            if previous_cities is None else PROVIDERS.__setitem__(provider, previous_cities)
+        )
+        self.sources = {}
+        self.set_feed(provider, 3, "mbta-baseline", agency="1", other_agency="9")
+        self.db.unlink()
+        self.make_full(self.db, self.sources)
+        self.save_baseline()
+        self.baseline_sha = content(self.db)
+
+        self.set_feed(provider, 5, "mbta-updated", agency="1", other_agency="9")
+        self.write_inputs()
+        result = self.build()
+        self.assertEqual(result["plan"]["sources"][provider]["operation"], "SCOPED_UPDATE")
+
+        full = self.root / "mbta-full.sqlite"
+        self.make_full(full, self.sources)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped, \
+                closing(stage.open_readonly(full)) as canonical:
+            for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
+                          "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
+                with self.subTest(table=table):
+                    self.assertEqual(sorted(scoped.execute(f"SELECT * FROM {table}")),
+                                     sorted(canonical.execute(f"SELECT * FROM {table}")))
+            self.assertEqual(scoped.execute("SELECT count(*) FROM routes WHERE agency_id='9'").fetchone(), (0,))
+            self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_mbta_calendar_only_import_applies_the_full_importer_agency_filter(self):
+        provider = "mbta-boston"
+        adapter = self.registry[provider]
+        cities = PROVIDERS.get(provider)
+        PROVIDERS[provider] = [
+            city["id"] for city in stage.load_external_cities(adapter["source"], stage.REPO)
+        ]
+        self.addCleanup(
+            lambda: PROVIDERS.pop(provider, None)
+            if cities is None else PROVIDERS.__setitem__(provider, cities)
+        )
+        self.sources = {}
+        self.set_feed(provider, 2, "mbta-calendar", agency="1", other_agency="9")
+        self.db.unlink()
+        self.make_full(self.db, self.sources)
+        archive = self.root / self.sources[provider]["path"]
+        calendar_adapter = {
+            "kind": "external",
+            "sqlEnabled": True,
+            "agencyID": "1",
+            "identifierPrefix": adapter["identifierPrefix"],
+            "archives": [str(archive)],
+            "pinnedInputs": {str(archive): stage.identity(archive)},
+        }
+        with sqlite3.connect(self.db) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            stage.import_provider_calendar(connection, provider, calendar_adapter)
+            service_ids = {
+                row[0] for row in connection.execute("SELECT service_id FROM calendar")
+            }
+            connection.rollback()
+        self.assertEqual(service_ids, {"mbta-boston:svc"})
 
     def test_shared_merge_group_update_is_atomic_and_matches_full_build(self):
         providers = ("cta-chicago", "stm-montreal")

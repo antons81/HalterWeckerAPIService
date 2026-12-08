@@ -11,9 +11,14 @@ from collections.abc import Mapping
 
 EXTERNAL_ISOLATED_FAMILY = "external-isolated-v1"
 EXTERNAL_SHARED_GROUP_FAMILY = "external-shared-merge-group"
+EXTERNAL_AGENCY_FILTERED_FAMILY = "external-agency-filtered"
 GERMANY_FAMILY = "germany-canonical-v1"
 AUSTRIAN_FAMILY = "austrian-source-v1"
-LOCAL_EQUIVALENCE_FAMILIES = frozenset({EXTERNAL_ISOLATED_FAMILY, EXTERNAL_SHARED_GROUP_FAMILY})
+LOCAL_EQUIVALENCE_FAMILIES = frozenset({
+    EXTERNAL_ISOLATED_FAMILY,
+    EXTERNAL_SHARED_GROUP_FAMILY,
+    EXTERNAL_AGENCY_FILTERED_FAMILY,
+})
 OWNED_ENTITY_TABLES = {
     "raw_stops": ("raw_stops", "stop_id"),
     "routes": ("routes", "route_id"),
@@ -61,9 +66,19 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
         else:
             family = "external-shared-merge-group"
             reasons.append("shared-merge-group-requires-a-supported-sql-importer")
-    if config.get("agencyID"):
-        family = "external-agency-filtered"
-        reasons.append("agency-filtered-importer-needs-dedicated-equivalence-proof")
+    agency_id = config.get("agencyID")
+    if agency_id is not None:
+        family = EXTERNAL_AGENCY_FILTERED_FAMILY
+        if not sql_enabled:
+            reasons.append("agency-filtered-source-is-not-imported-into-unified-sqlite")
+        if not isinstance(agency_id, str) or not agency_id.strip():
+            reasons.append("agency-filtered-source-requires-a-nonempty-agency-id")
+        if config.get("components"):
+            reasons.append("agency-filtered-composite-input-needs-an-atomic-adapter")
+        if shared_group:
+            reasons.append("agency-filtered-shared-group-needs-an-atomic-adapter")
+        if not config.get("identifierPrefix") or not config.get("stopPrefix"):
+            reasons.append("agency-filtered-importer-requires-provider-namespaces")
     if config.get("components") and not (shared_group and sql_enabled and not config.get("agencyID")):
         family = "external-composite"
         reasons.append("composite-importer-needs-atomic-component-adapter")
@@ -81,7 +96,11 @@ def classify_sql_adapter(config: Mapping[str, object], source_role: str | None =
     if family == EXTERNAL_ISOLATED_FAMILY and not config.get("stopPrefix"):
         reasons.append("stop-namespace-is-not-configured")
 
-    eligible = (family in {EXTERNAL_ISOLATED_FAMILY, EXTERNAL_SHARED_GROUP_FAMILY}
+    eligible = (family in {
+                    EXTERNAL_ISOLATED_FAMILY,
+                    EXTERNAL_SHARED_GROUP_FAMILY,
+                    EXTERNAL_AGENCY_FILTERED_FAMILY,
+                }
                 or family == "external-composite" and shared_group and sql_enabled) and not reasons
     local_equivalence = family in LOCAL_EQUIVALENCE_FAMILIES or (
         family == "external-composite" and shared_group and sql_enabled and not config.get("agencyID")
