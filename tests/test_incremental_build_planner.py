@@ -509,6 +509,22 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(noop["additionalBytes"], 0)
         self.assertIsNone(noop["stagingPolicy"])
 
+    def test_artifact_only_plan_budgets_one_independent_sqlite_copy(self):
+        plan = {
+            "operation": Operation.NOOP, "artifactOnly": True,
+            "artifactOperation": "ARTIFACT_REBUILD",
+        }
+        estimates = {
+            "candidateDatabaseBytes": 40 * GIB, "artifactsBytes": 3 * GIB,
+            "workspaceBytes": 2 * GIB, "beforeCloneWorkspaceBytes": 0,
+        }
+        budget = disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 20)
+        self.assertEqual(budget["status"], "PASS")
+        self.assertEqual(budget["stagingDatabaseBytes"], 42 * GIB)
+        self.assertEqual(budget["additionalBytes"], 47 * GIB)
+        self.assertEqual(budget["guardThresholdBytes"], 25 * GIB)
+        self.assertEqual(budget["rollbackAdditionalBytes"], 0)
+
     def test_dry_run_exits_before_build_even_on_legacy_baseline_or_low_disk(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "run_stop_data_pipeline.sh"
         with TemporaryDirectory(prefix="haltewecker-planner-test-") as temporary:

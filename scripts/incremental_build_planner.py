@@ -1179,18 +1179,39 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             else decision["work"]
         )
     artifact_only = operation == Operation.NOOP and bool(artifact_changes)
+    if artifact_changes and not artifact_blockers:
+        changed_kyiv_artifacts = {
+            key for key, value in artifact_decisions.items()
+            if key in {"kyiv", "kyiv-systems", "kyiv:supplemental-stop-catalog"}
+            and value.get("operation") in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}
+        }
+        if changed_kyiv_artifacts:
+            rebuild.append(
+                "kyiv:unified-sqlite-and-dependent-stop-artifacts-lack-a-proven-atomic-operation:"
+                + ",".join(sorted(changed_kyiv_artifacts))
+            )
+            operation = Operation.FULL_REBUILD
+            artifact_only = False
+            for decision in decisions.values():
+                decision["effectiveWork"] = (
+                    Operation.FULL_REBUILD
+                    if decision["work"] != Operation.REMOVE_SOURCE
+                    else Operation.REMOVE_SOURCE
+                )
     if artifact_blockers:
         candidate_readiness = "BLOCKED_ARTIFACT_EVIDENCE"
+    elif operation == Operation.FULL_REBUILD and rebuild:
+        candidate_readiness = "FULL_REBUILD_REQUIRED"
     elif artifact_changes:
-        candidate_readiness = "BLOCKED_ARTIFACT_PUBLICATION_UNSUPPORTED"
+        candidate_readiness = "READY_FOR_ARTIFACT_ONLY_ASSEMBLY" if artifact_only else "READY_FOR_COMBINED_ASSEMBLY"
     else:
         candidate_readiness = "NOT_EVALUATED"
     return {"operation": operation, "sqliteOperation": operation,
             "artifactOperation": artifact_operation,
             "artifactOnly": artifact_only,
-            "artifactPublicationSupported": False if artifact_changes else True,
+            "artifactPublicationSupported": True,
             "artifactOnlyPublication": (
-                "UNSUPPORTED_BY_CURRENT_WHOLE_RELEASE_LAYOUT" if artifact_only
+                "INDEPENDENT_SQLITE_STAGING_AND_WHOLE_RELEASE_ASSEMBLY" if artifact_only
                 else "COMBINED_WITH_SQLITE_CANDIDATE" if artifact_changes
                 else "NOT_REQUIRED"
             ),
@@ -1260,9 +1281,7 @@ def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
     )
     if plan.get("artifactBlockers"):
         plan["candidateReadiness"] = "BLOCKED_ARTIFACT_EVIDENCE"
-    elif plan.get("artifactOperation") in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}:
-        plan["candidateReadiness"] = "BLOCKED_ARTIFACT_PUBLICATION_UNSUPPORTED"
-    else:
+    elif plan.get("artifactOperation") not in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}:
         plan["candidateReadiness"] = plan["geometryCandidateReadiness"]
 
 
@@ -1272,7 +1291,10 @@ def disk_plan(plan: dict, estimates: dict, active_database: int, available: int,
     if estimates.keys() - required_fields:
         raise ValueError("unknown disk estimate field")
     values = {key: byte_count(value, key) for key, value in estimates.items()}
-    needs_build = plan["operation"] != Operation.NOOP
+    needs_build = plan["operation"] != Operation.NOOP or (
+        plan.get("artifactOnly") is True
+        and plan.get("artifactOperation") in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}
+    )
     missing = sorted(required_fields - values.keys()) if needs_build else []
     staging = values.get("candidateDatabaseBytes", 0) if needs_build else 0
     if needs_build and plan["operation"] != Operation.FULL_REBUILD:
@@ -1357,12 +1379,17 @@ def main() -> int:
         geometry_ready = not plan.get("geometryBlockers") and (
             not geometry_report or geometry_report["externalGeometry"]["mountReuseAllowed"]
         )
-        sqlite_plan_ready = not plan["blockers"] and budget["status"] == "PASS"
-        candidate_readiness = plan.get("candidateReadiness", "NOT_EVALUATED")
-        candidate_ready = sqlite_plan_ready and candidate_readiness == "READY"
-        artifact_ready = not plan["artifactBlockers"] and not (
-            plan["artifactOperation"] in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}
+        sqlite_plan_ready = (
+            plan["operation"] != Operation.FULL_REBUILD
+            and not plan["blockers"]
+            and not plan["fullRebuildReasons"]
+            and budget["status"] == "PASS"
         )
+        candidate_readiness = plan.get("candidateReadiness", "NOT_EVALUATED")
+        candidate_ready = sqlite_plan_ready and candidate_readiness in {
+            "READY", "READY_FOR_ARTIFACT_ONLY_ASSEMBLY", "READY_FOR_COMBINED_ASSEMBLY",
+        }
+        artifact_ready = not plan["artifactBlockers"] and plan.get("artifactPublicationSupported") is True
         ready = sqlite_plan_ready and geometry_ready and artifact_ready
         print(json.dumps({"stage": "incremental-build-plan", "dryRun": True, "baselineReleaseID": release_id,
                           "ready": ready, "sqlitePlanReady": sqlite_plan_ready,

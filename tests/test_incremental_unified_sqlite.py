@@ -252,17 +252,63 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.assertEqual(result["sqliteWork"]["cta-chicago"], "REUSE")
         self.assert_discarded()
 
-    def test_artifact_only_update_cannot_be_reported_as_sqlite_noop(self):
+    def test_artifact_only_build_clones_sqlite_without_provider_import(self):
+        candidate_release_id = self.output.name
+        with sqlite3.connect(self.db) as connection:
+            connection.executemany(
+                "INSERT INTO metadata(key, value) VALUES(?, ?)",
+                (("releaseID", self.release.name), ("stopDataReleaseID", self.release.name),
+                 ("stopDataManifestVersion", "fixture-v1")),
+            )
+        self.baseline_sha = content(self.db)
+        self.args.release_manifest = {
+            "releaseID": candidate_release_id, "version": "fixture-v1",
+            "cities": [{"id": "chicago", "url": "stops/chicago.json"}],
+        }
         plan = {
             "blockers": [], "fullRebuildReasons": [], "operation": "NOOP",
-            "artifactOperation": "ARTIFACT_REBUILD", "artifactBlockers": [], "sources": {},
+            "artifactOnly": True, "artifactOperation": "ARTIFACT_REBUILD",
+            "artifactBlockers": [], "sources": {
+                key: {"effectiveWork": "REUSE", "reason": "unchanged", "changedDependencies": []}
+                for key in self.sources
+            },
         }
-        with patch.object(stage, "build_plan", return_value=plan):
-            with self.assertRaisesRegex(
-                stage.BuildBlocked, "artifact-only changes cannot be published",
-            ):
+        with patch.object(stage, "build_plan", return_value=plan), \
+                patch.object(stage, "import_provider", side_effect=AssertionError("unexpected SQLite import")), \
+                patch.object(stage, "import_provider_calendar", side_effect=AssertionError("unexpected calendar import")):
+            report = stage.execute(self.args)
+        self.assertEqual(report["status"], "ARTIFACT_ONLY_SQLITE_STAGED")
+        self.assertEqual(report["sqliteOperation"], "ARTIFACT_ONLY_CLONE")
+        self.assertEqual(report["metrics"]["checksums"]["active"]["sha256"], self.baseline_sha)
+        with closing(stage.open_readonly(self.db)) as original, \
+                closing(stage.open_readonly(self.output / stage.DATABASE)) as candidate:
+            self.assertEqual(report["metrics"]["logicalDataSHA256"],
+                             stage.logical_database_equivalence(original, candidate))
+        self.assertFalse(os.path.samefile(self.db, self.output / stage.DATABASE))
+        self.assertEqual(content(self.db), self.baseline_sha)
+        self.assertEqual(list(self.root.glob(".phase3-sqlite-*")), [])
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as candidate:
+            metadata = dict(candidate.execute("SELECT key, value FROM metadata"))
+        self.assertEqual(metadata["releaseID"], candidate_release_id)
+        self.assertEqual(metadata["stopDataReleaseID"], candidate_release_id)
+        self.assertEqual(metadata["stopDataManifestVersion"], "fixture-v1")
+
+    def test_artifact_only_worker_failure_discards_private_staging(self):
+        plan = {
+            "blockers": [], "fullRebuildReasons": [], "operation": "NOOP",
+            "artifactOnly": True, "artifactOperation": "ARTIFACT_REBUILD",
+            "artifactBlockers": [], "sources": {
+                key: {"effectiveWork": "REUSE", "reason": "unchanged", "changedDependencies": []}
+                for key in self.sources
+            },
+        }
+        with patch.object(stage, "build_plan", return_value=plan), \
+                patch.object(stage, "run_guarded", return_value=137):
+            with self.assertRaisesRegex(stage.BuildBlocked, r"worker failed \(137\)"):
                 stage.execute(self.args)
-        self.assert_discarded()
+        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.root.glob(".phase3-sqlite-*")), [])
+        self.assertEqual(content(self.db), self.baseline_sha)
 
     def test_multiple_supported_sizes_and_full_equivalence(self):
         self.set_feed("cta-chicago", 3, "small")

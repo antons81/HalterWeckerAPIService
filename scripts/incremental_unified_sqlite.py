@@ -6,6 +6,7 @@ Created by Anton on 2026-11-30.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import resource
@@ -688,6 +689,124 @@ def database_stats(connection: sqlite3.Connection) -> dict:
             for name in ("page_count", "freelist_count", "page_size")}
 
 
+_RELEASE_BOUND_METADATA = frozenset({"releaseID", "stopDataReleaseID", "stopDataManifestVersion"})
+
+
+def _hash_sql_value(digest, value) -> None:
+    if value is None:
+        encoded = b"n"
+    elif isinstance(value, bytes):
+        encoded = b"b" + value
+    elif isinstance(value, str):
+        encoded = b"s" + value.encode("utf-8")
+    elif isinstance(value, int):
+        encoded = b"i" + str(value).encode("ascii")
+    elif isinstance(value, float):
+        encoded = b"f" + value.hex().encode("ascii")
+    else:
+        raise BuildBlocked(f"unsupported SQLite value type in logical comparison: {type(value).__name__}")
+    digest.update(len(encoded).to_bytes(8, "big"))
+    digest.update(encoded)
+
+
+def logical_database_equivalence(source: sqlite3.Connection, candidate: sqlite3.Connection) -> str:
+    """Compare a backup row-by-row and return a stable logical content digest."""
+    source_schema = schema(source)
+    if source_schema != schema(candidate):
+        raise BuildBlocked("artifact-only SQLite clone changed schema")
+    logical = hashlib.sha256()
+    for kind, name, _, statement in source_schema:
+        _hash_sql_value(logical, kind)
+        _hash_sql_value(logical, name)
+        _hash_sql_value(logical, statement)
+        if kind != "table":
+            continue
+        quoted = '"' + name.replace('"', '""') + '"'
+        if name == "metadata":
+            left = source.execute(f"SELECT key, value FROM {quoted} ORDER BY key")
+            right = candidate.execute(f"SELECT key, value FROM {quoted} ORDER BY key")
+            while True:
+                left_rows, right_rows = left.fetchmany(2048), right.fetchmany(2048)
+                if left_rows != right_rows:
+                    left_normalized = [
+                        (key, "<release-bound>") if key in _RELEASE_BOUND_METADATA else (key, value)
+                        for key, value in left_rows
+                    ]
+                    right_normalized = [
+                        (key, "<release-bound>") if key in _RELEASE_BOUND_METADATA else (key, value)
+                        for key, value in right_rows
+                    ]
+                    if left_normalized != right_normalized:
+                        raise BuildBlocked("artifact-only SQLite clone changed non-release metadata")
+                if not left_rows:
+                    break
+                for key, value in left_rows:
+                    _hash_sql_value(logical, key)
+                    _hash_sql_value(logical, "<release-bound>" if key in _RELEASE_BOUND_METADATA else value)
+            continue
+
+        without_rowid = bool(statement and "WITHOUT ROWID" in statement.upper())
+        if without_rowid:
+            primary_key = [
+                row[1] for row in sorted(
+                    (row for row in source.execute(f"PRAGMA table_info({quoted})") if row[5]),
+                    key=lambda row: row[5],
+                )
+            ]
+            if not primary_key:
+                raise BuildBlocked(f"WITHOUT ROWID table has no declared key: {name}")
+            order = ", ".join('"' + column.replace('"', '""') + '"' for column in primary_key)
+            left = source.execute(f"SELECT * FROM {quoted} ORDER BY {order}")
+            right = candidate.execute(f"SELECT * FROM {quoted} ORDER BY {order}")
+        else:
+            left = source.execute(f"SELECT rowid, * FROM {quoted} ORDER BY rowid")
+            right = candidate.execute(f"SELECT rowid, * FROM {quoted} ORDER BY rowid")
+        while True:
+            left_rows, right_rows = left.fetchmany(2048), right.fetchmany(2048)
+            if left_rows != right_rows:
+                raise BuildBlocked(f"artifact-only SQLite clone changed rows in {name}")
+            if not left_rows:
+                break
+            for row in left_rows:
+                for value in row:
+                    _hash_sql_value(logical, value)
+    return logical.hexdigest()
+
+
+def prepare_artifact_only_database(source: Path, connection: sqlite3.Connection, job: dict,
+                                   metrics: dict) -> None:
+    if any(value != Operation.REUSE for value in job["work"].values()):
+        raise BuildBlocked("artifact-only staging cannot contain SQLite provider work")
+    if not isinstance(job.get("releaseManifest"), dict):
+        raise BuildBlocked("artifact-only staging requires the complete candidate stop-data manifest")
+    with closing(open_readonly(source)) as baseline:
+        before = logical_database_equivalence(baseline, connection)
+    manifest = job["releaseManifest"]
+    if not isinstance(manifest.get("version"), str) or manifest.get("releaseID") != job["releaseID"]:
+        raise BuildBlocked("artifact-only stop-data manifest does not match the candidate release")
+    connection.execute("BEGIN IMMEDIATE")
+    connection.executemany(
+        """INSERT INTO metadata(key, value) VALUES(?, ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+        (("releaseID", job["releaseID"]), ("stopDataReleaseID", job["releaseID"]),
+         ("stopDataManifestVersion", manifest["version"])),
+    )
+    connection.commit()
+    with closing(open_readonly(source)) as baseline, closing(open_readonly(connection_path(connection))) as candidate:
+        after = logical_database_equivalence(baseline, candidate)
+    if before != after:
+        raise BuildBlocked("artifact-only SQLite logical content changed during release metadata binding")
+    metrics["artifactOnly"] = True
+    metrics["logicalDataSHA256"] = after
+
+
+def connection_path(connection: sqlite3.Connection) -> Path:
+    row = connection.execute("PRAGMA database_list").fetchone()
+    if not row or not row[2]:
+        raise BuildBlocked("staging SQLite path is unavailable")
+    return Path(row[2])
+
+
 def build_database(source: Path, destination: Path, job: dict) -> dict:
     metrics = {"seconds": {}}
     with timed(metrics, "copy"):
@@ -700,6 +819,17 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
             name for kind, name, _, _ in expected if kind == "index"
         }:
             raise BuildBlocked("baseline ownership or indexes require a full rebuild")
+        if job.get("artifactOnly") is True:
+            metrics["before"] = database_stats(connection)
+            metrics["baseline_bytes"] = source.stat().st_size
+            prepare_artifact_only_database(source, connection, job, metrics)
+            metrics["after"] = database_stats(connection)
+            metrics["checksums"] = {"active": record(source), "staging": record(destination)}
+            with timed(metrics, "validate_reopened"):
+                pin_database(destination.parent)
+                with closing(open_readonly(destination)) as reopened:
+                    validate_candidate(reopened, expected)
+            return metrics
         work = job["work"]
         removed = [key for key, value in work.items() if value in (Operation.SCOPED_UPDATE, Operation.REMOVE_SOURCE)]
         imported = list(job["adapters"])
@@ -934,8 +1064,8 @@ def sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def execute(args) -> dict:
-    root = args.data_root.resolve(strict=True)
+def inspect_plan(data_root: Path, inputs: Path) -> dict:
+    root = data_root.resolve(strict=True)
     pointer = root / "current-release"
     release = pointer.resolve(strict=True)
     if not pointer.is_symlink() or release.parent != (root / "releases").resolve(strict=True):
@@ -944,8 +1074,12 @@ def execute(args) -> dict:
     manifest_record = record(manifest)
     database, baseline_identity = pin_database(release)
     release_id, inventory, baseline = load_baseline(release)
-    payload = read_object(args.inputs)
+    payload = read_object(inputs)
     candidate = Manifest.parse(payload, baseline=False)
+    if baseline is not None and payload.get("baselineReleaseID") == release_id:
+        from scripts.artifact_reuse_evidence import verified_baseline
+
+        baseline = verified_baseline(release, baseline, candidate, REPO)
     removal_list = payload.get("removedSources", [])
     if not isinstance(removal_list, list):
         raise BuildBlocked("invalid removal inventory")
@@ -958,10 +1092,6 @@ def execute(args) -> dict:
                            ", ".join(plan["blockers"] + plan["fullRebuildReasons"]))
     if plan.get("artifactBlockers"):
         raise BuildBlocked("artifact-only inputs are not fully verified: " + ", ".join(plan["artifactBlockers"]))
-    if plan.get("artifactOperation") in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}:
-        raise BuildBlocked(
-            "artifact-only changes cannot be published with the current whole-release layout"
-        )
     work = {key: decision["effectiveWork"] for key, decision in plan["sources"].items()}
     validate_group_operation_closure(work, source_registry(REPO))
     for provider, decision in plan["sources"].items():
@@ -972,10 +1102,42 @@ def execute(args) -> dict:
             if (current is None) == (previous is None):
                 work[provider] = Operation.CALENDAR_ONLY if current and not previous.covers(current) else Operation.REUSE
     adapters, calendar_adapters, windows, calendar_evidence = preparation(
-        payload, work, baseline, candidate, args.inputs.resolve().parent, plan["sources"],
+        payload, work, baseline, candidate, inputs.resolve().parent, plan["sources"],
     )
+    if plan.get("artifactOnly") and any(value != Operation.REUSE for value in work.values()):
+        raise BuildBlocked("artifact-only plan contains SQLite provider work")
+    return {
+        "root": root, "pointer": pointer, "release": release, "manifest": manifest,
+        "manifestRecord": manifest_record, "database": database,
+        "baselineIdentity": baseline_identity, "releaseID": release_id,
+        "baseline": baseline, "inventory": inventory,
+        "payload": payload, "candidate": candidate, "plan": plan, "work": work,
+        "adapters": adapters, "calendarAdapters": calendar_adapters,
+        "windows": windows, "calendarEvidence": calendar_evidence,
+    }
+
+
+def execute(args) -> dict:
+    inspected = inspect_plan(args.data_root, args.inputs)
+    root = inspected["root"]
+    pointer = inspected["pointer"]
+    release = inspected["release"]
+    manifest = inspected["manifest"]
+    manifest_record = inspected["manifestRecord"]
+    database = inspected["database"]
+    baseline_identity = inspected["baselineIdentity"]
+    release_id = inspected["releaseID"]
+    payload = inspected["payload"]
+    candidate = inspected["candidate"]
+    plan = inspected["plan"]
+    work = inspected["work"]
+    adapters = inspected["adapters"]
+    calendar_adapters = inspected["calendarAdapters"]
+    windows = inspected["windows"]
+    calendar_evidence = inspected["calendarEvidence"]
     report = {"stage": "experimental-unified-sqlite", "baselineReleaseID": release_id,
-              "plan": plan, "sqliteWork": work}
+              "plan": plan, "sqliteWork": work,
+              "sqliteOperation": "ARTIFACT_ONLY_CLONE" if plan.get("artifactOnly") else plan["operation"]}
 
     def check_baseline():
         _, pinned = pin_database(release)
@@ -983,7 +1145,8 @@ def execute(args) -> dict:
             raise BuildBlocked("baseline database, manifest or pointer changed")
 
     check_baseline()
-    if all(operation == Operation.REUSE for operation in work.values()):
+    artifact_only = plan.get("artifactOnly") is True
+    if all(operation == Operation.REUSE for operation in work.values()) and not artifact_only:
         return report | {"status": "NOOP", "peak_disk_usage": 0}
     parent = args.output.parent.resolve(strict=True)
     output = parent / args.output.name
@@ -1015,8 +1178,10 @@ def execute(args) -> dict:
                          "calendarEvidence": calendar_evidence, "windows": windows, "work": work,
                          "baselineManifestSHA256": manifest_record["sha256"], "baselineReleaseID": release_id,
                          "releaseManifest": getattr(args, "release_manifest", None),
+                         "artifactOnly": artifact_only,
                          "germanyWindow": windows.get("germany"),
-                         "releaseID": identifier(output.name, "candidate ID"), "databaseVersion": str(uuid.uuid4())})
+                         "releaseID": identifier(output.name, "candidate ID"),
+                         "databaseVersion": str(uuid.uuid4()) if not artifact_only else None})
         command = [sys.executable, "-B", "-m", "scripts.incremental_unified_sqlite", "--worker", str(job)]
         status = run_guarded(command, directory, args.minimum_free_gib,
                              minimum_available_bytes=started_free - budget["additionalBytes"], observe_free=observe, pass_fds=(lease,))
@@ -1040,7 +1205,10 @@ def execute(args) -> dict:
         except BaseException:
             output.rmdir()
             raise
-    return report | {"status": "DETACHED_READY", "disk": budget, "metrics": metrics, "peak_disk_usage": peak}
+    return report | {
+        "status": "ARTIFACT_ONLY_SQLITE_STAGED" if artifact_only else "DETACHED_READY",
+        "disk": budget, "metrics": metrics, "peak_disk_usage": peak,
+    }
 
 
 
