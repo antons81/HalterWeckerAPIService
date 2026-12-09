@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 try:
-    from .austrian_artifacts import resolve_austrian_artifacts
+    from .austrian_artifacts import resolve_austrian_artifact_components, resolve_austrian_artifacts
 except ImportError:
-    from austrian_artifacts import resolve_austrian_artifacts
+    from austrian_artifacts import resolve_austrian_artifact_components, resolve_austrian_artifacts
 
 import argparse
+from contextlib import ExitStack
 import gzip
 import hashlib
 import io
@@ -2589,7 +2590,7 @@ def build_austrian_stop_packages(
 
 
 def build_austrian_stop_packages_from_sources(
-    archives_by_source: dict[str, zipfile.ZipFile],
+    archives_by_source: dict[str, zipfile.ZipFile | list[zipfile.ZipFile]],
     cities: list[dict[str, object]],
     output: Path,
     registry: list[dict[str, object]] | None = None,
@@ -2606,36 +2607,53 @@ def build_austrian_stop_packages_from_sources(
     stops_by_city_id: dict[str, dict[tuple[object, ...], dict[str, object]]] = {
         str(city["id"]): {} for city in austria_cities
     }
-    for source_id, archive in archives_by_source.items():
+    seen_source_stops: dict[str, dict[str, tuple[object, ...]]] = {}
+    for source_id, raw_archives in archives_by_source.items():
         source = source_by_id[source_id]
         priority = int(source.get("linzPriority", 0))
-        for stop in swiss_stops(iter_table(archive, "stops.txt")):
-            stop["id"] = public_stop_id(source, str(stop["id"]))
-            for city in austria_cities:
-                city_id = str(city["id"])
-                if city_id not in source.get("cities", []):
+        archives = raw_archives if isinstance(raw_archives, list) else [raw_archives]
+        source_stop_rows = seen_source_stops.setdefault(source_id, {})
+        for archive in archives:
+            for stop in swiss_stops(iter_table(archive, "stops.txt")):
+                public_id = public_stop_id(source, str(stop["id"]))
+                identity = (
+                    stop.get("name"), stop.get("latitude"), stop.get("longitude"),
+                    stop.get("platformCode"), stop.get("locationType"), stop.get("parentStation"),
+                )
+                previous = source_stop_rows.get(public_id)
+                if previous is not None and previous != identity:
+                    raise ValueError(
+                        f"Austrian annual components conflict for stop_id {public_id!r} in {source_id}"
+                    )
+                if previous is not None:
                     continue
-                if distance_meters(
-                    float(stop["latitude"]), float(stop["longitude"]),
-                    float(city["latitude"]), float(city["longitude"])
-                ) > float(city["radiusMeters"]):
-                    continue
-                key = (
-                    normalized(str(stop["name"])),
-                    round(float(stop["latitude"]) * 20),
-                    round(float(stop["longitude"]) * 20),
-                ) if city_id == "linz" else (str(stop["id"]),)
-                existing = stops_by_city_id[city_id].get(key)
-                if existing is None:
-                    stop["sourceStopIDs"] = [str(stop["id"])]
-                    stop["sourcePriority"] = priority
-                    stops_by_city_id[city_id][key] = stop
-                elif priority < int(existing.get("sourcePriority", 0)):
-                    stop["sourceStopIDs"] = list(existing.get("sourceStopIDs", [])) + [str(stop["id"])]
-                    stop["sourcePriority"] = priority
-                    stops_by_city_id[city_id][key] = stop
-                else:
-                    existing.setdefault("sourceStopIDs", []).append(str(stop["id"]))
+                source_stop_rows[public_id] = identity
+                stop["id"] = public_id
+                for city in austria_cities:
+                    city_id = str(city["id"])
+                    if city_id not in source.get("cities", []):
+                        continue
+                    if distance_meters(
+                        float(stop["latitude"]), float(stop["longitude"]),
+                        float(city["latitude"]), float(city["longitude"])
+                    ) > float(city["radiusMeters"]):
+                        continue
+                    key = (
+                        normalized(str(stop["name"])),
+                        round(float(stop["latitude"] * 20)),
+                        round(float(stop["longitude"] * 20)),
+                    ) if city_id == "linz" else (str(stop["id"]),)
+                    existing = stops_by_city_id[city_id].get(key)
+                    if existing is None:
+                        stop["sourceStopIDs"] = [str(stop["id"])]
+                        stop["sourcePriority"] = priority
+                        stops_by_city_id[city_id][key] = stop
+                    elif priority < int(existing.get("sourcePriority", 0)):
+                        stop["sourceStopIDs"] = list(existing.get("sourceStopIDs", [])) + [str(stop["id"])]
+                        stop["sourcePriority"] = priority
+                        stops_by_city_id[city_id][key] = stop
+                    else:
+                        existing.setdefault("sourceStopIDs", []).append(str(stop["id"]))
 
     packages_directory = output / "stops"
     packages_directory.mkdir(parents=True, exist_ok=True)
@@ -3305,19 +3323,21 @@ def main(argv: list[str] | None = None) -> None:
             cities = load_cities(Path(args.cities))
         austrian_registry = load_austrian_sources(Path(args.austrian_sources))
         if args.austrian_gtfs_dir.strip():
-            archives: dict[str, zipfile.ZipFile] = {}
-            inputs = resolve_austrian_artifacts(
+            archives: dict[str, list[zipfile.ZipFile]] = {}
+            inputs = resolve_austrian_artifact_components(
                 austrian_registry, Path(args.austrian_gtfs_dir),
                 Path(args.austrian_artifacts) if args.austrian_artifacts else None,
             )
-            for source_id, path in inputs.items():
-                archives[source_id] = load_gtfs_archive(str(path))
-            package_entries = timed_stage(
-                "austria", "packages",
-                lambda: build_austrian_stop_packages_from_sources(
-                    archives, cities, output, austrian_registry
-                ),
-            )
+            with ExitStack() as stack:
+                for source_id, paths in inputs.items():
+                    opened = [stack.enter_context(load_gtfs_archive(str(path))) for path in paths]
+                    archives[source_id] = opened[0] if len(opened) == 1 else opened
+                package_entries = timed_stage(
+                    "austria", "packages",
+                    lambda: build_austrian_stop_packages_from_sources(
+                        archives, cities, output, austrian_registry
+                    ),
+                )
         else:
             package_entries = timed_stage(
                 "austria", "packages",

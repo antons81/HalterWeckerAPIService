@@ -167,7 +167,8 @@ class Source:
             for key, value in object_value(payload.get("components", {}), "components").items()
         }
         archive = Archive.parse(payload, composite=bool(components) and not baseline)
-        if components and (len(components) < 2 or archive.http_status is not None):
+        annual_source = payload.get("sourceRole") == "austria"
+        if components and ((len(components) < 2 and not annual_source) or archive.http_status is not None):
             raise ValueError("bundles require at least two components and component-level HTTP evidence")
         if baseline and any(item.status == "unavailable" for item in (archive, *components.values())):
             raise ValueError("active baseline requires verified archive provenance")

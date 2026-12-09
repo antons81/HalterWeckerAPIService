@@ -37,6 +37,16 @@ class ScriptImportModeTests(unittest.TestCase):
 
         self.assert_process_succeeded(process)
 
+    def test_artifact_only_operations_supports_direct_and_module_imports(self) -> None:
+        direct = self.run_python(
+            "-c",
+            f"import sys; sys.path.insert(0, {str(REPOSITORY_ROOT / 'scripts')!r}); import artifact_only_operations",
+        )
+        self.assert_process_succeeded(direct)
+
+        module = self.run_python("-c", "import scripts.artifact_only_operations")
+        self.assert_process_succeeded(module)
+
     def test_external_gtfs_supports_package_import(self) -> None:
         process = self.run_python("-c", "import scripts.external_gtfs")
 

@@ -49,6 +49,9 @@ from scripts.normalized_provider_artifact import (
     fingerprint_gtfs_directory,
     unverified_semantic_fingerprints,
 )
+from scripts.austrian_rollover import (
+    calendar_window_evidence, max_stop_time_day_offset, validate_austrian_component,
+)
 from scripts.kyiv_open_data import (
     KyivOpenDataError, KyivResourceCache, build_kyiv_systems_artifact, copy_validated_kyiv_systems_artifact,
     recurring_schedule_fingerprint, validate_kyiv_systems_artifact,
@@ -141,6 +144,7 @@ def collect_online(args, workspace: Path) -> dict:
         sys.executable, "-B", str(REPO / "scripts/download_austrian_gtfs.py"),
         "--env-file", str(args.mvo_env), "--registry", str(REPO / "config/austrian-sources.json"),
         "--output", str(workspace / "austria"), "--cache-root", str(cache),
+        "--window-start", args.valid_from, "--window-through", args.valid_through,
         "--output-json", str(inputs / "austrian-artifacts.json"),
     ], check=True)
     prepare = [
@@ -473,14 +477,32 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         )
         entries = entry.get("componentSources", [])
         expected = set(config.get("components", []))
+        austrian_inventory_verified = False
+        if config.get("kind") == "austria":
+            component_ids = {
+                item.get("componentID") for item in entries if isinstance(item, dict)
+            }
+            if entries:
+                if (not isinstance(entries, list) or len(component_ids) != len(entries)
+                        or any(not isinstance(item, dict)
+                           or not isinstance(item.get("componentID"), str)
+                           or not item["componentID"].isdigit() or len(item["componentID"]) != 4
+                           or str(item.get("year")) != item["componentID"] for item in entries)):
+                    raise ValueError("annual Austrian component inventory is invalid")
+                expected = component_ids
+                austrian_inventory_verified = True
         if {item.get("componentID") for item in entries} != expected or len(entries) != len(expected):
             raise ValueError("component inventory differs from provider configuration")
         component_semantics_by_id = {}
+        verified_component_paths = []
         for item in entries:
             component_path = semantic_input_path(item.get("path"), root)
             component_checksum, component_size, component_semantics = verify_archive(
                 component_path, item, include_semantic_fingerprints=True,
             )
+            if config.get("kind") == "austria":
+                validate_austrian_component(component_path)
+                verified_component_paths.append(component_path)
             component_semantics = compose_semantic_fingerprints(
                 component_semantics, {}, dependencies,
             )
@@ -506,17 +528,38 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
             )
         else:
             cities, city_matcher = [], matching_external_cities
-        evidence = validate_timetable(
-            path, timezone_name=config.get("timezone", "Europe/Zurich" if key == "swiss" else
-                                           "Europe/Amsterdam" if key == "netherlands" else "Europe/Berlin"),
-            cities=cities,
-            find_cities=city_matcher,
-            agency_id=options.get("agencyID") or "",
-            today=window.start, days=days,
-        )
-        current_semantics = compose_semantic_fingerprints(
-            primary_semantics, component_semantics_by_id, dependencies,
-        )
+        if config.get("kind") == "austria" and austrian_inventory_verified:
+            max_offset = max_stop_time_day_offset(verified_component_paths)
+            service_start = window.start - timedelta(days=max_offset)
+            evidence = calendar_window_evidence(verified_component_paths, window.start, window.end)
+            service_evidence = calendar_window_evidence(verified_component_paths, service_start, window.end)
+            entry["calendarEvidence"] = evidence
+            entry["serviceCalendarEvidence"] = service_evidence
+            current_semantics = compose_semantic_fingerprints(
+                primary_semantics, component_semantics_by_id, dependencies,
+            )
+        elif config.get("kind") == "austria":
+            evidence = None
+            extra_provenance["calendarCoverageStatus"] = "unverified"
+            extra_provenance["calendarCoverageReason"] = (
+                "published Austrian baseline has no independently proven annual components"
+            )
+            current_semantics = unverified_semantic_fingerprints(
+                checksum, dependencies,
+                "published Austrian baseline has no independently proven annual components",
+            )
+        else:
+            evidence = validate_timetable(
+                path, timezone_name=config.get("timezone", "Europe/Zurich" if key == "swiss" else
+                                               "Europe/Amsterdam" if key == "netherlands" else "Europe/Berlin"),
+                cities=cities,
+                find_cities=city_matcher,
+                agency_id=options.get("agencyID") or "",
+                today=window.start, days=days,
+            )
+            current_semantics = compose_semantic_fingerprints(
+                primary_semantics, component_semantics_by_id, dependencies,
+            )
     adapter = adapter_for_source(key, config)
     if adapter is not None and adapter.adapter_id == "rnv-network-overlay":
         dependency_evidence = entry.get("rnvDependencyEvidence")

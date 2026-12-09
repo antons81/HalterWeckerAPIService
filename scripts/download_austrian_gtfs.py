@@ -17,13 +17,23 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from austrian_sources import DEFAULT_REGISTRY, load_austrian_sources
 from gtfs_early_validation import UnusableGTFS, make_validator, validation_enabled
 from gtfs_source_cache import DEFAULT_CACHE_ROOT, ArtifactResult, GTFSArchiveError, GTFSArtifactCache, validate_gtfs_archive
 from artifact_provenance import artifact_provenance, immutable_file_path
+try:
+    from .austrian_rollover import (
+        AustrianCalendarCoverageError, calendar_window_evidence, component_calendar_validity, component_overlaps_window,
+        max_stop_time_day_offset, validate_austrian_component,
+    )
+except ImportError:
+    from austrian_rollover import (
+        AustrianCalendarCoverageError, calendar_window_evidence, component_calendar_validity, component_overlaps_window,
+        max_stop_time_day_offset, validate_austrian_component,
+    )
 from prepare_gtfs_artifacts import gtfs_calendar_horizon, source_calendar_local_date
 
 
@@ -206,8 +216,131 @@ def version_metadata(source: dict[str, object], year: int, version: dict[str, ob
 def download_calendar_valid_source(
     source: dict[str, object], dataset: dict[str, object], token_value: str,
     target_dir: Path, env: dict[str, str], cache: GTFSArtifactCache,
+    window_start: date | None = None, window_through: date | None = None,
 ) -> dict[str, object]:
-    """Choose a date-valid candidate before cache activation or alias publication."""
+    """Resolve every annual feed component needed for the requested database window."""
+    if window_start is None and window_through is None:
+        return download_single_calendar_valid_source(source, dataset, token_value, target_dir, env, cache)
+    if window_start is None or window_through is None:
+        raise ValueError("Austrian rollover verification requires both requested window boundaries")
+    if window_through < window_start:
+        raise ValueError("Austrian database window ends before it begins")
+    versions: dict[int, dict[str, object]] = {}
+    try:
+        versions[int(dataset["year"])] = dataset
+    except (KeyError, TypeError, ValueError):
+        pass
+    for key in ("activeVersions", "latestVersions"):
+        for version in dataset.get(key) or []:
+            if not isinstance(version, dict):
+                continue
+            nested = version.get("dataSetVersion") or {}
+            if isinstance(nested, dict) and nested.get("deleted"):
+                continue
+            try:
+                versions[int(version["year"])] = version
+            except (KeyError, TypeError, ValueError):
+                continue
+    # MVO's annual package can start in December of the preceding calendar year.
+    years = sorted(set(range(window_start.year - 1, window_through.year + 2)) | {
+        year for year in versions if window_start.year - 1 <= year <= window_through.year + 1
+    })
+    components: list[tuple[ArtifactResult, int, dict[str, object], str]] = []
+    unavailable = None
+    for year in years:
+        metadata = version_metadata(source, year, versions.get(year, {}))
+        cache_id = f"{source['id']}-{year}"
+        state = cache.state(cache_id)
+        legacy_state = cache.state(str(source["id"]))
+        legacy_path = cache.root / str(source["id"]) / "current.zip"
+        seed_path = None
+        seed_state = None
+        if (state is None and legacy_path.is_file() and isinstance(legacy_state, dict)
+                and isinstance(legacy_state.get("sourceVersion"), dict)
+                and legacy_state["sourceVersion"].get("year") == year):
+            seed_path, seed_state = legacy_path, legacy_state
+        previous = (state or {}).get("sourceVersion")
+        # A year/filename alone is not a publication fingerprint. Never let it
+        # suppress retrieval of a newer archive at the same yearly endpoint.
+        force_download = not metadata["created"] or previous != metadata
+        url = f"{env['MVO_API_BASE'].rstrip('/')}/data-sets/{source['datasetId']}/{year}/file"
+        try:
+            result = cache.resolve(
+                cache_id, url,
+                headers={"Authorization": f"Bearer {token_value}", "Accept": "application/zip"},
+                source_version=metadata, allow_stale=True, force_download=force_download,
+                seed_path=seed_path, seed_state=seed_state,
+                minimum_size=int(metadata["size"]) if metadata["size"] is not None else None,
+                validator=validate_austrian_component,
+            )
+        except (UnusableGTFS, GTFSArchiveError, zipfile.BadZipFile, ValueError):
+            continue
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code == 404:
+                continue
+            if not mvo_source_unavailable(error):
+                raise
+            unavailable = error
+            continue
+        actual = (result.state or {}).get("sourceVersion") or metadata
+        if int(actual.get("year", -1)) != year:
+            continue
+        source_url = url
+        components.append((result, year, actual, source_url))
+    if not components:
+        if unavailable is not None:
+            raise unavailable
+        raise UnusableGTFS(f"No usable MVO annual component overlaps {window_start}..{window_through} for {source['id']}")
+    components.sort(key=lambda item: item[1])
+    # Include a preceding annual archive when a selected timetable has a trip
+    # whose service date falls before the first published departure date.
+    maximum_offset = max_stop_time_day_offset(item[0].path for item in components)
+    service_window_start = window_start - timedelta(days=maximum_offset)
+    components = [
+        item for item in components
+        if component_overlaps_window(item[0].path, service_window_start, window_through)
+    ]
+    if not components:
+        raise UnusableGTFS(
+            f"No usable MVO annual component overlaps {service_window_start}..{window_through} for {source['id']}"
+        )
+    paths = [item[0].path for item in components]
+    evidence = calendar_window_evidence(paths, window_start, window_through)
+    service_evidence = calendar_window_evidence(paths, service_window_start, window_through)
+    published_components = []
+    for result, year, version, source_url in components:
+        published = publish_source_artifact(
+            source, result, target_dir, year,
+            str(version.get("originalName") or f"{source['id']}-{year}.zip"),
+            gtfs_calendar_horizon(result.path), source_url=source_url,
+            source_version=version,
+        )
+        published["componentID"] = str(year)
+        published["calendarValidity"] = component_calendar_validity(result.path)
+        published_components.append(published)
+    primary = dict(published_components[-1])
+    status = (
+        "preserved-stale" if any(item[0].status == "preserved-stale" for item in components)
+        else "updated" if any(item[0].status == "updated" for item in components)
+        else "unchanged"
+    )
+    primary.update({
+        "status": status,
+        "componentSources": published_components,
+        "componentSchemaVersion": 1,
+        "calendarEvidence": evidence,
+        "serviceCalendarEvidence": service_evidence,
+        "maximumStopTimeDayOffset": maximum_offset,
+        "sourceVersion": primary.get("feedVersion"),
+    })
+    return primary
+
+
+def download_single_calendar_valid_source(
+    source: dict[str, object], dataset: dict[str, object], token_value: str,
+    target_dir: Path, env: dict[str, str], cache: GTFSArtifactCache,
+) -> dict[str, object]:
+    """Retain the legacy single-day selector for older direct callers."""
     today = source_calendar_local_date("Europe/Vienna")
     versions: dict[int, dict[str, object]] = {}
     try:
@@ -225,17 +358,12 @@ def download_calendar_valid_source(
                 versions[int(version["year"])] = version
             except (KeyError, TypeError, ValueError):
                 continue
-    # MVO can omit the still-valid timetable year from both catalog lists.
     years = list(dict.fromkeys([today.year, today.year + 1, today.year - 1, *sorted(versions, reverse=True)]))
-    unavailable = None
     strict = validation_enabled()
-    validator = (timetable_validator(source, days=1)
-                 if strict else lambda path: require_vor_service(path, today))
+    validator = timetable_validator(source, days=1) if strict else lambda path: require_vor_service(path, today)
     for year in years:
         metadata = version_metadata(source, year, versions.get(year, {}))
         previous = (cache.state(str(source["id"])) or {}).get("sourceVersion")
-        # A year/filename alone is not a publication fingerprint. Never let it
-        # suppress retrieval of a newer archive at the same yearly endpoint.
         force_download = not metadata["created"] or previous != metadata
         url = f"{env['MVO_API_BASE'].rstrip('/')}/data-sets/{source['datasetId']}/{year}/file"
         try:
@@ -255,21 +383,20 @@ def download_calendar_valid_source(
                 raise
             if strict:
                 raise
-            unavailable = error
             continue
-        # Fallback can return the previous year's valid archive; preserve its provenance.
         actual = (result.state or {}).get("sourceVersion") or metadata
         if result.status == "preserved-stale" and int(actual["year"]) != year:
             continue
-        if not validation_enabled():
+        if not strict:
             require_vor_service(result.path, today)
-        return publish_source_artifact(source, result, target_dir, int(actual["year"]),
-                                       str(actual["originalName"]), gtfs_calendar_horizon(result.path))
-    if unavailable is not None:
-        raise unavailable
-    if strict:
-        raise UnusableGTFS(f"No available MVO archive for {source['id']} covers {today.isoformat()}")
-    raise NoCurrentVORService(f"No available VOR archive covers {today.isoformat()}")
+        return publish_source_artifact(
+            source, result, target_dir, int(actual["year"]),
+            str(actual["originalName"]), gtfs_calendar_horizon(result.path),
+        )
+    message = f"No available Austrian archive for {source['id']} covers {today.isoformat()}"
+    if source.get("id") == "vor" and not strict:
+        raise NoCurrentVORService(message)
+    raise UnusableGTFS(message)
 
 
 def download_source(
@@ -279,10 +406,16 @@ def download_source(
     target_dir: Path,
     env: dict[str, str],
     cache: GTFSArtifactCache,
+    window_start: date | None = None,
+    window_through: date | None = None,
 ) -> dict[str, object]:
     dataset = next((item for item in catalog if int(item.get("id", -1)) == int(source["datasetId"])), None)
+    if window_start is not None or window_through is not None:
+        return download_calendar_valid_source(
+            source, dataset or {}, token_value, target_dir, env, cache, window_start, window_through,
+        )
     if validation_enabled() or source["id"] == "vor":
-        return download_calendar_valid_source(source, dataset or {}, token_value, target_dir, env, cache)
+        return download_single_calendar_valid_source(source, dataset or {}, token_value, target_dir, env, cache)
     if dataset is None:
         raise RuntimeError(f"MVO dataset {source['datasetId']} is absent from catalog")
     year, version = active_version(dataset)
@@ -324,6 +457,7 @@ def download_source(
 def publish_source_artifact(
     source: dict[str, object], result: ArtifactResult, target_dir: Path,
     year: int, original_name: str, horizon: date | None,
+    *, source_url: str = "", source_version: dict[str, object] | None = None,
 ) -> dict[str, object]:
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{source['id']}-{year}.zip"
@@ -354,14 +488,97 @@ def publish_source_artifact(
         "reason": result.reason,
         "serviceThrough": horizon.isoformat() if horizon is not None else "",
         "downloadedAt": (result.state or {}).get("downloadedAt") or (result.state or {}).get("validatedAt"),
+        "sourceURL": source_url,
+        "feedVersion": source_version or (result.state or {}).get("sourceVersion"),
     }
 
 
 def preserve_cached_sources(
     sources: list[dict[str, object]], cache: GTFSArtifactCache, target_dir: Path,
     failure: BaseException,
+    window_start: date | None = None, window_through: date | None = None,
 ) -> list[dict[str, object]]:
     """Validate every required cached feed before publishing any fallback links."""
+    if window_start is not None or window_through is not None:
+        if window_start is None or window_through is None or window_through < window_start:
+            raise ValueError("Austrian cache fallback requires a valid requested calendar window")
+        prepared_rollover = []
+        errors = []
+        reason = "MVO refresh unavailable: " + (
+            str(failure) if isinstance(failure, UnusableGTFS) else mvo_error_reason(failure)
+        )
+        for source in sources:
+            source_id = str(source["id"])
+            component_entries = []
+            cache_ids = {source_id}
+            cache_ids.update(
+                path.parent.name for path in cache.root.glob(f"{source_id}-????/state.json")
+                if path.parent.name[len(source_id) + 1:].isdigit()
+            )
+            for cache_id in sorted(cache_ids):
+                state = cache.state(cache_id)
+                if not state or state.get("validated") is not True:
+                    continue
+                source_version = state.get("sourceVersion")
+                if not isinstance(source_version, dict) or source_version.get("datasetId") != source["datasetId"]:
+                    continue
+                try:
+                    year = int(source_version["year"])
+                    path = cache.root / cache_id / "current.zip"
+                    digest, size = validate_gtfs_archive(path, validator=validate_austrian_component)
+                    if digest != state.get("sha256") or size != state.get("size"):
+                        raise ValueError("cached archive SHA-256 or size mismatch")
+                    component_offset = max_stop_time_day_offset([path])
+                    if not component_overlaps_window(
+                        path, window_start - timedelta(days=component_offset), window_through,
+                    ):
+                        continue
+                    result = ArtifactResult(cache_id, path, "preserved-stale", reason, state)
+                    component_entries.append((result, year, source_version, component_offset))
+                except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile) as error:
+                    errors.append(f"{source_id}: {error}")
+            if not component_entries:
+                errors.append(f"{source_id}: no valid annual cache covers the requested window")
+                continue
+            component_entries.sort(key=lambda item: int(item[1]))
+            paths = [item[0].path for item in component_entries]
+            try:
+                calendar = calendar_window_evidence(paths, window_start, window_through)
+                max_offset = max_stop_time_day_offset(paths)
+                service_start = window_start - timedelta(days=max_offset)
+                service_calendar = calendar_window_evidence(paths, service_start, window_through)
+            except ValueError as error:
+                errors.append(f"{source_id}: {error}")
+                continue
+            prepared_rollover.append((source, component_entries, calendar, service_calendar, max_offset))
+        if errors:
+            raise RuntimeError(reason + "; required Austrian cache is unusable: " + "; ".join(errors)) from failure
+        published_sources = []
+        for source, component_entries, calendar, service_calendar, max_offset in prepared_rollover:
+            published_components = []
+            for result, year, source_version, component_offset in component_entries:
+                component = publish_source_artifact(
+                    source, result, target_dir, year,
+                    str(source_version.get("originalName") or f"{source['id']}-{year}.zip"),
+                    gtfs_calendar_horizon(result.path),
+                    source_url=f"{os.environ.get('MVO_API_BASE', '').rstrip('/')}/data-sets/{source['datasetId']}/{year}/file",
+                    source_version=source_version,
+                )
+                component["componentID"] = str(year)
+                component["calendarValidity"] = component_calendar_validity(result.path)
+                published_components.append(component)
+            entry = dict(published_components[-1])
+            entry.update({
+                "status": "preserved-stale", "reason": reason,
+                "componentSources": published_components, "componentSchemaVersion": 1,
+                "calendarEvidence": calendar, "serviceCalendarEvidence": service_calendar,
+                "maximumStopTimeDayOffset": max_offset,
+            })
+            published_sources.append(entry)
+            print(f"[GTFSCache] source=austria:{entry['source']} stage=refresh status=WARN "
+                  f"artifact=preserved-stale reason={reason} "
+                  f"serviceThrough={entry.get('serviceThrough', '')}", flush=True)
+        return published_sources
     prepared = []
     errors = []
     reason = "MVO refresh unavailable: " + (
@@ -410,6 +627,7 @@ def preserve_cached_sources(
 
 def refresh_sources(
     sources: list[dict[str, object]], env: dict[str, str], target_dir: Path, cache: GTFSArtifactCache,
+    window_start: date | None = None, window_through: date | None = None,
 ) -> list[dict[str, object]]:
     try:
         catalog_payload = request_json(
@@ -423,25 +641,35 @@ def refresh_sources(
     except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
         if not mvo_source_unavailable(error):
             raise
-        return preserve_cached_sources(sources, cache, target_dir, error)
+        return preserve_cached_sources(sources, cache, target_dir, error, window_start, window_through)
     results = []
     datasets = [item for item in catalog if isinstance(item, dict)]
     for source in sources:
         started = time.monotonic()
         try:
             try:
-                result = download_source(source, datasets, access_token, target_dir, env, cache)
+                result = download_source(
+                    source, datasets, access_token, target_dir, env, cache,
+                    window_start, window_through,
+                )
             except urllib.error.HTTPError as error:
                 if error.code != 401:
                     raise
                 print(f"[GTFSCache] source=austria:{source['id']} stage=authorization status=retry", flush=True)
                 access_token = token(env)
-                result = download_source(source, datasets, access_token, target_dir, env, cache)
-        except (urllib.error.URLError, TimeoutError, ConnectionError, UnusableGTFS) as error:
+                result = download_source(
+                    source, datasets, access_token, target_dir, env, cache,
+                    window_start, window_through,
+                )
+        except (urllib.error.URLError, TimeoutError, ConnectionError, UnusableGTFS,
+                AustrianCalendarCoverageError) as error:
             unauthorized = isinstance(error, urllib.error.HTTPError) and error.code == 401
-            if not (unauthorized or isinstance(error, UnusableGTFS) or mvo_source_unavailable(error)):
+            if not (unauthorized or isinstance(error, (UnusableGTFS, AustrianCalendarCoverageError))
+                    or mvo_source_unavailable(error)):
                 raise
-            result = preserve_cached_sources([source], cache, target_dir, error)[0]
+            result = preserve_cached_sources(
+                [source], cache, target_dir, error, window_start, window_through,
+            )[0]
         results.append(result)
         status = "WARN" if result["status"] == "preserved-stale" else result["status"]
         print(f"[GTFSCache] source=austria:{source['id']} stage=artifact status={status} "
@@ -457,6 +685,9 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("/srv/haltewecker/data/austria"))
     parser.add_argument("--cache-root", type=Path, default=Path(os.environ.get("GTFS_CACHE_ROOT", str(DEFAULT_CACHE_ROOT))))
     parser.add_argument("--output-json", type=Path, default=None)
+    parser.add_argument("--window-start", type=date.fromisoformat, default=None)
+    parser.add_argument("--window-through", type=date.fromisoformat, default=None)
+    parser.add_argument("--window-days", type=int, default=15)
     args = parser.parse_args()
     env = read_env(args.env_file)
     required = ("MVO_USERNAME", "MVO_PASSWORD", "MVO_TOKEN_URL", "MVO_API_BASE")
@@ -465,7 +696,17 @@ def main() -> None:
         raise RuntimeError(f"Missing MVO configuration: {', '.join(missing)}")
     configure_mvo_https()
     cache = GTFSArtifactCache(args.cache_root / "austria")
-    results = refresh_sources(load_austrian_sources(args.registry), env, args.output, cache)
+    if args.window_days < 1:
+        raise ValueError("Austrian requested window must include at least one day")
+    window_start = args.window_start or source_calendar_local_date("Europe/Vienna")
+    window_through = args.window_through or window_start + timedelta(days=args.window_days - 1)
+    if args.window_through is not None and args.window_start is None:
+        raise ValueError("--window-through requires --window-start")
+    if args.window_start is not None and args.window_through is None:
+        window_through = window_start + timedelta(days=args.window_days - 1)
+    results = refresh_sources(
+        load_austrian_sources(args.registry), env, args.output, cache, window_start, window_through,
+    )
     payload = {"sources": results}
     destinations = {args.output / "artifacts.json"}
     if args.output_json is not None:

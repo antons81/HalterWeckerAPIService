@@ -254,7 +254,12 @@ IMPORT_ARGS=(
   --stop-data "$STOP_DATA_PATH"
   --next "$NEXT_DATABASE_PATH"
   --external-sources "$REPO/config/external-gtfs-sources.json"
+  --days "${HALTEWECKER_STATIC_WINDOW_DAYS:-15}"
 )
+if [[ -n "${HALTEWECKER_AUSTRIAN_WINDOW_START:-}" && -n "${HALTEWECKER_AUSTRIAN_WINDOW_THROUGH:-}" ]]; then
+  IMPORT_ARGS+=(--austrian-window-start "$HALTEWECKER_AUSTRIAN_WINDOW_START"
+                --austrian-window-through "$HALTEWECKER_AUSTRIAN_WINDOW_THROUGH")
+fi
 if [[ -n "${STATIC_FALLBACK_SHARD_PROVIDER_IDS:-}" ]]; then
   IMPORT_ARGS+=(--shard-provider-ids "$STATIC_FALLBACK_SHARD_PROVIDER_IDS")
 fi

@@ -1330,6 +1330,8 @@ assert callable(validate_validation_receipt)
   *download_austrian_gtfs.py)
     while [ "$#" -gt 0 ]; do
       case "$1" in
+        --window-start|--window-through)
+          printf '%s=%s\n' "${1#--window-}" "$2" >> "$AUSTRIAN_WINDOW_ARGS_LOG"; shift 2 ;;
         --output-json) cp "$AUSTRIAN_MANIFEST_FIXTURE" "$2"; shift 2 ;;
         --output) mkdir -p "$2"; cp "$AUSTRIAN_MANIFEST_FIXTURE" "$2/artifacts.json"; shift 2 ;;
         *) shift ;;
@@ -1341,20 +1343,33 @@ assert callable(validate_validation_receipt)
         static_mock = self.bin_directory / "static-departures-pipeline"
         static_mock.write_text(static_mock.read_text().replace(
             'set -euo pipefail\n',
-            'set -euo pipefail\nprintf "%s\\n" "${AUSTRIAN_GTFS_ARTIFACTS_JSON:-}" >> "$AUSTRIAN_STATIC_LOG"\n', 1))
+            'set -euo pipefail\nprintf "%s\\n" "${AUSTRIAN_GTFS_ARTIFACTS_JSON:-}" >> "$AUSTRIAN_STATIC_LOG"\n'
+            'printf "window-start=%s\\nwindow-through=%s\\n" '
+            '"${HALTEWECKER_AUSTRIAN_WINDOW_START:-}" "${HALTEWECKER_AUSTRIAN_WINDOW_THROUGH:-}" '
+            '>> "$AUSTRIAN_STATIC_LOG"\n', 1))
         env_file = self.root / "custom-mvo.env"
         env_file.write_text("")
         austria = self.root / "austrian-inputs"
         result = self.run_pipeline(
             MVO_ENV_FILE=str(env_file), AUSTRIAN_DATA_ROOT=str(austria), AUSTRIAN_GTFS_URL="",
-            AUSTRIAN_MANIFEST_FIXTURE=str(fixture), AUSTRIAN_STATIC_LOG=str(self.root / "austrian-static.log"))
+            AUSTRIAN_MANIFEST_FIXTURE=str(fixture), AUSTRIAN_STATIC_LOG=str(self.root / "austrian-static.log"),
+            AUSTRIAN_WINDOW_ARGS_LOG=str(self.root / "austrian-window-args.log"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         import shlex
         arguments = shlex.split((self.root / "build-args.log").read_text())
         expected = Path(arguments[arguments.index("--output") + 1]).parent / "austrian-artifacts.json"
         self.assertEqual(arguments[arguments.index("--austrian-artifacts") + 1], str(expected))
         self.assertTrue(expected.is_file())
-        self.assertIn(str(expected), (self.root / "austrian-static.log").read_text().splitlines())
+        static_lines = (self.root / "austrian-static.log").read_text().splitlines()
+        self.assertIn(str(expected), static_lines)
+        download_window = dict(line.split("=", 1) for line in (self.root / "austrian-window-args.log").read_text().splitlines())
+        self.assertEqual(download_window["start"], static_lines[1].removeprefix("window-start="))
+        self.assertEqual(download_window["through"], static_lines[2].removeprefix("window-through="))
+        from datetime import date
+        self.assertEqual(
+            (date.fromisoformat(download_window["through"]) - date.fromisoformat(download_window["start"])).days,
+            14,
+        )
         self.assertFalse((austria / ".env").exists())
 
     def test_incremental_prebuild_reports_missing_austrian_sources_before_build(self) -> None:

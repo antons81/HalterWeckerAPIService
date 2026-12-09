@@ -572,6 +572,19 @@ def _validate_artifact_manifest(
                 raise ResumeError("Austrian provenance entry has no source")
             try:
                 validate_artifact_entry(source_id, entry, base_dir=release_dir)
+                components = entry.get("componentSources", [])
+                if components:
+                    if not isinstance(components, list):
+                        raise ValueError(f"Austrian component provenance is invalid for {source_id}")
+                    component_ids = set()
+                    for component in components:
+                        if not isinstance(component, Mapping):
+                            raise ValueError(f"Austrian component provenance is invalid for {source_id}")
+                        component_id = component.get("componentID")
+                        if not isinstance(component_id, str) or not component_id or component_id in component_ids:
+                            raise ValueError(f"Austrian component identity is invalid for {source_id}")
+                        component_ids.add(component_id)
+                        validate_artifact_entry(f"{source_id}-{component_id}", component, base_dir=release_dir)
             except (OSError, ValueError) as error:
                 raise ResumeError(str(error)) from error
 

@@ -297,6 +297,15 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
         raw_components = observed.get("componentSources", [])
         expected_components = set(config.get("components", []))
         component_ids = {item.get("componentID") for item in raw_components if isinstance(item, dict)}
+        if config.get("kind") == "austria":
+            valid_annual_inventory = (
+                isinstance(raw_components, list) and bool(raw_components)
+                and len(component_ids) == len(raw_components)
+                and all(isinstance(item, dict) and isinstance(item.get("componentID"), str)
+                        and item["componentID"].isdigit() and len(item["componentID"]) == 4
+                        and str(item.get("year")) == item["componentID"] for item in raw_components)
+            )
+            expected_components = component_ids if valid_annual_inventory else set()
         if component_ids != expected_components or len(raw_components) != len(expected_components):
             if expected_components or raw_components:
                 return unverified_semantic_fingerprints(

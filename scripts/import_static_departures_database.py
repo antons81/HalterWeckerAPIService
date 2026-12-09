@@ -4,21 +4,24 @@
 from __future__ import annotations
 
 try:
-    from .austrian_artifacts import resolve_austrian_artifacts
+    from .austrian_artifacts import resolve_austrian_artifact_components, resolve_austrian_artifacts
+    from .austrian_rollover import build_window_scoped_archive
 except ImportError:
-    from austrian_artifacts import resolve_austrian_artifacts
+    from austrian_artifacts import resolve_austrian_artifact_components, resolve_austrian_artifacts
+    from austrian_rollover import build_window_scoped_archive
 
 import argparse
 import json
 import os
 import sqlite3
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import nullcontext
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 
@@ -789,27 +792,73 @@ def import_austrian_gtfs(
     gtfs_dir: Path,
     registry_path: Path,
     artifacts_manifest: Path | None = None,
+    window_start: date | None = None,
+    window_through: date | None = None,
+    workspace: Path | None = None,
 ) -> set[str]:
     registry = load_austrian_sources(registry_path)
-    inputs = resolve_austrian_artifacts(registry, gtfs_dir, artifacts_manifest)
+    inputs = resolve_austrian_artifact_components(registry, gtfs_dir, artifacts_manifest)
+    if (window_start is None) != (window_through is None):
+        raise ValueError("Austrian import requires both window_start and window_through")
+    if window_start is not None and window_through < window_start:
+        raise ValueError("Austrian import window ends before it begins")
     expected_city_ids = configured_austrian_static_city_ids(cities_path)
     imported_city_ids: set[str] = set()
+    service_window_start = window_start
     for source in registry:
         source_id = str(source["id"])
-        with load_gtfs_archive(str(inputs[source_id])) as archive:
-            stop_prefix = "" if source.get("preserveStopIDs", False) else str(source["identifierPrefix"])
-            timed_stage(
-                f"austria:{source_id}",
-                "populate_gtfs",
-                lambda: populate_gtfs(
-                    connection,
-                    archive,
-                    identifier_prefix=str(source["identifierPrefix"]),
-                    stop_id_prefix=stop_prefix,
-                    provider_id=source_id,
-                ),
-            )
+        component_paths = inputs[source_id]
+        if window_start is None:
+            if len(component_paths) != 1:
+                raise ValueError(
+                    f"Austrian source {source_id} has annual components but no explicit database window"
+                )
+            with load_gtfs_archive(str(component_paths[0])) as archive:
+                stop_prefix = "" if source.get("preserveStopIDs", False) else str(source["identifierPrefix"])
+                timed_stage(
+                    f"austria:{source_id}", "populate_gtfs",
+                    lambda: populate_gtfs(
+                        connection, archive,
+                        identifier_prefix=str(source["identifierPrefix"]),
+                        stop_id_prefix=stop_prefix, provider_id=source_id,
+                    ),
+                )
+        else:
+            import_root = workspace or gtfs_dir
+            import_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=f".austrian-import-{source_id}-", dir=import_root) as temporary:
+                filtered = Path(temporary) / f"{source_id}-window.zip"
+                evidence = timed_stage(
+                    f"austria:{source_id}", "window-scope",
+                    lambda: build_window_scoped_archive(
+                        component_paths, filtered, window_start, window_through,
+                    ),
+                )
+                component_start = date.fromisoformat(str(evidence["serviceWindowStart"]))
+                service_window_start = min(service_window_start, component_start)
+                with load_gtfs_archive(str(filtered)) as archive:
+                    stop_prefix = "" if source.get("preserveStopIDs", False) else str(source["identifierPrefix"])
+                    timed_stage(
+                        f"austria:{source_id}", "populate_gtfs",
+                        lambda: populate_gtfs(
+                            connection, archive,
+                            identifier_prefix=str(source["identifierPrefix"]),
+                            stop_id_prefix=stop_prefix, provider_id=source_id,
+                        ),
+                    )
         imported_city_ids.update(str(city) for city in source["cities"])
+    if window_start is not None and service_window_start is not None and service_window_start < window_start:
+        overnight_dates = [
+            service_window_start + timedelta(days=offset)
+            for offset in range((window_start - service_window_start).days)
+        ]
+        timed_stage(
+            "austria", "overnight-active-services",
+            lambda: populate_active_services(
+                connection, overnight_dates,
+                provider_ids={str(source["id"]) for source in registry}, commit=False,
+            ),
+        )
     if imported_city_ids != expected_city_ids:
         raise ValueError(
             "Austrian registry/city configuration mismatch: "
@@ -1206,6 +1255,8 @@ def main() -> None:
     parser.add_argument("--next", default="", help="Fresh database output path (required unless --add-external).")
     parser.add_argument("--release-id", default="", help="Release identity stored in database metadata.")
     parser.add_argument("--days", type=int, default=15)
+    parser.add_argument("--austrian-window-start", default="")
+    parser.add_argument("--austrian-window-through", default="")
     parser.add_argument("--cities", default=str(REPOSITORY_ROOT / "config" / "cities.json"))
     parser.add_argument("--swiss-cities", default=str(REPOSITORY_ROOT / "config" / "swiss-cities.json"))
     parser.add_argument("--city-id-aliases", default=str(REPOSITORY_ROOT / "config" / "city-id-aliases.json"))
@@ -1232,7 +1283,21 @@ def main() -> None:
         next_path.parent.mkdir(parents=True, exist_ok=True)
         next_path.unlink(missing_ok=True)
     stop_data_release_id, stop_data_manifest_version = stop_data_metadata(Path(args.stop_data))
-    dates = service_window(DEFAULT_TIMEZONE, args.days)
+    has_austrian_window = bool(args.austrian_window_start or args.austrian_window_through)
+    if has_austrian_window and not (args.austrian_window_start and args.austrian_window_through):
+        raise ValueError("Both explicit Austrian window boundaries are required")
+    if has_austrian_window:
+        austrian_window_start = date.fromisoformat(args.austrian_window_start)
+        austrian_window_through = date.fromisoformat(args.austrian_window_through)
+        requested_days = (austrian_window_through - austrian_window_start).days + 1
+        if requested_days != args.days:
+            raise ValueError("Explicit Austrian window length does not match --days")
+        dates = [austrian_window_start + timedelta(days=offset) for offset in range(requested_days)]
+    else:
+        dates = service_window(DEFAULT_TIMEZONE, args.days)
+        austrian_window_start, austrian_window_through = dates[0], dates[-1]
+    if austrian_window_through < austrian_window_start:
+        raise ValueError("Austrian database window ends before it begins")
 
     if args.add_external:
         if not url_by_provider:
@@ -1296,6 +1361,9 @@ def main() -> None:
                     Path(args.austrian_gtfs_dir),
                     Path(args.austrian_sources),
                     Path(args.austrian_artifacts) if args.austrian_artifacts else None,
+                    austrian_window_start,
+                    austrian_window_through,
+                    next_path.parent,
                 )
             elif args.austrian_gtfs:
                 with load_gtfs_archive(args.austrian_gtfs) as austrian_archive:

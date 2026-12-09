@@ -1790,6 +1790,25 @@ forecast_provider_disk() {
 
 run_build_stage() {
   diagnostics_set_stage "early-gtfs-validation"
+  local austrian_window_days="${HALTEWECKER_STATIC_WINDOW_DAYS:-15}"
+  if ! [[ "$austrian_window_days" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[StopData] ERROR: invalid static departures window length" >&2
+    return 1
+  fi
+  local austrian_window
+  austrian_window="$(python3 - "$austrian_window_days" <<'PY'
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import sys
+
+start = datetime.now(ZoneInfo("Europe/Vienna")).date()
+through = start + timedelta(days=int(sys.argv[1]) - 1)
+print(start.isoformat(), through.isoformat())
+PY
+)" || return 1
+  read -r HALTEWECKER_AUSTRIAN_WINDOW_START HALTEWECKER_AUSTRIAN_WINDOW_THROUGH <<< "$austrian_window"
+  export HALTEWECKER_STATIC_WINDOW_DAYS="$austrian_window_days"
+  export HALTEWECKER_AUSTRIAN_WINDOW_START HALTEWECKER_AUSTRIAN_WINDOW_THROUGH
   export HALTEWECKER_GTFS_EARLY_VALIDATION=1
   export HALTEWECKER_GTFS_VALIDATION_STARTED="$(date +%s)"
   export HALTEWECKER_GTFS_VALIDATION_WORKSPACE="$RELEASE_DIR"
@@ -1808,6 +1827,8 @@ if [[ -f "$MVO_ENV_FILE" ]]; then
     --registry "$REPO/config/austrian-sources.json" \
     --env-file "$MVO_ENV_FILE" \
     --output "$AUSTRIAN_DATA_ROOT" \
+    --window-start "$HALTEWECKER_AUSTRIAN_WINDOW_START" \
+    --window-through "$HALTEWECKER_AUSTRIAN_WINDOW_THROUGH" \
     --output-json "$RELEASE_DIR/austrian-artifacts.json"
 elif [[ ( "$INCREMENTAL_PRODUCTION" == "1" || "$INCREMENTAL_NO_ACTIVATE" == "1" ) && -z "${AUSTRIAN_GTFS_URL:-}" ]]; then
   echo "[StopData] ERROR: Austria feeds were not refreshed: MVO credentials are missing at $MVO_ENV_FILE and AUSTRIAN_GTFS_URL is unset; required sources=vor,steiermark,salzburg,kaernten,ooevv,tirol,vorarlberg,linz-ag" >&2
