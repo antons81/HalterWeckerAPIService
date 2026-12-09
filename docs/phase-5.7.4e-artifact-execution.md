@@ -100,9 +100,10 @@ active run. No production-sized copy was made.
 - WMATA Bus/Rail production archive evidence and post-switch production
   release status are deferred; this phase does not infer them from local
   configuration.
-- Production staging, activation, and Phase 5.7.5 remain gated on paired full
-  regression results, current post-cleanup resource measurements, and the
-  missing provider-specific production evidence.
+- Paired full regression completed with no changed failure IDs or messages.
+  Local Phase 5.7.5 development is GO. Production incremental staging and
+  activation remain NO-GO until post-cleanup disk measurements and the missing
+  WMATA/provider production evidence are available.
 
 ## Validation
 
@@ -133,6 +134,12 @@ read-only checkout, and loopback access for all three revisions:
 JUnit failure IDs and messages were identical in all three runs: **zero new,
 removed, or changed failures**. `bash -n` on both pipeline wrapper scripts
 and `git diff --check` passed.
+
+After the paired run, the end-to-end assembly fixture was strengthened to use
+the real SQLite Backup API staging path. All six modified unittest modules
+were rerun with the standard-library runner: **97 tests passed**. The current
+system Python lacks pytest, so that final focused rerun used unittest; the
+paired pytest comparison itself had already run in isolated environments.
 
 All three full-suite JUnit directories were temporary Git-backed checkouts and
 were removed automatically at process completion. RouteRecall was only read.
