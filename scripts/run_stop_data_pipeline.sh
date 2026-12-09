@@ -6,21 +6,21 @@ if [[ "${1:-}" == "--plan-incremental" ]]; then
   shift
   planner_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
   exec python3 -B "$planner_dir/incremental_build_planner.py" --dry-run \
-    --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" "$@"
+    --minimum-free-gib "${HALTEWECKER_INCREMENTAL_MIN_FREE_GIB:-25}" "$@"
 fi
 
 if [[ "${1:-}" == "--reuse-artifacts" ]]; then
   shift
   cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
   exec python3 -B -m scripts.incremental_artifacts \
-    --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" "$@"
+    --minimum-free-gib "${HALTEWECKER_INCREMENTAL_MIN_FREE_GIB:-25}" "$@"
 fi
 
 if [[ "${1:-}" == "--stage-unified-sqlite" ]]; then
   shift
   cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
   exec python3 -B -m scripts.incremental_unified_sqlite \
-    --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" "$@"
+    --minimum-free-gib "${HALTEWECKER_INCREMENTAL_MIN_FREE_GIB:-25}" "$@"
 fi
 
 RUN_MODE="normal"

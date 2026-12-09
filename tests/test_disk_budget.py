@@ -5,11 +5,17 @@ Created by Anton on 2026-10-10.
 
 import signal
 import subprocess
+import os
+import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from scripts.disk_budget import GIB, background_command, run_guarded, terminate_build
+from scripts.disk_budget import (
+    GIB, MAX_INCREMENTAL_ADDITIONAL_BYTES, background_command, effective_budget_bytes,
+    operation_context, run_guarded, terminate_build, _lock_paths, OperationLockUnavailable,
+)
 
 
 class DiskBudgetTests(unittest.TestCase):
@@ -23,7 +29,7 @@ class DiskBudgetTests(unittest.TestCase):
         return result, process, start, kill
 
     def test_success_has_its_own_process_group(self):
-        result, _process, start, kill = self.run_fixture([30 * GIB, 29 * GIB])
+        result, _process, start, kill = self.run_fixture([40 * GIB, 39 * GIB])
         self.assertEqual(result, 0)
         start.assert_called_once_with(background_command(["build"]), start_new_session=True)
         kill.assert_not_called()
@@ -143,3 +149,98 @@ class BackgroundBuildPriorityTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ionice"):
                 run_guarded(["build"], Path("/tmp"))
         start.assert_not_called()
+
+
+class UnifiedOperationBudgetTests(unittest.TestCase):
+    def test_effective_budget_uses_available_bytes_and_25_gib_reserve(self):
+        self.assertEqual(effective_budget_bytes(100 * GIB), 70 * GIB)
+        self.assertEqual(effective_budget_bytes(90 * GIB), 65 * GIB)
+        self.assertEqual(effective_budget_bytes(24 * GIB), 0)
+        self.assertEqual(MAX_INCREMENTAL_ADDITIONAL_BYTES, 70 * GIB)
+
+    def test_runtime_threshold_is_reflected_in_the_usable_budget(self):
+        from scripts.disk_budget import DiskBudgetExceeded, OperationBudget
+
+        budget = OperationBudget(
+            root=Path("/"),
+            initial_available_bytes=95 * GIB,
+            filesystem_device=0,
+        )
+        self.assertEqual(budget.effective_budget, 70 * GIB)
+        self.assertEqual(budget.runtime_stop_threshold, 30 * GIB)
+        self.assertEqual(budget.runtime_additional_budget, 65 * GIB)
+        budget.observe(30 * GIB)
+        with self.assertRaises(DiskBudgetExceeded):
+            budget.observe(29 * GIB)
+
+    def test_nested_context_reuses_one_lock_and_one_budget(self):
+        with TemporaryDirectory(prefix="haltewecker-budget-lock-") as temporary:
+            root = Path(temporary)
+            lock_root = root / "locks"
+            lock_paths = [lock_root / f"lock-{index}" for index in range(3)]
+            env_value = os.pathsep.join(map(str, lock_paths))
+            with patch.dict(os.environ, {"HALTEWECKER_INCREMENTAL_LOCK_PATHS": env_value}):
+                with operation_context(root) as outer:
+                    with operation_context(root) as nested:
+                        self.assertIs(outer, nested)
+                        self.assertEqual(nested.initial_available_bytes, outer.initial_available_bytes)
+                    code = (
+                        "import sys\n"
+                        "from pathlib import Path\n"
+                        "from scripts.disk_budget import operation_context, OperationLockUnavailable\n"
+                        "try:\n"
+                        "    with operation_context(Path(sys.argv[1])): pass\n"
+                        "except OperationLockUnavailable:\n"
+                        "    print('busy')\n"
+                    )
+                    child = subprocess.run(
+                        [sys.executable, "-B", "-c", code, str(root)],
+                        capture_output=True, text=True, env=os.environ.copy(), check=True,
+                    )
+                    self.assertIn("busy", child.stdout)
+
+    def test_test_lock_override_cannot_replace_production_lock_set(self):
+        configured = os.pathsep.join(("/tmp/lock-a", "/tmp/lock-b", "/tmp/lock-c"))
+        with patch.dict(os.environ, {"HALTEWECKER_INCREMENTAL_LOCK_PATHS": configured}):
+            with self.assertRaises(OperationLockUnavailable):
+                _lock_paths(Path("/srv/haltewecker/data"))
+
+    def test_preexisting_stage_inputs_share_the_same_70_gib_cap(self):
+        with TemporaryDirectory(prefix="haltewecker-budget-input-") as temporary:
+            root = Path(temporary)
+            path = root / "prior-stage.bin"
+            path.write_bytes(b"x" * 4096)
+            linked = root / "prior-stage-link.bin"
+            os.link(path, linked)
+            allocated = path.stat().st_blocks * 512
+            with patch("scripts.disk_budget.free_bytes", return_value=80 * GIB):
+                from scripts.disk_budget import OperationBudget
+
+                context = OperationBudget(
+                    root=root,
+                    initial_available_bytes=80 * GIB,
+                    filesystem_device=root.stat().st_dev,
+                    minimum_observed_available_bytes=80 * GIB,
+                )
+                accounted = context.account_paths((path, linked))
+            self.assertEqual(accounted, allocated)
+            self.assertEqual(context.preexisting_allocated_bytes, allocated)
+            self.assertEqual(context.peak_additional_bytes, allocated)
+            self.assertEqual(context.available_at_operation_entry_bytes, 80 * GIB)
+            self.assertEqual(context.initial_available_bytes, 80 * GIB + allocated)
+
+    def test_runtime_session_stops_owned_worker_before_crossing_reserve_or_cap(self):
+        with TemporaryDirectory(prefix="haltewecker-budget-guard-") as temporary:
+            root = Path(temporary)
+            lock_root = root / "locks"
+            env_value = os.pathsep.join(str(lock_root / f"lock-{index}") for index in range(3))
+            process = Mock(pid=54321)
+            process.poll.return_value = -signal.SIGTERM
+            with patch.dict(os.environ, {"HALTEWECKER_INCREMENTAL_LOCK_PATHS": env_value}), \
+                 patch("scripts.disk_budget.free_bytes", side_effect=[100 * GIB, 100 * GIB, 29 * GIB]), \
+                 patch("scripts.disk_budget.subprocess.Popen", return_value=process), \
+                 patch("scripts.disk_budget.os.killpg") as kill:
+                with operation_context(root):
+                    status = run_guarded(["worker"], root, interval=0)
+            self.assertEqual(status, 75)
+            kill.assert_called_once_with(process.pid, signal.SIGTERM)

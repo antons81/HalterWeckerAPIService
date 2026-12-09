@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import Enum
@@ -28,9 +29,17 @@ else:
     )
 
 if __package__:
-    from .disk_budget import GIB, MINIMUM_FREE_GIB, disposable_staging_peak_bytes, free_bytes, guard_threshold_bytes
+    from .disk_budget import (
+        GIB, MAX_INCREMENTAL_ADDITIONAL_BYTES, MINIMUM_FREE_GIB,
+        disposable_staging_peak_bytes, effective_budget_bytes, free_bytes,
+        guard_threshold_bytes, operation_context,
+    )
 else:
-    from disk_budget import GIB, MINIMUM_FREE_GIB, disposable_staging_peak_bytes, free_bytes, guard_threshold_bytes
+    from disk_budget import (
+        GIB, MAX_INCREMENTAL_ADDITIONAL_BYTES, MINIMUM_FREE_GIB,
+        disposable_staging_peak_bytes, effective_budget_bytes, free_bytes,
+        guard_threshold_bytes, operation_context,
+    )
 
 
 PLAN_SCHEMA = 1
@@ -1305,11 +1314,27 @@ def disk_plan(plan: dict, estimates: dict, active_database: int, available: int,
     additional = disposable_staging_peak_bytes(
         database=staging, retained_artifacts=artifacts, preparation=preparation, staging_workspace=workspace,
     )
+    reserve = minimum_gib * GIB
+    effective = effective_budget_bytes(available, minimum_gib) if needs_build else 0
+    runtime_budget = max(0, min(MAX_INCREMENTAL_ADDITIONAL_BYTES, available - threshold)) if needs_build else 0
     required = (additional + threshold) if needs_build else 0
     if needs_build and staging == 0 and "candidateDatabaseBytes" not in missing:
         raise ValueError("a writing plan needs a nonzero candidate database estimate")
+    if not needs_build:
+        status = "PASS"
+    elif missing:
+        status = "UNKNOWN"
+    elif (
+        available < reserve
+        or additional > MAX_INCREMENTAL_ADDITIONAL_BYTES
+        or additional > effective
+        or additional > runtime_budget
+    ):
+        status = "INSUFFICIENT"
+    else:
+        status = "PASS"
     return {
-        "status": "UNKNOWN" if missing else "PASS" if available >= required else "INSUFFICIENT",
+        "status": status,
         "missingEstimates": missing,
         "activeDatabaseBytes": active_database,
         "rollbackAdditionalBytes": 0,
@@ -1320,6 +1345,9 @@ def disk_plan(plan: dict, estimates: dict, active_database: int, available: int,
         "beforeCloneWorkspaceBytes": preparation,
         "workspaceBytes": workspace,
         "additionalBytes": additional,
+        "maximumAdditionalBytes": MAX_INCREMENTAL_ADDITIONAL_BYTES,
+        "effectiveAdditionalBudgetBytes": effective,
+        "runtimeGuardAdditionalBudgetBytes": runtime_budget,
         "availableBytes": available,
         "guardReserveBytes": minimum_gib * GIB,
         "guardThresholdBytes": threshold,
@@ -1327,7 +1355,7 @@ def disk_plan(plan: dict, estimates: dict, active_database: int, available: int,
     }
 
 
-def main() -> int:
+def _main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", required=True)
     parser.add_argument("--data-root", type=Path, required=True)
@@ -1398,6 +1426,21 @@ def main() -> int:
         return 0 if ready else 75
     except (OSError, ValueError) as error:
         parser.exit(2, f"incremental build planner: {error}\n")
+
+
+def main() -> int:
+    preview = argparse.ArgumentParser(add_help=False)
+    preview.add_argument("--data-root", type=Path)
+    preview.add_argument("--minimum-free-gib", type=int, default=MINIMUM_FREE_GIB)
+    selected, _unknown = preview.parse_known_args()
+    if selected.data_root is None:
+        return _main()
+    try:
+        with operation_context(selected.data_root, selected.minimum_free_gib):
+            return _main()
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"incremental build planner: {error}", file=sys.stderr)
+        return 75
 
 
 if __name__ == "__main__":

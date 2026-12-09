@@ -7,19 +7,40 @@ Created by Anton on 2026-10-10.
 from __future__ import annotations
 
 import argparse
+import contextvars
+import fcntl
+import json
 import os
 import signal
 import shutil
+import stat
 import sys
 import subprocess
 import time
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 GIB = 1024 ** 3
-MINIMUM_FREE_GIB = 20
+MINIMUM_FREE_GIB = 25
+MINIMUM_GUARD_GIB = 20
+MAX_INCREMENTAL_ADDITIONAL_BYTES = 70 * GIB
+WRITE_SAFETY_BUFFER_GIB = 5
+DEFAULT_OPERATION_LOCKS = (
+    ("STOP_DATA_LOCK", "/run/lock/haltewecker-stop-data.lock"),
+    ("STATIC_DEPARTURES_LOCK", "/run/lock/haltewecker-static-departures.lock"),
+    ("HALTEWECKER_VBB_REFRESH_LOCK", "/run/lock/haltewecker-vbb-refresh.lock"),
+)
+
+
+class DiskBudgetExceeded(RuntimeError):
+    """The active incremental operation reached its shared disk budget."""
+
+
+class OperationLockUnavailable(RuntimeError):
+    """Another full, cleanup, or incremental operation owns a shared lock."""
 
 
 def free_bytes(root: Path) -> int:
@@ -55,10 +76,253 @@ def background_command(command: list[str]) -> list[str]:
 
 
 def guard_threshold_bytes(minimum_gib: int) -> int:
-    if minimum_gib < MINIMUM_FREE_GIB:
+    if minimum_gib < MINIMUM_GUARD_GIB:
         raise ValueError("disk reserve cannot be lower than 20 GiB")
     # A buffer leaves room for buffered writes and process termination.
-    return (minimum_gib + 5) * GIB
+    return (minimum_gib + WRITE_SAFETY_BUFFER_GIB) * GIB
+
+
+def effective_budget_bytes(available_bytes: int, minimum_gib: int = MINIMUM_FREE_GIB) -> int:
+    if available_bytes < 0:
+        raise ValueError("available disk bytes cannot be negative")
+    if minimum_gib < MINIMUM_FREE_GIB:
+        raise ValueError("disk reserve cannot be lower than 25 GiB")
+    return max(0, min(MAX_INCREMENTAL_ADDITIONAL_BYTES, available_bytes - minimum_gib * GIB))
+
+
+def manifest_input_paths(payload: dict, base: Path) -> tuple[Path, ...]:
+    paths = []
+    sources = payload.get("sources")
+    if not isinstance(sources, dict):
+        return ()
+    for source in sources.values():
+        if not isinstance(source, dict):
+            continue
+        entries = [source]
+        components = source.get("components")
+        if isinstance(components, dict):
+            entries.extend(item for item in components.values() if isinstance(item, dict))
+        for entry in entries:
+            value = entry.get("path")
+            if isinstance(value, str) and value:
+                path = Path(value)
+                candidate = path if path.is_absolute() else base / path
+                if candidate.exists() or candidate.is_symlink():
+                    paths.append(candidate)
+    return tuple(paths)
+
+
+def _lock_paths(root: Path) -> tuple[Path, ...]:
+    root_text = root.as_posix()
+    production_root = root_text == "/data" or root_text.startswith("/data/") \
+        or root_text == "/srv/haltewecker/data" or root_text.startswith("/srv/haltewecker/data/")
+    configured = os.environ.get("HALTEWECKER_INCREMENTAL_LOCK_PATHS")
+    if configured:
+        if production_root:
+            raise OperationLockUnavailable("test lock-path overrides are forbidden for production data roots")
+        paths = tuple(Path(value) for value in configured.split(os.pathsep) if value)
+        if not paths:
+            raise OperationLockUnavailable("incremental lock path configuration is empty")
+        return paths
+
+    production_lock_paths = tuple(
+        Path(os.environ.get(name, default)) for name, default in DEFAULT_OPERATION_LOCKS
+    )
+    service_lock_configured = any(os.environ.get(name) for name, _ in DEFAULT_OPERATION_LOCKS)
+    if production_lock_paths[0].parent.is_dir() and (production_root or service_lock_configured):
+        return production_lock_paths
+    local_lock_root = root / ".incremental-operation-locks"
+    return tuple(local_lock_root / Path(default).name for _, default in DEFAULT_OPERATION_LOCKS)
+
+
+@dataclass
+class OperationBudget:
+    """One process-shared-by-supervision view of the operation's peak disk use."""
+
+    root: Path
+    initial_available_bytes: int
+    available_at_operation_entry_bytes: int | None = None
+    minimum_free_gib: int = MINIMUM_FREE_GIB
+    maximum_additional_bytes: int = MAX_INCREMENTAL_ADDITIONAL_BYTES
+    lock_fds: tuple[int, ...] = ()
+    peak_additional_bytes: int = 0
+    minimum_observed_available_bytes: int | None = None
+    filesystem_device: int = 0
+    accounted_inodes: set[tuple[int, int]] = field(default_factory=set)
+    preexisting_allocated_bytes: int = 0
+
+    def __post_init__(self):
+        if self.available_at_operation_entry_bytes is None:
+            self.available_at_operation_entry_bytes = self.initial_available_bytes
+
+    @property
+    def effective_budget(self) -> int:
+        return min(
+            self.maximum_additional_bytes,
+            max(0, self.initial_available_bytes - self.minimum_free_gib * GIB),
+        )
+
+    @property
+    def runtime_stop_threshold(self) -> int:
+        return max(
+            guard_threshold_bytes(self.minimum_free_gib),
+            self.initial_available_bytes - self.effective_budget,
+        )
+
+    @property
+    def runtime_additional_budget(self) -> int:
+        return max(0, min(self.effective_budget, self.initial_available_bytes - self.runtime_stop_threshold))
+
+    def observe(self, available: int | None = None) -> int:
+        measured = free_bytes(self.root) if available is None else available
+        spent = max(0, self.initial_available_bytes - measured)
+        self.peak_additional_bytes = max(self.peak_additional_bytes, spent)
+        if self.minimum_observed_available_bytes is None:
+            self.minimum_observed_available_bytes = measured
+        else:
+            self.minimum_observed_available_bytes = min(self.minimum_observed_available_bytes, measured)
+        if measured < self.runtime_stop_threshold:
+            raise DiskBudgetExceeded("runtime free-space safety threshold reached")
+        if self.peak_additional_bytes > self.runtime_additional_budget:
+            raise DiskBudgetExceeded("runtime guard additional-storage budget exceeded")
+        if self.peak_additional_bytes > self.maximum_additional_bytes:
+            raise DiskBudgetExceeded("shared incremental additional-storage cap exceeded")
+        return measured
+
+    def account_paths(self, paths: list[Path] | tuple[Path, ...]) -> int:
+        """Count allocated input bytes already written by an earlier stage."""
+        added = 0
+        for path in paths:
+            value = Path(path).lstat()
+            if stat.S_ISLNK(value.st_mode):
+                raise DiskBudgetExceeded("cannot account a symlink as an incremental input")
+            candidates = []
+            if stat.S_ISREG(value.st_mode):
+                candidates.append(Path(path))
+            elif stat.S_ISDIR(value.st_mode):
+                for current, directories, files in os.walk(path, followlinks=False):
+                    for name in (*directories, *files):
+                        child = Path(current, name)
+                        child_stat = child.lstat()
+                        if stat.S_ISLNK(child_stat.st_mode):
+                            raise DiskBudgetExceeded("incremental input tree contains a symlink")
+                        if stat.S_ISREG(child_stat.st_mode):
+                            candidates.append(child)
+            else:
+                raise DiskBudgetExceeded("incremental input is not a regular file or directory")
+            for candidate in candidates:
+                item = candidate.stat()
+                if item.st_dev != self.filesystem_device:
+                    continue
+                identity = (item.st_dev, item.st_ino)
+                if identity not in self.accounted_inodes:
+                    self.accounted_inodes.add(identity)
+                    added += item.st_blocks * 512
+        if added:
+            self.initial_available_bytes += added
+            self.preexisting_allocated_bytes += added
+            self.observe()
+        return added
+
+    def snapshot(self) -> dict:
+        return {
+            "filesystemDevice": self.filesystem_device,
+            "availableAtOperationEntryBytes": self.available_at_operation_entry_bytes,
+            "budgetBaselineAvailableBytes": self.initial_available_bytes,
+            "minimumObservedAvailableBytes": self.minimum_observed_available_bytes,
+            "peakObservedNetFilesystemUseBytes": self.peak_additional_bytes,
+            "preexistingAllocatedBytes": self.preexisting_allocated_bytes,
+            "maximumAdditionalBytes": self.maximum_additional_bytes,
+            "effectiveAdditionalBudgetBytes": self.effective_budget,
+            "runtimeGuardAdditionalBudgetBytes": self.runtime_additional_budget,
+            "minimumFreeBytes": self.minimum_free_gib * GIB,
+            "runtimeStopThresholdBytes": self.runtime_stop_threshold,
+            "writeSafetyBufferBytes": WRITE_SAFETY_BUFFER_GIB * GIB,
+        }
+
+
+_CURRENT_OPERATION: contextvars.ContextVar[OperationBudget | None] = contextvars.ContextVar(
+    "haltewecker_incremental_operation", default=None,
+)
+
+
+def current_operation() -> OperationBudget | None:
+    return _CURRENT_OPERATION.get()
+
+
+@contextmanager
+def operation_context(root: Path, minimum_gib: int = MINIMUM_FREE_GIB):
+    """Acquire the production pipeline locks and share one budget across nested stages."""
+    if minimum_gib < MINIMUM_FREE_GIB:
+        raise ValueError("disk reserve cannot be lower than 25 GiB")
+    filesystem_root = Path(root).resolve(strict=True)
+    current = current_operation()
+    if current is not None:
+        if filesystem_root.stat().st_dev != current.filesystem_device:
+            raise OperationLockUnavailable("nested incremental stages must use one filesystem")
+        yield current
+        return
+
+    lock_handles = []
+    try:
+        for lock_path in _lock_paths(filesystem_root):
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            if lock_path.is_symlink():
+                raise OperationLockUnavailable(f"unsafe lock path: {lock_path}")
+            descriptor = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                0o660,
+            )
+            handle_stat = os.fstat(descriptor)
+            try:
+                path_stat = os.stat(lock_path, follow_symlinks=False)
+            except OSError:
+                os.close(descriptor)
+                raise OperationLockUnavailable(f"lock path changed while opening: {lock_path}")
+            if (
+                not stat.S_ISREG(handle_stat.st_mode)
+                or handle_stat.st_nlink != 1
+                or (handle_stat.st_dev, handle_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+            ):
+                os.close(descriptor)
+                raise OperationLockUnavailable(f"lock path is not a private regular file: {lock_path}")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                os.close(descriptor)
+                raise OperationLockUnavailable(f"resource operation is already active: {lock_path.name}") from error
+            lock_handles.append(descriptor)
+
+        initial = free_bytes(filesystem_root)
+        budget = OperationBudget(
+            root=filesystem_root,
+            initial_available_bytes=initial,
+            minimum_free_gib=minimum_gib,
+            lock_fds=tuple(lock_handles),
+            minimum_observed_available_bytes=initial,
+            filesystem_device=filesystem_root.stat().st_dev,
+        )
+        budget.observe(initial)
+        token = _CURRENT_OPERATION.set(budget)
+        try:
+            yield budget
+        except BaseException as error:
+            print(
+                "[DiskBudget] " + json.dumps({
+                    "status": "FAILED",
+                    "reason": type(error).__name__,
+                    **budget.snapshot(),
+                }, sort_keys=True),
+                file=sys.stderr,
+                flush=True,
+            )
+            raise
+        finally:
+            _CURRENT_OPERATION.reset(token)
+    finally:
+        for descriptor in reversed(lock_handles):
+            os.close(descriptor)
 
 
 
@@ -93,22 +357,54 @@ def supervised_worker(supervisor_pid: int):
 
 
 def run_guarded(
-    command: list[str], root: Path, minimum_gib: int = 20, *, interval: float = 0.25,
+    command: list[str], root: Path, minimum_gib: int = MINIMUM_FREE_GIB, *, interval: float = 0.25,
     minimum_available_bytes: int = 0, observe_free: Callable[[int], object] | None = None, pass_fds: tuple[int, ...] = (),
 ) -> int:
     threshold = max(guard_threshold_bytes(minimum_gib), minimum_available_bytes)
+    budget = current_operation()
+    if budget is not None:
+        if Path(root).resolve(strict=True).stat().st_dev != budget.filesystem_device:
+            raise OperationLockUnavailable("guarded worker is outside the locked filesystem")
+        threshold = max(threshold, budget.runtime_stop_threshold)
 
     def sample():
         available = free_bytes(root)
+        if budget is not None:
+            budget.observe(available)
         if observe_free is not None:
             observe_free(available)
         return available
 
-    minimum_observed = sample()
+    try:
+        minimum_observed = sample()
+    except DiskBudgetExceeded as error:
+        diagnostic = budget.snapshot() if budget else {}
+        print("[DiskBudget] " + json.dumps({
+            "status": "FAIL", "reason": str(error), **diagnostic,
+        }, sort_keys=True), flush=True)
+        return 75
     if minimum_observed < threshold:
         print("[DiskBudget] FAIL: insufficient free space before build", flush=True)
         return 75
-    process = subprocess.Popen(background_command(command), start_new_session=True, **({'pass_fds': pass_fds} if pass_fds else {}))
+    try:
+        from scripts.incremental_workspace import current_workspace_fds
+
+        workspace_fds = current_workspace_fds()
+    except ImportError:
+        workspace_fds = ()
+    inherited_fds = tuple(dict.fromkeys((
+        *pass_fds,
+        *(budget.lock_fds if budget else ()),
+        *workspace_fds,
+    )))
+    process_options = {"start_new_session": True}
+    if inherited_fds:
+        process_options["pass_fds"] = inherited_fds
+    if budget is not None:
+        child_env = os.environ.copy()
+        child_env["HALTEWECKER_INCREMENTAL_SUPERVISED"] = "1"
+        process_options["env"] = child_env
+    process = subprocess.Popen(background_command(command), **process_options)
     previous_handlers = {}
 
     def interrupted(signum, _frame):
@@ -118,7 +414,16 @@ def run_guarded(
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[signum] = signal.signal(signum, interrupted)
         while True:
-            minimum_observed = min(minimum_observed, sample())
+            try:
+                minimum_observed = min(minimum_observed, sample())
+            except DiskBudgetExceeded as error:
+                diagnostic = budget.snapshot() if budget else {}
+                print("[DiskBudget] " + json.dumps({
+                    "status": "FAIL", "reason": str(error), "action": "terminate-owned-worker",
+                    **diagnostic,
+                }, sort_keys=True), flush=True)
+                terminate_build(process)
+                return 75
             if minimum_observed < threshold:
                 print("[DiskBudget] FAIL: disk reserve reached; stopping candidate build", flush=True)
                 terminate_build(process)
@@ -143,7 +448,7 @@ def run_guarded(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--minimum-free-gib", type=int, default=20)
+    parser.add_argument("--minimum-free-gib", type=int, default=MINIMUM_FREE_GIB)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command

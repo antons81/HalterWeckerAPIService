@@ -470,7 +470,7 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
             "workspaceBytes": 10 * GIB,
             "beforeCloneWorkspaceBytes": 14 * GIB,
         }
-        budget = disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 20)
+        budget = disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 25)
         self.assertEqual(budget["status"], "PASS")
         self.assertEqual(budget["activeDatabaseBytes"], 42 * GIB)
         self.assertEqual(budget["rollbackAdditionalBytes"], 0)
@@ -478,12 +478,44 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(budget["stagingDatabaseBytes"], 55 * GIB)
         self.assertEqual(budget["sqliteJournalBytes"], 0)
         self.assertEqual(budget["additionalBytes"], 70 * GIB)
-        self.assertEqual(budget["guardThresholdBytes"], 25 * GIB)
-        self.assertEqual(budget["requiredFreeBytes"], 95 * GIB)
-        self.assertEqual(disk_plan(plan, estimates, 42 * GIB, 95 * GIB - 1, 20)["status"],
+        self.assertEqual(budget["guardThresholdBytes"], 30 * GIB)
+        self.assertEqual(budget["effectiveAdditionalBudgetBytes"], 70 * GIB)
+        self.assertEqual(budget["runtimeGuardAdditionalBudgetBytes"], 70 * GIB)
+        self.assertEqual(budget["requiredFreeBytes"], 100 * GIB)
+        self.assertEqual(disk_plan(plan, estimates, 42 * GIB, 95 * GIB - 1, 25)["status"],
                          "INSUFFICIENT")
         with self.assertRaisesRegex(ValueError, "disk reserve"):
-            disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 19)
+            disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 24)
+
+    def test_effective_budget_boundaries_and_incomplete_estimates_fail_closed(self):
+        plan = {"operation": Operation.SCOPED_UPDATE}
+
+        def estimates_for(peak):
+            return {
+                "candidateDatabaseBytes": GIB,
+                "artifactsBytes": peak - GIB,
+                "workspaceBytes": 0,
+                "beforeCloneWorkspaceBytes": 0,
+            }
+
+        for peak, available, expected in (
+            (69 * GIB, 100 * GIB, "PASS"),
+            (70 * GIB, 100 * GIB, "PASS"),
+            (71 * GIB, 100 * GIB, "INSUFFICIENT"),
+            (70 * GIB, 95 * GIB, "INSUFFICIENT"),
+            (65 * GIB, 95 * GIB, "PASS"),
+            (60 * GIB, 90 * GIB, "PASS"),
+            (GIB, 24 * GIB, "INSUFFICIENT"),
+        ):
+            with self.subTest(peak=peak // GIB, available=available // GIB):
+                self.assertEqual(
+                    disk_plan(plan, estimates_for(peak), GIB, available, 25)["status"],
+                    expected,
+                )
+
+        incomplete = estimates_for(5 * GIB)
+        incomplete.pop("workspaceBytes")
+        self.assertEqual(disk_plan(plan, incomplete, GIB, 100 * GIB, 25)["status"], "UNKNOWN")
 
     def test_budget_accounts_for_larger_preclone_peak_and_active_file_size(self):
         estimates = {
@@ -492,19 +524,19 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
             "workspaceBytes": 2 * GIB,
             "beforeCloneWorkspaceBytes": 68 * GIB,
         }
-        budget = disk_plan({"operation": Operation.CALENDAR_ONLY}, estimates, 42 * GIB, 100 * GIB, 20)
-        self.assertEqual(budget["status"], "PASS")
+        budget = disk_plan({"operation": Operation.CALENDAR_ONLY}, estimates, 42 * GIB, 100 * GIB, 25)
+        self.assertEqual(budget["status"], "INSUFFICIENT")
         self.assertEqual(budget["stagingDatabaseBytes"], 42 * GIB)
         self.assertEqual(budget["additionalBytes"], 73 * GIB)
         self.assertEqual(budget["beforeCloneWorkspaceBytes"], 68 * GIB)
-        full = disk_plan({"operation": Operation.FULL_REBUILD}, estimates, 42 * GIB, 100 * GIB, 20)
+        full = disk_plan({"operation": Operation.FULL_REBUILD}, estimates, 42 * GIB, 100 * GIB, 25)
         self.assertEqual(full["stagingDatabaseBytes"], 40 * GIB)
 
     def test_missing_stage_estimates_block_writes_but_noop_has_no_disk_cost(self):
-        writing = disk_plan({"operation": Operation.SCOPED_UPDATE}, {}, 42 * GIB, 100 * GIB, 20)
+        writing = disk_plan({"operation": Operation.SCOPED_UPDATE}, {}, 42 * GIB, 100 * GIB, 25)
         self.assertEqual(writing["status"], "UNKNOWN")
         self.assertIn("beforeCloneWorkspaceBytes", writing["missingEstimates"])
-        noop = disk_plan({"operation": Operation.NOOP}, {}, 42 * GIB, 0, 20)
+        noop = disk_plan({"operation": Operation.NOOP}, {}, 42 * GIB, 0, 25)
         self.assertEqual(noop["status"], "PASS")
         self.assertEqual(noop["additionalBytes"], 0)
         self.assertIsNone(noop["stagingPolicy"])
@@ -518,11 +550,12 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
             "candidateDatabaseBytes": 40 * GIB, "artifactsBytes": 3 * GIB,
             "workspaceBytes": 2 * GIB, "beforeCloneWorkspaceBytes": 0,
         }
-        budget = disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 20)
+        budget = disk_plan(plan, estimates, 42 * GIB, 100 * GIB, 25)
         self.assertEqual(budget["status"], "PASS")
         self.assertEqual(budget["stagingDatabaseBytes"], 42 * GIB)
         self.assertEqual(budget["additionalBytes"], 47 * GIB)
-        self.assertEqual(budget["guardThresholdBytes"], 25 * GIB)
+        self.assertEqual(budget["guardThresholdBytes"], 30 * GIB)
+        self.assertEqual(budget["requiredFreeBytes"], 77 * GIB)
         self.assertEqual(budget["rollbackAdditionalBytes"], 0)
 
     def test_dry_run_exits_before_build_even_on_legacy_baseline_or_low_disk(self):
@@ -541,7 +574,14 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
             input_path = root / "inputs.json"
             input_path.write_text(json.dumps(evidence({"vienna": source()})), encoding="utf-8")
             command = ["bash", str(script), "--plan-incremental", "--data-root", str(root), "--inputs", str(input_path)]
-            environment = os.environ | {"REPO": "/unusable-production-checkout", "HALTEWECKER_BUILD_MIN_FREE_GIB": "999999"}
+            operation_locks = os.pathsep.join(
+                str(root.parent / f"planner-lock-{index}") for index in range(3)
+            )
+            environment = os.environ | {
+                "REPO": "/unusable-production-checkout",
+                "HALTEWECKER_BUILD_MIN_FREE_GIB": "999999",
+                "HALTEWECKER_INCREMENTAL_LOCK_PATHS": operation_locks,
+            }
             for enhanced, status, operation in ((False, 75, Operation.FULL_REBUILD), (True, 0, Operation.NOOP)):
                 with self.subTest(enhanced=enhanced):
                     if enhanced:
