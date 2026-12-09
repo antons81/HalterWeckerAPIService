@@ -8,7 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from scripts.artifact_provenance import file_artifact_provenance
+try:
+    from .artifact_provenance import file_artifact_provenance
+except ImportError:
+    from artifact_provenance import file_artifact_provenance
 
 
 ARTIFACT_SCHEMA_VERSION = 1
