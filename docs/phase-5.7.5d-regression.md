@@ -1,0 +1,178 @@
+# Phase 5.7.5D — Regression Summary
+
+Run date: 2026-12-09. All runs used the same isolated environment and command:
+
+- Python 3.13.12
+- pytest 8.4.2
+- `PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider --junitxml=<temporary-report>`
+- Sequential detached Git worktrees with real `.git` metadata; no tests were excluded.
+
+## Paired results
+
+| Revision | Collected | Passed | Failed | Skipped | Collection errors | Duration |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `b174ffc` production baseline | 1454 | 1351 | 101 | 2 | 0 | 220.07 s |
+| `ed0c976` Phase 5.7.5C | 1603 | 1492 | 105 | 6 | 0 | 240.09 s |
+| `918532e` final Phase 5.7.5D | 1619 | 1512 | 101 | 6 | 0 | 260.09 s |
+
+The final tree has the same 101 failure IDs as `b174ffc`; there are no newly failing IDs. Four direct-execution/failure-report tests fail on `ed0c976` and pass on the final tree. The final tree adds 16 net collected tests compared with `ed0c976`; all pass.
+
+All 101 shared failure message attributes are unchanged after comparing the same tests. Thirteen raw traceback strings differed between baseline and `ed0c976`; those differences were source line/context shifts. Targeted normalized comparisons found zero changed exception-message attributes. The 74 changed-message count from the earlier report was not reproducible in this paired environment. The earlier raw report was not present in repository documentation, so its individual entries cannot be reconciled; the current exact comparison is the reliable result.
+
+## Direct-execution fix
+
+`artifact_only_operations.py` now supports package imports and direct script imports through an explicit relative-import/fallback path. No global `PYTHONPATH` or production systemd environment change is required. The composite preparation failure was downstream of that import exception: preparation never reached the code that writes `.gtfs-failure-event.json`. The writer and assertions remain strict.
+
+The four formerly failing IDs pass on the final tree:
+
+- `tests.test_script_import_modes.ScriptImportModeTests::test_build_stop_packages_supports_direct_execution`
+- `tests.test_gtfs_early_validation.ProductionPreparationTests::test_optional_source_skips_preserves_and_recovers_without_registry_changes`
+- `tests.test_static_departures_scoped.StaticDepartureScopeTests::test_dry_run_does_not_create_or_modify_data_root`
+- `tests.test_gtfs_early_validation.ProductionPreparationTests::test_composed_feed_preparation_rejects_bad_component_before_bundle`
+
+Focused profile: **226 passed in 68.56 s**. The four named tests also passed directly: **4 passed in 0.98 s**. Pipeline fixture execution, Python compilation, `bash -n`, and `git diff --check` passed.
+
+## Austrian rollover coverage
+
+The rollover is driven by the requested database window and annual components, not a hardcoded year. Evidence remains per component: source URL, raw SHA-256, feed version, calendar validity, service coverage, and component identity. Old annual schedules are not extended artificially. Calendar coverage distinguishes active service, verified no-service dates, and unknown/gap dates. Missing coverage fails closed before expensive import. Stale cache use is allowed only when the verified cached components cover the complete requested window.
+
+The fixture suite covers:
+
+- December 12 / December 13 boundary and a 15-day cross-year window;
+- windows fully before or after rollover, and a missing next-year archive;
+- calendar gaps, overlapping service dates, exceptions, and verified no-service dates;
+- duplicate identifiers and conflicting records (conflicts fail closed);
+- overnight trips and GTFS times beyond 24:00;
+- invalid archives, stale verified cache, and dangling aliases;
+- deterministic scoped input generation, SQLite integrity, and no duplicate departures;
+- per-year provenance and the same requested window through the existing pipeline;
+- all eight Austrian provider configurations and planner rejection of structural changes as `REUSE` or `CALENDAR_ONLY`.
+
+No official MVO archive was available in the local checkout (`rg --files -g '*.zip'` found none), so real-feed compatibility and production-sized resource use remain unverified. No archive was downloaded and no production-sized SQLite was created.
+
+The importer prepares a window-scoped GTFS input, retaining all stops and only the trips/stop-times needed by the requested window plus service dates required by overnight trips. It does not import two complete annual schedules and does not create a second full SQLite. Test-fixture disk use was temporary and cleaned; a production-sized disk/RAM/time measurement is unavailable without actual archives. The existing 70 GiB hard cap, 25 GiB reserve, 5 GiB runtime buffer, and full-mode disk guard were not relaxed.
+
+## Failure groups on final HEAD
+
+The 101 unchanged legacy failures group by normalized exception message as follows:
+
+| Normalized message | Count |
+| --- | ---: |
+| `StopIteration` | 72 |
+| `ValueError: unknown incremental providers: ['israel-mot']` | 7 |
+| `normalized_provider_artifact.NormalizedArtifactError: provider is not enabled: israel-mot` | 9 |
+| `TypeError: 'NoneType' object is not subscriptable` | 4 |
+| `ValueError: unsupported fallback shard providers: israel-mot` | 2 |
+| `AttributeError: 'FakeHandler' object has no attribute 'command'` | 1 |
+| `AssertionError: False is not true` | 1 |
+| `AssertionError: 'contract mismatch' does not match 'authoritative hybrid runtime is not enabled for: israel-mot'` | 1 |
+| `AssertionError: "HALTEWECKER_STATIC_DEPARTURES_HYBRID_RELEASE_POINTER" does not match "authoritative hybrid runtime is not enabled for: israel-mot"` | 1 |
+| `AssertionError: 'unsupported' != 'normalized-required'` | 1 |
+| `KeyError: 'israel-mot'` | 1 |
+| `urllib.error.HTTPError: HTTP Error 404: Not Found` | 1 |
+
+These are the complete final failure IDs:
+
+```text
+tests.test_external_build_cache.ExternalBuildCacheTests::test_pilot_provider_cache_can_restore_namespaced_and_plain_sources
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_anchored_window_reuses_temporal_artifact_within_iso_week
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_attach_prototype_proves_current_main_schema_needs_materialization
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_corrupt_manifest_and_temporal_database_fail_closed
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_explicit_common_snapshot_fingerprint_is_shared_and_validated
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_importer_experimental_hook_preserves_main_database_semantics
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_legacy_and_shard_candidate_semantics_are_equivalent
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_read_only_probe_hits_without_invoking_builders
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_read_only_probe_reports_missing_without_creating_artifacts
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_stop_data_generation_metadata_does_not_invalidate_structural_artifact
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_structural_inputs_invalidate_artifact
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_structural_schema_version_invalidates_artifact
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_structural_sufficient_context_builds_without_normalized_artifact
+tests.test_incremental_provider_pipeline.StaticProviderArtifactTests::test_structural_temporal_hit_and_structural_scope
+tests.test_incremental_provider_pipeline.IncrementalProviderPipelineTests::test_artifact_strategy_reports_only_validated_normalized_providers
+tests.test_incremental_provider_pipeline.IncrementalProviderPipelineTests::test_capability_status_is_reported_for_every_selected_provider
+tests.test_incremental_provider_pipeline.IncrementalProviderPipelineTests::test_deferred_providers_are_excluded_from_mixed_plan
+tests.test_incremental_provider_pipeline.IncrementalProviderPipelineTests::test_duplicate_ids_are_normalized_deterministically
+tests.test_incremental_provider_pipeline.IncrementalProviderPipelineTests::test_full_sqlite_selection_does_not_require_departure_shard_capabilities
+tests.test_incremental_provider_pipeline.IncrementalProviderPipelineTests::test_old_three_provider_pilot_does_not_cap_selection
+tests.test_incremental_provider_pipeline.IncrementalProviderPipelineTests::test_production_selection_contains_exact_thirteen_cache_providers
+tests.test_incremental_provider_pipeline.IncrementalProviderPipelineTests::test_provider_layers_reuse_immutable_artifacts_and_roll_temporal_only
+tests.test_ireland_realtime_api.IrelandRealtimeAPITests::test_missing_and_malformed_payloads_are_unavailable
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_calendar_dates_and_stop_times_change_semantic_key
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_deleted_artifact_rebuilds_and_then_hits
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_duplicate_stop_times_are_preserved
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_explicitly_compatible_normalized_artifact_is_reused_without_build
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_external_old_and_persistent_normalized_paths_are_equivalent
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_incompatible_normalized_artifact_is_a_resolver_miss
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_invalid_manifest_and_database_fail_closed
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_missing_normalized_artifact_is_a_non_mutating_resolver_miss
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_preflight_and_runtime_share_exact_normalized_resolver
+tests.test_normalized_provider_artifact.NormalizedProviderArtifactTests::test_zip_metadata_and_order_are_semantic_hit_and_raw_sha_is_not_key
+tests.test_provider_artifact_capabilities.ProviderArtifactCapabilityTests::test_capability_strategy_regression_matrix
+tests.test_provider_artifact_capabilities.ProviderArtifactCapabilityTests::test_enabled_providers_are_explicit_and_unlisted_providers_fail_closed
+tests.test_provider_artifact_capabilities.ProviderArtifactCapabilityTests::test_incremental_external_providers_are_materialized_in_full_departures_database
+tests.test_provider_release_assembler.StaticDeparturesMultiProviderTests::test_aliases_and_provider_modes_are_aggregated
+tests.test_provider_release_assembler.StaticDeparturesMultiProviderTests::test_common_a_with_provider_shard_b_is_rejected
+tests.test_provider_release_assembler.StaticDeparturesMultiProviderTests::test_common_catalog_has_only_routing_rows
+tests.test_provider_release_assembler.StaticDeparturesMultiProviderTests::test_explicit_namespace_keeps_provider_local_stop_and_public_ids
+tests.test_provider_release_assembler.StaticDeparturesMultiProviderTests::test_multi_provider_lines_board_and_departures_are_deterministic
+tests.test_provider_release_assembler.StaticDeparturesMultiProviderTests::test_required_provider_failure_is_fail_closed
+tests.test_provider_release_assembler.StaticDeparturesMultiProviderTests::test_shadow_keeps_legacy_authoritative_and_logs_multi_provider_scope
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_assembly_validates_and_reuses_immutable_provider_files
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_atomic_switch_and_request_leases_keep_generations_isolated
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_broken_candidate_is_rejected_before_pointer_switch
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_candidate_may_publish_only_shards_kept_in_runtime
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_complete_fallback_database_is_pinned_without_copying
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_concurrent_readers_never_observe_mixed_generations
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_external_common_stop_data_without_explicit_trust_is_rejected
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_fallback_from_another_release_is_rejected_before_publication
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_readiness_probe_uses_israel_toronto_and_trip_queries
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_release_manager_survives_100_bounded_atomic_switch_cycles
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_release_receipt_is_reused_for_runtime_provider_subset
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_stale_common_generation_fails_before_artifact_hashing
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_trusted_external_common_stop_data_is_accepted_with_matching_fingerprint
+tests.test_provider_release_assembler.ProviderReleaseAssemblerTests::test_trusted_external_common_stop_data_rejects_wrong_fingerprint_and_symlink
+tests.test_static_departures_fallback.CompactFallbackTests::test_compact_import_keeps_austria_and_nonpilot_inputs_and_omits_shards
+tests.test_static_departures_fallback.CompactFallbackTests::test_existing_shards_do_not_get_imported_twice
+tests.test_static_departures_multi_provider.StaticDeparturesMultiProviderTests::test_aliases_and_provider_modes_are_aggregated
+tests.test_static_departures_multi_provider.StaticDeparturesMultiProviderTests::test_common_a_with_provider_shard_b_is_rejected
+tests.test_static_departures_multi_provider.StaticDeparturesMultiProviderTests::test_common_catalog_has_only_routing_rows
+tests.test_static_departures_multi_provider.StaticDeparturesMultiProviderTests::test_explicit_namespace_keeps_provider_local_stop_and_public_ids
+tests.test_static_departures_multi_provider.StaticDeparturesMultiProviderTests::test_multi_provider_lines_board_and_departures_are_deterministic
+tests.test_static_departures_multi_provider.StaticDeparturesMultiProviderTests::test_required_provider_failure_is_fail_closed
+tests.test_static_departures_multi_provider.StaticDeparturesMultiProviderTests::test_shadow_keeps_legacy_authoritative_and_logs_multi_provider_scope
+tests.test_static_departures_normalized.StaticDeparturesNormalizedTests::test_enabled_path_fails_closed_without_artifact_and_does_not_open_zip
+tests.test_static_departures_normalized.StaticDeparturesNormalizedTests::test_old_and_normalized_imports_are_semantically_equivalent
+tests.test_static_departures_normalized.StaticDeparturesNormalizedTests::test_warm_hit_does_not_open_gtfs_zip_in_static_importer
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_common_release_mismatch_fails_closed
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_compact_fallback_accepts_the_matching_shard_contract
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_compact_fallback_rejects_wrong_or_malformed_runtime_contract
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_hybrid_factory_opens_real_release_manager_when_enabled
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_hybrid_israel_query_families_match_legacy
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_hybrid_requires_an_atomic_release_pointer
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_invalid_provider_manifest_and_corrupt_manifest_fail_closed
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_invalid_release_references_fail_closed
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_israel_query_families_match_legacy
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_provider_prefixed_stop_is_not_double_prefixed
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_shadow_proxy_returns_legacy_value_and_logs_match
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_snapshot_generation_isolation
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_stale_temporal_window_fails_closed
+tests.test_static_departures_runtime.StaticDeparturesRuntimeTests::test_validation_receipt_skips_full_artifact_hash_scan
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_anchored_window_reuses_temporal_artifact_within_iso_week
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_attach_prototype_proves_current_main_schema_needs_materialization
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_corrupt_manifest_and_temporal_database_fail_closed
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_explicit_common_snapshot_fingerprint_is_shared_and_validated
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_importer_experimental_hook_preserves_main_database_semantics
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_legacy_and_shard_candidate_semantics_are_equivalent
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_read_only_probe_hits_without_invoking_builders
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_read_only_probe_reports_missing_without_creating_artifacts
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_stop_data_generation_metadata_does_not_invalidate_structural_artifact
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_structural_inputs_invalidate_artifact
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_structural_schema_version_invalidates_artifact
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_structural_sufficient_context_builds_without_normalized_artifact
+tests.test_static_provider_artifact.StaticProviderArtifactTests::test_structural_temporal_hit_and_structural_scope
+tests.test_static_trip_details.StaticTripDetailsTests::test_http_contract_and_errors
+tests.test_static_trip_details.StaticTripDetailsTests::test_legacy_database_without_arrival_column_is_supported
+tests.test_static_trip_details.StaticTripDetailsTests::test_missing_stop_catalog_returns_partial_metadata
+tests.test_static_trip_details.StaticTripDetailsTests::test_modes_order_coordinates_and_scheduled_times
+tests.test_static_trip_details.StaticTripDetailsTests::test_provider_namespaced_trip_coordinates_do_not_collide
+```
