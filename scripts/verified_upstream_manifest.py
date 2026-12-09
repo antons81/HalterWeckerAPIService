@@ -33,7 +33,7 @@ from scripts.artifact_only_operations import (
     source_dependency_fingerprint,
     validate_rnv_dependency_evidence,
 )
-from scripts.disk_budget import free_bytes, run_guarded, supervised_worker
+from scripts.disk_budget import free_bytes, operation_context, run_guarded, supervised_worker
 from scripts.external_gtfs import (
     load_external_cities, matching_external_cities, validate_kyiv_supplemental_catalog,
 )
@@ -914,8 +914,7 @@ def worker(workspace_name: str, argv: list[str], supervisor_pid: int | None = No
         raise SystemExit(1) from None
 
 
-def main():
-    args = parse_args()
+def _run(args):
     output_path = args.output.resolve()
     for protected in (args.baseline, args.offline_inputs, args.seed_cache, args.seed_kyiv_cache):
         if protected is not None and output_path.is_relative_to(protected.resolve()):
@@ -954,6 +953,12 @@ def main():
             output.write((workspace / "manifest.json").read_text(encoding="utf-8"))
             output.flush()
             os.link(output.name, args.output)
+
+
+def main():
+    args = parse_args()
+    with operation_context(args.workspace_parent):
+        return _run(args)
 
 
 if __name__ == "__main__":

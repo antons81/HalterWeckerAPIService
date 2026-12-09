@@ -14,7 +14,6 @@ import shutil
 import signal
 import stat
 import sys
-import tempfile
 import time
 import zipfile
 from contextlib import closing
@@ -22,7 +21,9 @@ from datetime import timedelta
 from pathlib import Path
 
 from scripts.artifact_provenance import canonical_content_provenance, file_artifact_provenance
-from scripts.disk_budget import MINIMUM_FREE_GIB, free_bytes, run_guarded, supervised_worker
+from scripts.disk_budget import (
+    MINIMUM_FREE_GIB, current_operation, free_bytes, operation_context, run_guarded, supervised_worker,
+)
 from scripts.external_gtfs import (
     _service_active,
     _service_calendar,
@@ -45,6 +46,7 @@ from scripts.incremental_build_planner import (
     object_value,
     read_object,
 )
+from scripts.incremental_workspace import workspace
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RECEIPT = "phase2-artifacts.json"
@@ -322,6 +324,11 @@ def prepare_source(
 
 
 def execute(args) -> tuple[dict, int]:
+    with operation_context(args.data_root, args.minimum_free_gib):
+        return _execute(args)
+
+
+def _execute(args) -> tuple[dict, int]:
     started = time.monotonic()
     root = args.data_root.resolve(strict=True)
     pointer = root / "current-release"
@@ -343,6 +350,9 @@ def execute(args) -> tuple[dict, int]:
         raise BuildBlocked(", ".join(plan["blockers"]))
     configs = provider_configs(REPOSITORY, candidate)
     feeds = archive_inputs(payload, candidate, args.inputs.resolve().parent, configs)
+    budget_context = current_operation()
+    if budget_context is not None:
+        budget_context.account_paths(tuple(path for values in feeds.values() for path, _sha in values))
     fingerprint = content_key({
         name: record(REPOSITORY / "scripts" / name)["sha256"] for name in GENERATORS
     }, "phase2-generator-files")
@@ -432,15 +442,18 @@ def execute(args) -> tuple[dict, int]:
     def check_disk():
         snapshot_available(parent, started_free, budget, metrics)
 
+    lease_fd = None
+
     def guarded(command, location):
         return run_guarded(
             command, location, args.minimum_free_gib,
             minimum_available_bytes=started_free - budget["artifactStagePeakBytes"],
             observe_free=lambda available: measure_disk(available, started_free, metrics),
+            pass_fds=(lease_fd,) if lease_fd is not None else (),
         )
 
     checked_at = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix=".phase2-artifacts-", dir=parent) as temporary:
+    with workspace(parent, ".phase2-artifacts-") as (temporary, lease_fd):
         staging = Path(temporary) / "result"
         artifacts = staging / "phase2-artifacts"
         artifacts.mkdir(parents=True)

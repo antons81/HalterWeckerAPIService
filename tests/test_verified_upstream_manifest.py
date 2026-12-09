@@ -466,7 +466,11 @@ class VerifiedUpstreamTests(unittest.TestCase):
             "--offline-inputs", str(inputs), "--baseline", str(baseline), "--workspace-parent", str(workspace),
             "--valid-from", "2026-12-03", "--valid-through", "2026-12-04", "--output", str(output),
         ]
-        run = subprocess.run(command, cwd=builder.REPO, capture_output=True, text=True, timeout=30)
+        lock_root = self.root / "operation-locks"
+        lock_paths = os.pathsep.join(str(lock_root / f"lock-{index}") for index in range(3))
+        environment = os.environ | {"HALTEWECKER_INCREMENTAL_LOCK_PATHS": lock_paths}
+        run = subprocess.run(command, cwd=builder.REPO, env=environment,
+                             capture_output=True, text=True, timeout=30)
         self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
         manifest = Manifest.parse(json.loads(output.read_text()), baseline=False)
         self.assertEqual(manifest.sources.keys() | manifest.skipped_sources.keys(), inventory.keys())
@@ -493,7 +497,7 @@ class VerifiedUpstreamTests(unittest.TestCase):
         self.assertFalse(any(self.root.rglob("*.sqlite")))
         (inputs / "kyiv-systems.json").write_text((inputs / "kyiv-systems.json").read_text() + "\n")
         second_output = self.root / "must-not-exist.json"
-        failed = subprocess.run([*command[:-1], str(second_output)], cwd=builder.REPO,
+        failed = subprocess.run([*command[:-1], str(second_output)], cwd=builder.REPO, env=environment,
                                 capture_output=True, text=True, timeout=30)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("kyiv-systems", failed.stderr)

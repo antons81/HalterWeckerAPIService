@@ -26,6 +26,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from scripts.disk_budget import MINIMUM_FREE_GIB, current_operation, free_bytes, operation_context, run_guarded, supervised_worker
+from scripts.incremental_workspace import workspace
 from scripts.external_geometry_compatibility import (
     GEOMETRY_EVIDENCE_SCHEMA_VERSION,
     compare,
@@ -37,6 +39,7 @@ MAX_ADDITIONAL_BYTES = 70 * 1024**3
 MINIMUM_FREE_BYTES = 25 * 1024**3
 IMPORTER_FILES = ("services/routerecall_gtfs_shapes.py",)
 ARTIFACT_MANAGER_FILES = ("services/routerecall_geometry_artifacts.py",)
+REPOSITORY = Path(__file__).resolve().parents[1]
 
 
 def _sha256_file(path: Path) -> str:
@@ -163,7 +166,7 @@ def _safe_version(feed_version: str, archive_sha: str) -> str:
     return f"detached-{slug or 'feed'}-{archive_sha[:12]}"
 
 
-def build_detached_indexes(
+def _build_detached_indexes_impl(
     *,
     route_recall_root: Path,
     registry_path: Path,
@@ -227,7 +230,7 @@ def build_detached_indexes(
     if estimated_peak_bytes > MAX_ADDITIONAL_BYTES:
         raise ValueError("detached geometry estimate exceeds the 70 GiB additional-disk limit")
     output.parent.mkdir(parents=False, exist_ok=True)
-    free_before = shutil.disk_usage(output.parent).free
+    free_before = free_bytes(output.parent)
     if free_before < MINIMUM_FREE_BYTES + estimated_peak_bytes:
         raise ValueError("insufficient disk space for the detached build while keeping 25 GiB free")
 
@@ -359,7 +362,7 @@ def build_detached_indexes(
         archive_and_output_allocated_bytes = total_archive_allocated_bytes + output_allocated
         if archive_and_output_allocated_bytes > MAX_ADDITIONAL_BYTES:
             raise ValueError("actual detached artifacts exceed the 70 GiB additional-disk limit")
-        free_after = shutil.disk_usage(output).free
+        free_after = free_bytes(output)
         if free_after < MINIMUM_FREE_BYTES:
             raise ValueError("detached build crossed the 25 GiB free-space reserve")
         return {
@@ -393,6 +396,82 @@ def build_detached_indexes(
         raise
 
 
+def _geometry_worker(job_path: Path) -> int:
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    workspace_path = job_path.parent.resolve(strict=True)
+    if not workspace_path.name.startswith(".detached-geometry-"):
+        raise ValueError("geometry worker job is outside an owned workspace")
+    candidate = workspace_path / "candidate"
+    os.environ["TMPDIR"] = str(workspace_path)
+    os.environ["SQLITE_TMPDIR"] = str(workspace_path)
+    with supervised_worker(int(job["supervisorPID"])):
+        report = _build_detached_indexes_impl(
+            route_recall_root=Path(job["routeRecallRoot"]),
+            registry_path=Path(job["registryPath"]),
+            archive_directory=Path(job["archiveDirectory"]),
+            output_root=candidate,
+            provider_ids=tuple(job["providerIDs"]),
+        )
+    report_path = workspace_path / "worker-report.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    return 0
+
+
+def build_detached_indexes(
+    *,
+    route_recall_root: Path,
+    registry_path: Path,
+    archive_directory: Path,
+    output_root: Path,
+    provider_ids: tuple[str, ...],
+) -> dict[str, Any]:
+    """Supervise an owned detached worker under the shared disk and pipeline locks."""
+    output = output_root.absolute()
+    parent = output.parent.resolve(strict=True)
+    if output.exists() or output.is_symlink():
+        raise ValueError("output root must be a new path; existing data is never overwritten")
+    with operation_context(parent, MINIMUM_FREE_GIB) as budget:
+        archive_paths = tuple(Path(archive_directory) / f"{provider_id}.zip" for provider_id in provider_ids)
+        budget.account_paths(archive_paths)
+        with workspace(parent, ".detached-geometry-") as (private, lease_fd):
+            candidate = Path(private) / "candidate"
+            job_path = Path(private) / "worker-job.json"
+            job_path.write_text(json.dumps({
+                "supervisorPID": os.getpid(),
+                "routeRecallRoot": str(Path(route_recall_root).resolve(strict=True)),
+                "registryPath": str(Path(registry_path).resolve(strict=True)),
+                "archiveDirectory": str(Path(archive_directory).resolve(strict=True)),
+                "providerIDs": list(provider_ids),
+            }, sort_keys=True) + "\n", encoding="utf-8")
+            worker_code = (
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from scripts.build_detached_geometry_indexes import _geometry_worker; "
+                "raise SystemExit(_geometry_worker(__import__('pathlib').Path(sys.argv[2])))"
+            )
+            command = [sys.executable, "-B", "-c", worker_code, str(REPOSITORY), str(job_path)]
+            status = run_guarded(
+                command,
+                parent,
+                MINIMUM_FREE_GIB,
+                interval=0.1,
+                pass_fds=(lease_fd,),
+            )
+            if status:
+                raise ValueError(f"detached geometry worker failed under disk guard ({status})")
+            report_path = Path(private) / "worker-report.json"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            if not candidate.is_dir() or candidate.is_symlink() or output.exists() or output.is_symlink():
+                raise ValueError("detached geometry candidate is incomplete or output changed")
+            os.replace(candidate, output)
+            report["outputRoot"] = str(output)
+            for provider in report.get("providers", []):
+                detached = Path(provider["detachedPath"])
+                provider["detachedPath"] = str(output / detached.relative_to(candidate))
+            report["freeBytesAfter"] = free_bytes(parent)
+            report["sharedDiskBudget"] = budget.snapshot()
+            return report
+
+
 def _feed_version(archive_path: Path) -> str | None:
     try:
         with zipfile.ZipFile(archive_path) as archive:
@@ -414,12 +493,19 @@ def _feed_version(archive_path: Path) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker-job", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--route-recall-root", required=True, type=Path)
     parser.add_argument("--registry", type=Path)
     parser.add_argument("--archive-directory", required=True, type=Path)
     parser.add_argument("--output-root", required=True, type=Path)
     parser.add_argument("--provider", dest="providers", action="append", required=True)
     args = parser.parse_args(argv)
+    if args.worker_job is not None:
+        try:
+            return _geometry_worker(args.worker_job)
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+            print(json.dumps({"status": "FAILED", "reason": str(error)}, sort_keys=True), flush=True)
+            return 1
     rr_root = args.route_recall_root.resolve(strict=True)
     registry = args.registry or rr_root / "config" / "routerecall-geometry-providers.json"
     try:

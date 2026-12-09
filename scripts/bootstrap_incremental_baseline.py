@@ -26,6 +26,7 @@ from scripts.normalized_provider_artifact import (
 )
 from scripts.gtfs_source_cache import validate_gtfs_archive
 from scripts.disk_budget import free_bytes, guard_threshold_bytes
+from scripts.incremental_workspace import workspace
 from scripts.validate_release_consistency import validate_release
 from scripts.artifact_only_operations import (
     adapter_for_source,
@@ -221,8 +222,7 @@ def _fingerprint_published_input(entry, source_id, release):
     expected_size = entry.get("size")
     if path is None or not isinstance(expected_sha, str):
         return None
-    with tempfile.TemporaryDirectory(prefix=".semantic-fingerprint-", dir=release) as scratch:
-        temporary_root = Path(scratch)
+    with workspace(release, ".semantic-fingerprint-") as (temporary_root, _lease):
         temporary_budget = max(0, free_bytes(release) - guard_threshold_bytes(20))
         if path.is_dir():
             observed_sha, observed_size = artifact_provenance(path)

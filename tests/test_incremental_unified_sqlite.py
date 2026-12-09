@@ -106,7 +106,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.db = self.release / stage.DATABASE
         self.input = self.root / "inputs.json"
         self.output = self.root / "candidate"
-        self.args = Namespace(data_root=self.data, inputs=self.input, output=self.output, minimum_free_gib=20)
+        self.args = Namespace(data_root=self.data, inputs=self.input, output=self.output, minimum_free_gib=25)
         self.registry = stage.source_registry(stage.REPO)
         self.sources = {}
         for provider in ("cta-chicago", "stm-montreal", "germany", "vor"):

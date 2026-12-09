@@ -22,7 +22,10 @@ from pathlib import Path
 
 from scripts.austrian_sources import load_austrian_sources
 from scripts.build_german_departure_index import gtfs_rows, populate_active_services, populate_gtfs, update_terminal_stops
-from scripts.disk_budget import GIB, MINIMUM_FREE_GIB, free_bytes, run_guarded, supervised_worker
+from scripts.disk_budget import (
+    GIB, MINIMUM_FREE_GIB, current_operation, free_bytes, manifest_input_paths,
+    operation_context, run_guarded, supervised_worker,
+)
 from scripts.external_gtfs import load_external_cities, load_external_gtfs_sources
 from scripts.gtfs_agency import agency_scoped_archive
 from scripts.external_staging import NormalizedProviderContext
@@ -1118,7 +1121,17 @@ def inspect_plan(data_root: Path, inputs: Path) -> dict:
 
 
 def execute(args) -> dict:
+    with operation_context(args.data_root, args.minimum_free_gib):
+        return _execute(args)
+
+
+def _execute(args) -> dict:
     inspected = inspect_plan(args.data_root, args.inputs)
+    budget_context = current_operation()
+    if budget_context is not None:
+        budget_context.account_paths(
+            manifest_input_paths(inspected["payload"], args.inputs.resolve(strict=True).parent)
+        )
     root = inspected["root"]
     pointer = inspected["pointer"]
     release = inspected["release"]

@@ -41,6 +41,10 @@ size and page deltas after each successful update. A future decision to rebuild
 a bloated database uses the existing full build and guard. It does not compact
 the active inode.
 
+The existing `common_catalog.py` VACUUM belongs to fresh auxiliary catalog
+generation; it does not compact the active or candidate unified SQLite. This
+phase leaves that full-pipeline behavior and its guard unchanged.
+
 ## Immutable files
 
 For stop packages, shapes and static indexes, allow a hardlink only for locally
@@ -73,12 +77,25 @@ audit those writers and verify retention under the real release structure.
    release. Rerun capacity checks before heavy stages. Free-space sampling is a
    runtime backstop and the forecast must include temp spill and file growth.
 
+All experimental incremental writers use one nonblocking lock set shared with
+the full stop-data pipeline, static-departures pipeline and VBB refresh. A
+concurrent build, refresh or protected cleanup therefore blocks incremental
+work before it creates a candidate. Nested stages reuse the same in-process
+budget; subprocess workers inherit the lock descriptors and workspace leases.
+
+The contractual additional-write ceiling is 70 GiB. The planner reports the
+capacity formula `min(70 GiB, available - 25 GiB)`. Runtime guards also retain
+the existing 5 GiB write-stop margin, so the executable capacity is the lower
+of that contractual figure and `available - 30 GiB`. The planner uses this
+runtime figure when setting readiness; it cannot report a 70 GiB plan as ready
+with only 95 GiB free when the worker would stop at 30 GiB remaining.
+
 For a writing plan, required free bytes equal the larger of the two stage
-peaks plus the existing guard threshold:
+peaks plus the runtime guard threshold:
 
 ```text
 peak = new retained artifacts + max(pre-copy-only scratch, staging database + staging workspace)
-required free = peak + configured minimum free + 5 GiB write buffer
+required free = peak + configured minimum free + 5 GiB write-stop margin
 ```
 
 Use a staging size estimate at least as large as the active file for a clone.
@@ -88,18 +105,40 @@ are already reflected in available bytes. Uncertain component estimates block
 a writing plan. Include unexpected retained raw inputs, copied artifacts,
 validation work and named or unlinked temp files in the correct stage.
 
-Example budget on the stipulated VPS, using the default 20 GiB reserve:
+Example budget with a 25 GiB incremental reserve and the 5 GiB write-stop margin:
 
 | Case | Staging SQLite | New artifacts | Staging workspace | Pre-copy scratch | Additional peak | Free required |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Calendar or scoped, lower planning example | 49 GiB | 3 GiB | 8 GiB | 14 GiB | 60 GiB | 85 GiB |
-| Upper target | 55 GiB | 5 GiB | 10 GiB | 14 GiB | 70 GiB | 95 GiB |
+| Calendar or scoped, lower planning example | 49 GiB | 3 GiB | 8 GiB | 14 GiB | 60 GiB | 90 GiB |
+| Upper target | 55 GiB | 5 GiB | 10 GiB | 14 GiB | 70 GiB | 100 GiB |
 
 These are capacity scenarios, based on a 42.34 GiB active database, a
-synthetically observed growth case and explicit workspace allowances.
-They are not upper bounds on real provider updates. The 100 GiB ceiling and
-25 GiB guard threshold leave at most 75 GiB for writes. Confirm provider
-growth and temp workspace with staged measurements before enabling execution.
+synthetically observed growth case and explicit workspace allowances. They are
+not upper bounds on real provider updates. The 100 GiB ceiling, 25 GiB reserve,
+5 GiB write-stop margin and 70 GiB hard cap allow at most 70 GiB of writes.
+Confirm provider growth and temp workspace with staged measurements before
+enabling execution.
+
+The runtime guard samples `f_bavail` and terminates only the owned worker
+process group when the forecast or free-space boundary is crossed. A polling
+guard is not a filesystem quota: an arbitrarily large write burst between
+samples cannot be ruled out by software sampling alone. Readiness therefore
+requires complete estimates, a 5 GiB stop margin, bounded single-writer stages
+and per-write checks where the parent process writes synchronously. Treat an
+unbounded writer as blocked until an enforceable storage limit is available.
+Budget telemetry keeps the free-space value at operation entry separate from
+the reconstructed baseline used to count already-written prior-stage inputs.
+The peak from `f_bavail` is reported as observed net filesystem consumption;
+it can include unrelated writers and is not labeled as per-process allocated
+bytes. Input artifacts use `st_blocks` and deduplicated `(device, inode)` pairs.
+
+Owned workspaces use a regular-file lease protected by `flock`, inode and
+filesystem identity checks, symlink/mount checks and release-pointer
+protection. After SIGKILL, recovery removes only a recognized workspace whose
+lease can be acquired and whose owner/path identity still matches. Active
+workers, unknown directories, mount crossings, retained release paths and
+uncertain ownership remain untouched. Geometry fingerprint spill and detached
+geometry candidates use this same recovery and budget path.
 
 ## Reproduce locally
 

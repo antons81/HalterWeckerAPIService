@@ -66,9 +66,9 @@ class ReuseTests(unittest.TestCase):
             self.payload["sources"][provider] = source(path=path.name, sha256=artifacts.record(path)["sha256"])
         self.write_inputs()
         self.write_baseline()
-        self.args = Namespace(data_root=self.data, inputs=self.raw, output=self.output, seed=True, minimum_free_gib=20)
-        if artifacts.free_bytes(self.root) < 29 * GIB:
-            self.skipTest("local disk guard requires 29 GiB free for renderer fixtures")
+        self.args = Namespace(data_root=self.data, inputs=self.raw, output=self.output, seed=True, minimum_free_gib=25)
+        if artifacts.free_bytes(self.root) < 34 * GIB:
+            self.skipTest("local disk guard requires 34 GiB free for renderer fixtures")
         report, status = artifacts.execute(self.args)
         self.assertEqual(status, 0)
         self.seed_metrics = report["metrics"]

@@ -9,24 +9,29 @@ import heapq
 import io
 import json
 import math
+import os
 import re
 import sqlite3
-import shutil
 import tempfile
 import zipfile
 from collections import Counter
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from scripts.artifact_provenance import file_artifact_provenance
+from scripts.disk_budget import (
+    GIB, MAX_INCREMENTAL_ADDITIONAL_BYTES, MINIMUM_FREE_GIB, current_operation,
+    free_bytes, guard_threshold_bytes, operation_context,
+)
+from scripts.incremental_workspace import workspace
 
 GEOMETRY_EVIDENCE_SCHEMA_VERSION = 2
 INDEX_SCHEMA_VERSIONS = {"1", "2"}
 FINGERPRINT_CHUNK_ROWS = 100_000
 MAX_LAST_WINS_KEYS = 100_000
-MAX_TEMPORARY_BYTES = 70 * 1024**3
-MINIMUM_FREE_BYTES = 25 * 1024**3
+MAX_TEMPORARY_BYTES = MAX_INCREMENTAL_ADDITIONAL_BYTES
+MINIMUM_FREE_BYTES = MINIMUM_FREE_GIB * GIB
 GEOMETRY_TABLE_COLUMNS = {
     "agency.txt": ("agency_id", "agency_name"),
     "routes.txt": ("route_id", "agency_id", "route_short_name", "route_long_name", "route_type"),
@@ -329,7 +334,17 @@ def _check_temporary_budget(root: Path, metrics: dict | None, requested: int) ->
     written = metrics.get("temporaryBytes", 0) if metrics is not None else 0
     if written + requested > MAX_TEMPORARY_BYTES:
         raise ValueError("geometry fingerprint temporary disk budget exceeds 70 GiB")
-    if shutil.disk_usage(root).free - requested < MINIMUM_FREE_BYTES:
+    available = free_bytes(root)
+    session = current_operation()
+    if session is not None:
+        session.observe(available)
+        projected = session.peak_additional_bytes + requested
+        if projected > session.effective_budget:
+            raise ValueError("geometry fingerprint exceeds the shared incremental disk budget")
+        reserve = session.runtime_stop_threshold
+    else:
+        reserve = guard_threshold_bytes(MINIMUM_FREE_GIB)
+    if available - requested < reserve:
         raise ValueError("geometry fingerprint would cross the 25 GiB free-space reserve")
     if metrics is not None:
         metrics["temporaryBytes"] = written + requested
@@ -344,7 +359,7 @@ def _iter_digest_chunks(path: Path):
             yield value
 
 
-def geometry_fingerprints(
+def _geometry_fingerprints(
     archive_path: Path,
     *,
     provider_config: dict,
@@ -381,14 +396,11 @@ def geometry_fingerprints(
         )
     }
 
-    parent = Path(temporary_root) if temporary_root is not None else None
-    if parent is not None and not parent.is_dir():
+    parent = Path(temporary_root) if temporary_root is not None else Path(tempfile.gettempdir())
+    if not parent.is_dir():
         raise ValueError("temporary root must already exist")
-    own_temp = tempfile.TemporaryDirectory(
-        prefix="haltewecker-geometry-fingerprint-",
-        dir=str(parent) if parent else None,
-    )
-    root = Path(own_temp.name)
+    stack = ExitStack()
+    root, _lease = stack.enter_context(workspace(parent, "haltewecker-geometry-fingerprint-"))
     metrics = {"temporaryBytes": 0, "peakTemporaryBytes": 0}
     try:
         with zipfile.ZipFile(archive_path) as source:
@@ -829,7 +841,43 @@ def geometry_fingerprints(
             ],
         }
     finally:
-        own_temp.cleanup()
+        stack.close()
+
+
+def geometry_fingerprints(
+    archive_path: Path,
+    *,
+    provider_config: dict,
+    importer_fingerprint: str,
+    temporary_root: Path | None = None,
+) -> dict:
+    session = current_operation()
+    if temporary_root is None and session is None and os.environ.get("HALTEWECKER_INCREMENTAL_SUPERVISED") != "1":
+        parent = Path(archive_path).resolve(strict=True).parent
+        with operation_context(parent):
+            return _geometry_fingerprints(
+                archive_path,
+                provider_config=provider_config,
+                importer_fingerprint=importer_fingerprint,
+                temporary_root=parent,
+            )
+    parent = Path(temporary_root) if temporary_root is not None else (
+        session.root if session is not None else Path(tempfile.gettempdir())
+    )
+    if session is not None or os.environ.get("HALTEWECKER_INCREMENTAL_SUPERVISED") == "1":
+        return _geometry_fingerprints(
+            archive_path,
+            provider_config=provider_config,
+            importer_fingerprint=importer_fingerprint,
+            temporary_root=parent,
+        )
+    with operation_context(parent):
+        return _geometry_fingerprints(
+            archive_path,
+            provider_config=provider_config,
+            importer_fingerprint=importer_fingerprint,
+            temporary_root=parent,
+        )
 
 def _artifact_manifest(path: Path) -> dict | None:
     resolved = path.resolve(strict=True)

@@ -13,7 +13,10 @@ from argparse import Namespace
 from pathlib import Path
 
 from scripts import incremental_unified_sqlite as stage
-from scripts.disk_budget import GIB, free_bytes, guard_threshold_bytes
+from scripts.disk_budget import (
+    GIB, MINIMUM_FREE_GIB, DiskBudgetExceeded, current_operation, free_bytes,
+    guard_threshold_bytes, manifest_input_paths, operation_context,
+)
 from scripts.incremental_artifacts import BuildBlocked, record, regular_file, write_json
 from scripts.incremental_build_planner import Manifest, disk_plan, identifier, read_object
 from scripts.incremental_workspace import workspace
@@ -228,7 +231,14 @@ def assemble_artifact_inventory(
 
 
 def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
-             output: Path, minimum: int = 20, *, consumer_preflight=None) -> dict:
+             output: Path, minimum: int = MINIMUM_FREE_GIB, *, consumer_preflight=None) -> dict:
+    with operation_context(data_root, minimum):
+        return _assemble(data_root, inputs, packages, inventory, output, minimum,
+                         consumer_preflight=consumer_preflight)
+
+
+def _assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
+              output: Path, minimum: int, *, consumer_preflight=None) -> dict:
     root = data_root.resolve(strict=True)
     packages = packages.resolve(strict=True)
     output = output.parent.resolve(strict=True) / output.name
@@ -238,6 +248,10 @@ def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
         raise BuildBlocked("candidate must be on the data filesystem")
     release_id = identifier(output.name, "candidate ID")
     payload = read_object(inputs)
+    operation_budget = current_operation()
+    if operation_budget is not None:
+        package_paths = tuple(packages / name for name in inventory)
+        operation_budget.account_paths((*package_paths, *manifest_input_paths(payload, inputs.resolve(strict=True).parent)))
     manifest = verify_packages(packages, inventory, payload, release_id)
     # Preserve the original input directory for relative pinned archive references.
     payload_path = inputs.resolve(strict=True)
@@ -287,6 +301,12 @@ def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
     def check_disk():
         nonlocal peak
         available = free_bytes(output.parent)
+        session = current_operation()
+        if session is not None:
+            try:
+                session.observe(available)
+            except DiskBudgetExceeded as error:
+                raise BuildBlocked(str(error)) from error
         peak = max(peak, initial - available)
         if available < guard_threshold_bytes(minimum) or peak > budget["additionalBytes"]:
             raise BuildBlocked("combined candidate exceeded the disk forecast or reserve")
@@ -339,9 +359,11 @@ def assemble(data_root: Path, inputs: Path, packages: Path, inventory: dict,
         "READY" if consumer_report and consumer_report.get("status") == "PASS"
         else "BLOCKED" if consumer_report else "NOT_EVALUATED"
     )
+    operation_budget = current_operation()
     return report | {
         "status": "ASSEMBLED_CONSISTENCY_CHECKED",
         "peak_disk_usage": peak,
+        "sharedDiskBudget": operation_budget.snapshot() if operation_budget else None,
         "sqliteOperation": report.get("operation"),
         "geometryOperation": geometry_operation,
         "runtimeIndexOperation": runtime_index_operation,
@@ -354,7 +376,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("data-root", "inputs", "packages", "inventory", "output"):
         parser.add_argument("--" + flag, type=Path, required=True)
-    parser.add_argument("--minimum-free-gib", type=int, default=20)
+    parser.add_argument("--minimum-free-gib", type=int, default=MINIMUM_FREE_GIB)
     parser.add_argument("--consumer-preflight", action="store_true",
                         help="run existing Docker consumer validation in the local environment")
     parser.add_argument("--geometry-probes", type=Path, help="Pinned consumer expectations for enabled geometry providers")
