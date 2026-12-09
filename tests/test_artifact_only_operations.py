@@ -3,6 +3,7 @@
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.artifact_only_operations import (
     ADAPTERS,
@@ -42,12 +43,12 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         self.assertEqual(len(rows), 115)
         matrix = {row["sourceID"]: row for row in rows}
         self.assertIn("BKG municipality fingerprint", matrix["rnv"]["artifactReusePrerequisite"])
-        self.assertIn("unsupported", matrix["rnv"]["artifactPublication"])
+        self.assertIn("conditional detached rebuild", matrix["rnv"]["artifactPublication"])
         self.assertEqual(sum(row["scopedImplementation"] == "unsupported" for row in rows), 7)
         self.assertEqual(len({row["mergeGroup"] for row in rows if row["mergeGroup"]}), 7)
         self.assertEqual(len({row["sourceID"] for row in rows if row["mergeGroup"]}), 40)
         self.assertTrue(all(
-            row["artifactExecution"].startswith("planning-and-evidence-only")
+            row["artifactExecution"].startswith("independent SQLite backup")
             for row in rows if row["artifactAdapter"]
         ))
         self.assertEqual(matrix["kyiv"]["scopedImplementation"], "unsupported")
@@ -127,6 +128,51 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
             decision["reason"], "rnv-bkg-municipality-or-gateway-dependency-unproven",
         )
 
+    def test_rnv_dependency_change_blocks_reuse_but_allows_proven_rebuild_classification(self):
+        old = self._source(adapter="rnv-network-overlay", baseline=True)
+        new = self._source(adapter="rnv-network-overlay", dependencies=sha("new-generator-config"))
+        previous_source = Manifest.parse(evidence({"rnv": old}), baseline=True).sources["rnv"]
+        candidate_source = Manifest.parse(evidence({"rnv": new}), baseline=False).sources["rnv"]
+        reuse = classify_artifact_operation(
+            candidate_source, previous_source,
+            output_evidence_valid=True, output_reuse_verified=False,
+        )
+        self.assertEqual(reuse["operation"], "ARTIFACT_REBUILD")
+        self.assertEqual(reuse["reason"], "artifact-generator-or-configuration-changed")
+
+    def test_rnv_verified_bkg_dependency_change_allows_rebuild_but_not_reuse(self):
+        municipalities = [{
+            "code": "12345678", "name": "RNV", "state": "BW", "bbox": [8.0, 48.0, 9.0, 49.0],
+            "geometry": {"type": "Polygon", "coordinates": [[[8.0, 48.0], [9.0, 48.0],
+                                                                          [9.0, 49.0], [8.0, 48.0]]]},
+        }]
+        old_dependency = rnv_dependency_evidence(municipalities, "https://gateway.example/rnv")
+        changed_municipalities = [municipalities[0] | {
+            "geometry": {"type": "Polygon", "coordinates": [[[8.0, 48.0], [9.1, 48.0],
+                                                                          [9.1, 49.0], [8.0, 48.0]]]},
+        }]
+        new_dependency = rnv_dependency_evidence(changed_municipalities, "https://gateway.example/rnv")
+        old = self._source(adapter="rnv-network-overlay", baseline=True)
+        old["publishedOutputEvidence"].update({
+            "rnvDependencyEvidence": old_dependency,
+            "rnvDependencyFingerprint": old_dependency["fingerprint"],
+        })
+        new = self._source(adapter="rnv-network-overlay")
+        new_semantic = dict(new["semanticFingerprints"])
+        new_semantic.update({
+            "rnvDependencyEvidence": new_dependency,
+            "rnvDependencyFingerprint": new_dependency["fingerprint"],
+        })
+        new["semanticFingerprints"] = new_semantic
+        previous_source = Manifest.parse(evidence({"rnv": old}), baseline=True).sources["rnv"]
+        candidate_source = Manifest.parse(evidence({"rnv": new}), baseline=False).sources["rnv"]
+        decision = classify_artifact_operation(
+            candidate_source, previous_source,
+            output_evidence_valid=True, output_reuse_verified=False,
+        )
+        self.assertEqual(decision["operation"], "ARTIFACT_REBUILD")
+        self.assertEqual(decision["reason"], "rnv-bkg-or-gateway-dependency-changed")
+
     def test_calendar_and_structural_changes_have_distinct_artifact_operations(self):
         old = self._source(baseline=True)
         previous = Manifest.parse(evidence({"netherlands": old}), baseline=True).sources["netherlands"]
@@ -166,8 +212,52 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         self.assertEqual(plan["sqliteOperation"], Operation.NOOP)
         self.assertEqual(plan["artifactOperation"], "ARTIFACT_REBUILD")
         self.assertTrue(plan["artifactOnly"])
-        self.assertEqual(plan["candidateReadiness"], "BLOCKED_ARTIFACT_PUBLICATION_UNSUPPORTED")
-        self.assertFalse(plan["artifactPublicationSupported"])
+        self.assertEqual(plan["candidateReadiness"], "READY_FOR_ARTIFACT_ONLY_ASSEMBLY")
+        self.assertTrue(plan["artifactPublicationSupported"])
+
+    def test_changed_kyiv_surface_requires_full_rebuild_but_unchanged_kyiv_does_not_block_other_artifacts(self):
+        def artifact_source(source_id, adapter_id, *, baseline):
+            value = source(source_id, baseline=baseline, operations=["REUSE", "SCOPED_UPDATE"])
+            value.update({
+                "sourceRole": ADAPTERS[adapter_id].role,
+                "expectsSqlTripOwnership": adapter_id == "kyiv-external-package",
+                "sqlOwnershipWitness": baseline if adapter_id == "kyiv-external-package" else False,
+                "namespace": {"identifierPrefix": "kyiv:"},
+                "artifactAdapter": adapter_id,
+                "artifactDependencies": sha("artifact-dependencies"),
+                "artifactOperations": ["REUSE", "CALENDAR_ONLY", "ARTIFACT_REBUILD"] if baseline else None,
+            })
+            if baseline:
+                value["publishedOutputEvidence"] = {"artifactEvidenceVerified": True, "artifactReuseVerified": True}
+            return value
+
+        old = {
+            "kyiv": artifact_source("kyiv", "kyiv-external-package", baseline=True),
+            "rnv": self._source(adapter="rnv-network-overlay", baseline=True),
+        }
+        current = {
+            "kyiv": artifact_source("kyiv", "kyiv-external-package", baseline=False),
+            "rnv": self._source(adapter="rnv-network-overlay"),
+        }
+        baseline = Manifest.parse(evidence(old), baseline=True)
+        candidate = Manifest.parse(evidence(current), baseline=False)
+        with patch("scripts.incremental_build_planner.artifact_source_decision", side_effect=lambda src, _prev, _e:
+                   {"operation": "ARTIFACT_REBUILD", "reason": "fixture-change", "blockers": []}
+                   if src.artifact_adapter == "rnv-network-overlay" else
+                   {"operation": "REUSE", "reason": "unchanged", "blockers": []}):
+            other_source_plan = build_plan(candidate, baseline, set(old), set())
+        self.assertEqual(other_source_plan["operation"], Operation.NOOP)
+        self.assertTrue(other_source_plan["artifactOnly"])
+
+        current["kyiv"] = artifact_source("kyiv", "kyiv-external-package", baseline=False)
+        candidate = Manifest.parse(evidence(current), baseline=False)
+        with patch("scripts.incremental_build_planner.artifact_source_decision", return_value={
+            "operation": "ARTIFACT_REBUILD", "reason": "fixture-change", "blockers": [],
+        }):
+            kyiv_plan = build_plan(candidate, baseline, set(old), set())
+        self.assertEqual(kyiv_plan["operation"], Operation.FULL_REBUILD)
+        self.assertTrue(any("kyiv:unified-sqlite-and-dependent-stop-artifacts" in reason
+                            for reason in kyiv_plan["fullRebuildReasons"]))
 
     def test_json_artifact_semantics_are_content_stable_but_keep_geometry_and_metadata(self):
         dependencies = {key: sha(key) for key in ("config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar")}

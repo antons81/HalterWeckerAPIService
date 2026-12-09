@@ -451,6 +451,30 @@ def classify_artifact_operation(
         return {"operation": "UNSUPPORTED", "reason": "artifact-dependency-fingerprint-unproven", "blockers": ["artifact-dependency-fingerprint-unproven"]}
     if source.artifact_dependencies != previous.artifact_dependencies:
         return {"operation": "ARTIFACT_REBUILD", "reason": "artifact-generator-or-configuration-changed", "blockers": []}
+    if adapter_id == "rnv-network-overlay":
+        old_output = previous.published_output_evidence or {}
+        old_dependency = old_output.get("rnvDependencyEvidence")
+        if old_dependency is None:
+            old_dependency = {
+                "schemaVersion": 1,
+                "bkgMunicipalitySHA256": old_output.get("rnvBkgMunicipalitySHA256"),
+                "gatewayURLSHA256": old_output.get("rnvGatewayURLSHA256"),
+                "fingerprint": old_output.get("rnvDependencyFingerprint"),
+            }
+        new_dependency = (source.semantic_fingerprints or {}).get("rnvDependencyEvidence")
+        if validate_rnv_dependency_evidence(old_dependency) and validate_rnv_dependency_evidence(new_dependency):
+            if old_dependency["fingerprint"] != new_dependency["fingerprint"]:
+                semantic = source.semantic_fingerprints or {}
+                if (source.archive.status != "verified"
+                        or semantic.get("status") != "verified"
+                        or semantic.get("unsupportedDependencies") != []):
+                    return {"operation": "UNSUPPORTED", "reason": "rnv-rebuild-input-dependency-unverified",
+                            "blockers": ["rnv-rebuild-input-dependency-unverified"]}
+                if "ARTIFACT_REBUILD" not in (previous.artifact_operations or ()):
+                    return {"operation": "UNSUPPORTED", "reason": "rnv-artifact-rebuild-not-authorized-by-baseline",
+                            "blockers": ["rnv-artifact-rebuild-not-authorized-by-baseline"]}
+                return {"operation": "ARTIFACT_REBUILD", "reason": "rnv-bkg-or-gateway-dependency-changed",
+                        "blockers": []}
     window_changed = bool(
         adapter.calendar_mode in {"DATED_SCHEDULE", "ROLLING_CALENDAR"}
         and source.window is not None

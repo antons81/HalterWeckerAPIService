@@ -255,6 +255,7 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
         changed_rnv = dict(payload["sources"]["rnv"])
         changed_rnv_semantics = dict(changed_rnv["semanticFingerprints"])
         changed_rnv_semantics["rnvDependencyFingerprint"] = changed_rnv_evidence["fingerprint"]
+        changed_rnv_semantics["rnvDependencyEvidence"] = changed_rnv_evidence
         changed_rnv_semantics["providerSpecificFingerprint"] = upstream.digest({
             "base": changed_rnv_semantics.get("providerSpecificFingerprint"),
             "rnvDependencyFingerprint": changed_rnv_evidence["fingerprint"],
@@ -267,6 +268,5 @@ class Phase55GeneratorCycleTests(unittest.TestCase):
         verified = reuse.verified_baseline(release, baseline, changed_manifest, repository)
         changed_plan = build_plan(changed_manifest, verified, inventory, set())
         self.assertEqual(changed_plan["sqliteOperation"], Operation.NOOP)
-        self.assertEqual(changed_plan["artifactSources"]["rnv"]["operation"], "UNSUPPORTED")
-        self.assertIn("rnv:artifact-semantic-change-unverified",
-                      changed_plan["artifactBlockers"])
+        self.assertEqual(changed_plan["artifactSources"]["rnv"]["operation"], "ARTIFACT_REBUILD")
+        self.assertFalse(changed_plan["artifactBlockers"])

@@ -397,15 +397,21 @@ def source_matrix(repository: Path):
             artifact_reuse_prerequisite = (
                 "sealed BKG municipality fingerprint and runtime gateway URL fingerprint in baseline and candidate"
             )
-            artifact_publication = "unsupported-without-independent-atomic-release-publication"
-            artifact_execution = "planning-and-evidence-only; no artifact-only publisher"
+            artifact_publication = (
+                "conditional detached rebuild; fresh input receipt, BKG/gateway dependency proof, "
+                "sealed owned outputs, and consumer preflight required"
+            )
+            artifact_execution = "independent SQLite backup; rebuild changed outputs; reuse sealed immutable files"
         else:
             artifact_reuse_prerequisite = (
                 "verified semantic inputs, unchanged generator/config dependencies, sealed outputs, "
                 "and consumer/calendar proof"
             )
-            artifact_publication = "unsupported-without-independent-atomic-release-publication"
-            artifact_execution = "planning-and-evidence-only; no artifact-only publisher"
+            artifact_publication = (
+                "conditional detached whole-release assembly; disk guard, release consistency, "
+                "and consumer preflight required"
+            )
+            artifact_execution = "independent SQLite backup; rebuild changed outputs; reuse sealed immutable files"
         sqlite_operations = (
             "REUSE|CALENDAR_ONLY|SCOPED_UPDATE"
             if sql and scoped["implementationSupported"] else
@@ -416,7 +422,11 @@ def source_matrix(repository: Path):
             remaining_blockers = [artifact_publication]
             if artifact_adapter.adapter_id == "rnv-network-overlay":
                 remaining_blockers.append(
-                    "changed RNV dependencies remain fail-closed until a safe independent rebuild is proven"
+                    "REUSE requires matching published and current BKG municipality and gateway fingerprints"
+                )
+            if key in {"kyiv", "kyiv-systems", "kyiv:supplemental-stop-catalog"}:
+                remaining_blockers.append(
+                    "changed Kyiv inputs require FULL_REBUILD_REQUIRED until SQL and dependent stop-data outputs are atomic"
                 )
         elif sql and not scoped["implementationSupported"]:
             remaining_blockers = list(scoped["reasons"])

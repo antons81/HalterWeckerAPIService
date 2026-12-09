@@ -327,6 +327,7 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
             rnv_evidence = receipt.get("rnvDependencyEvidence")
             if validate_rnv_dependency_evidence(rnv_evidence):
                 semantic["rnvDependencyFingerprint"] = rnv_evidence["fingerprint"]
+                semantic["rnvDependencyEvidence"] = rnv_evidence
                 semantic["providerSpecificFingerprint"] = digest({
                     "base": semantic.get("providerSpecificFingerprint"),
                     "rnvDependencyFingerprint": rnv_evidence["fingerprint"],
@@ -545,6 +546,7 @@ def make_evidence(release, repository, metadata):
             prior_evidence["rnvDependencyFingerprint"] = rnv_dependency["fingerprint"]
             prior_evidence["rnvBkgMunicipalitySHA256"] = rnv_dependency["bkgMunicipalitySHA256"]
             prior_evidence["rnvGatewayURLSHA256"] = rnv_dependency["gatewayURLSHA256"]
+            prior_evidence["rnvDependencyEvidence"] = rnv_dependency
         entry["publishedOutputEvidence"] = prior_evidence
         try:
             paths = output_paths_for_source(source_id, adapter.adapter_id, repository, release, receipt)

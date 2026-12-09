@@ -523,6 +523,7 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         if validate_rnv_dependency_evidence(dependency_evidence):
             dependency_fingerprint = dependency_evidence["fingerprint"]
             current_semantics["rnvDependencyFingerprint"] = dependency_fingerprint
+            current_semantics["rnvDependencyEvidence"] = dependency_evidence
             current_semantics["providerSpecificFingerprint"] = digest({
                 "base": current_semantics.get("providerSpecificFingerprint"),
                 "rnvDependencyFingerprint": dependency_fingerprint,

@@ -118,7 +118,7 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         changed = self.plan(change="new ZIP")
         self.assertEqual(changed["sqliteOperation"], Operation.NOOP)
         self.assertEqual(changed["artifactOperation"], "ARTIFACT_REBUILD")
-        self.assertEqual(changed["candidateReadiness"], "BLOCKED_ARTIFACT_PUBLICATION_UNSUPPORTED")
+        self.assertEqual(changed["candidateReadiness"], "READY_FOR_ARTIFACT_ONLY_ASSEMBLY")
 
         uncovered = self.plan(proves_window=False)
         self.assertEqual(uncovered["sqliteOperation"], Operation.NOOP)
