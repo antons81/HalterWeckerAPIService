@@ -11,9 +11,11 @@ except ImportError:
     from austrian_rollover import build_window_scoped_archive
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -32,7 +34,7 @@ if __package__:
         service_window, update_terminal_stops,
     )
     from .build_stop_packages import load_cities, load_gtfs_archive, nl_city_ids
-    from .artifact_provenance import artifact_provenance
+    from .artifact_provenance import artifact_provenance, file_artifact_provenance
     from .austrian_sources import DEFAULT_REGISTRY, load_austrian_sources, public_stop_id
     from .gtfs_agency import agency_scoped_archive
 
@@ -70,7 +72,7 @@ else:
         service_window, update_terminal_stops,
     )
     from build_stop_packages import load_cities, load_gtfs_archive, nl_city_ids
-    from artifact_provenance import artifact_provenance
+    from artifact_provenance import artifact_provenance, file_artifact_provenance
     from austrian_sources import DEFAULT_REGISTRY, load_austrian_sources, public_stop_id
     from gtfs_agency import agency_scoped_archive
 
@@ -107,6 +109,70 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 from scripts.static_departures_fallback import FALLBACK_PROFILE, excluded_fallback_providers
+
+
+def _record_austrian_rollover_evidence(
+    manifest_path: Path,
+    evidence_by_source: Mapping[str, dict[str, object]],
+) -> None:
+    manifest_path = Path(manifest_path)
+    try:
+        mode = manifest_path.lstat().st_mode
+    except FileNotFoundError as error:
+        raise ValueError("Austrian artifact manifest disappeared before rollover evidence commit") from error
+    if not stat.S_ISREG(mode):
+        raise ValueError("Austrian artifact manifest must be a regular file")
+
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Austrian artifact manifest contains duplicate field {key!r}")
+            result[key] = value
+        return result
+
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    entries = payload.get("sources") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("Austrian artifact manifest has no sources array")
+    indexed = {}
+    for entry in entries:
+        source_id = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(source_id, str) or source_id in indexed:
+            raise ValueError("Austrian artifact manifest contains an invalid or duplicate source")
+        indexed[source_id] = entry
+    if set(evidence_by_source) - set(indexed):
+        raise ValueError("Austrian rollover evidence references a missing source")
+
+    changed = False
+    for source_id, evidence in evidence_by_source.items():
+        entry = indexed[source_id]
+        existing = entry.get("rolloverPreparationEvidence")
+        if existing is not None and existing != evidence:
+            raise ValueError(f"Conflicting Austrian rollover preparation evidence for {source_id}")
+        if existing is None:
+            entry["rolloverPreparationEvidence"] = evidence
+            changed = True
+    if not changed:
+        return
+
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".austrian-artifacts-", dir=manifest_path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), stat.S_IMODE(mode))
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, manifest_path)
+        directory_descriptor = os.open(manifest_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -798,6 +864,17 @@ def import_austrian_gtfs(
 ) -> set[str]:
     registry = load_austrian_sources(registry_path)
     inputs = resolve_austrian_artifact_components(registry, gtfs_dir, artifacts_manifest)
+    manifest_entries: dict[str, dict[str, object]] = {}
+    rollover_receipts: dict[str, dict[str, object]] = {}
+    generator_fingerprints = {
+        "importer": file_artifact_provenance(Path(__file__))[0],
+        "rolloverBuilder": file_artifact_provenance(Path(__file__).with_name("austrian_rollover.py"))[0],
+    }
+    if artifacts_manifest is not None:
+        manifest_payload = json.loads(Path(artifacts_manifest).read_text(encoding="utf-8"))
+        manifest_entries = {
+            str(entry["source"]): entry for entry in manifest_payload["sources"]
+        }
     if (window_start is None) != (window_through is None):
         raise ValueError("Austrian import requires both window_start and window_through")
     if window_start is not None and window_through < window_start:
@@ -834,6 +911,41 @@ def import_austrian_gtfs(
                         component_paths, filtered, window_start, window_through,
                     ),
                 )
+                if artifacts_manifest is not None:
+                    source_entry = manifest_entries.get(source_id)
+                    if source_entry is None:
+                        raise ValueError(f"Austrian artifact manifest is missing source {source_id}")
+                    source_components = source_entry.get("componentSources")
+                    if not isinstance(source_components, list) or not source_components:
+                        source_components = [source_entry]
+                    source_components = sorted(source_components, key=lambda item: int(item["year"]))
+                    if len(source_components) != len(component_paths):
+                        raise ValueError(f"Austrian component provenance count changed for {source_id}")
+                    input_components = []
+                    for component_path, component_record in zip(component_paths, source_components):
+                        digest, size = file_artifact_provenance(component_path)
+                        if digest != component_record.get("sha256") or size != component_record.get("size"):
+                            raise ValueError(f"Austrian component provenance changed for {source_id}")
+                        input_components.append({
+                            "componentID": str(component_record.get("componentID", component_record["year"])),
+                            "year": int(component_record["year"]),
+                            "sha256": digest,
+                            "size": size,
+                        })
+                    prepared_digest, prepared_size = file_artifact_provenance(filtered)
+                    rollover_receipts[source_id] = {
+                        "schemaVersion": 1,
+                        "generatorFingerprints": generator_fingerprints,
+                        "providerConfigurationSHA256": hashlib.sha256(json.dumps(
+                            source, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                        ).encode("utf-8")).hexdigest(),
+                        "requestedWindow": evidence["requestedWindow"],
+                        "serviceWindowStart": evidence["serviceWindowStart"],
+                        "inputComponents": input_components,
+                        "preparedArchive": {"sha256": prepared_digest, "size": prepared_size},
+                        "calendarResolution": evidence["calendarResolution"],
+                        "identityResolution": evidence["identityResolution"],
+                    }
                 component_start = date.fromisoformat(str(evidence["serviceWindowStart"]))
                 service_window_start = min(service_window_start, component_start)
                 with load_gtfs_archive(str(filtered)) as archive:
@@ -885,6 +997,8 @@ def import_austrian_gtfs(
                     "exact-stop-with-parent-fallback",
                     "Europe/Vienna",
                 )
+    if artifacts_manifest is not None and rollover_receipts:
+        _record_austrian_rollover_evidence(Path(artifacts_manifest), rollover_receipts)
     return imported_city_ids
 
 

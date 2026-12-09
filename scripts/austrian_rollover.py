@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -274,15 +275,94 @@ def validate_austrian_component(path: Path) -> None:
         raise ValueError("Austrian feed has no dated calendar evidence")
 
 
-def _insert_record(connection: sqlite3.Connection, table: str, row: dict[str, str]) -> None:
+def _merge_annual_identity_row(
+    table: str, previous: dict[str, str], incoming: dict[str, str],
+) -> tuple[dict[str, str] | None, str, list[str]]:
+    changed = sorted(
+        field for field in set(previous) | set(incoming)
+        if previous.get(field, "") != incoming.get(field, "")
+    )
+    if table == "stops.txt":
+        display_fields = {"stop_name", "stop_desc", "tts_stop_name", "stop_url"}
+        stable_fields = {
+            "stop_code", "location_type", "parent_station", "platform_code", "level_id",
+            "wheelchair_boarding", "vehicle_type",
+        }
+        coordinates = (previous.get("stop_lat", ""), previous.get("stop_lon", ""))
+        try:
+            latitude, longitude = float(coordinates[0]), float(coordinates[1])
+        except (TypeError, ValueError):
+            return None, "", changed
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            return None, "", changed
+        if any(previous.get(field, "") != incoming.get(field, "") for field in stable_fields):
+            return None, "", changed
+        if set(changed) <= display_fields:
+            return incoming, "stop-display-metadata", changed
+    elif table == "routes.txt":
+        display_fields = {
+            "route_short_name", "route_long_name", "route_desc", "route_url",
+            "route_color", "route_text_color", "route_sort_order",
+        }
+        if set(changed) <= display_fields:
+            return incoming, "route-display-metadata", changed
+    elif table == "agency.txt":
+        display_fields = {"agency_name", "agency_phone", "agency_email", "agency_fare_url"}
+        if set(changed) <= display_fields:
+            return incoming, "agency-contact-metadata", changed
+    elif table == "trips.txt":
+        ignored_fields = {"service_id", "block_id", "_rollover_sources", "_rollover_component"}
+        previous_identity = {key: value for key, value in previous.items() if key not in ignored_fields}
+        incoming_identity = {key: value for key, value in incoming.items() if key not in ignored_fields}
+        if previous_identity == incoming_identity:
+            sources = []
+            for value in (previous.get("_rollover_sources", ""), incoming.get("_rollover_sources", "")):
+                try:
+                    decoded = json.loads(value) if value else []
+                except (TypeError, json.JSONDecodeError):
+                    return None, "", changed
+                if not isinstance(decoded, list):
+                    return None, "", changed
+                sources.extend(decoded)
+            unique_sources = {
+                (int(source[0]), str(source[1]))
+                for source in sources
+                if isinstance(source, list) and len(source) == 2
+            }
+            if not unique_sources:
+                return None, "", changed
+            trip_id = incoming.get("trip_id", "")
+            merged = dict(incoming)
+            merged["service_id"] = "__hw_trip_" + hashlib.sha256(trip_id.encode("utf-8")).hexdigest()
+            merged["_rollover_sources"] = json.dumps(
+                [[index, service_id] for index, service_id in sorted(unique_sources)],
+                separators=(",", ":"),
+            )
+            merged["_rollover_component"] = str(max(index for index, _service_id in unique_sources))
+            return merged, "identical-trip-across-components", changed
+    elif table == "transfers.txt":
+        if set(changed) <= {"service_id"}:
+            return incoming, "unused-transfer-service-metadata", changed
+    return None, "", changed
+
+
+def _insert_record(
+    connection: sqlite3.Connection,
+    table: str,
+    row: dict[str, str],
+    *,
+    component_index: int | None = None,
+    identity_resolutions: list[dict[str, object]] | None = None,
+) -> None:
     keys = TABLE_KEYS[table]
     is_default_agency = keys == ("agency_id",) and not row.get("agency_id", "")
-    if not is_default_agency and any(not row.get(field, "") for field in keys):
+    required_keys = keys[:2] if table == "transfers.txt" else keys
+    if not is_default_agency and any(not row.get(field, "") for field in required_keys):
         return
     if is_default_agency:
         key = ("default-agency",)
     else:
-        key = tuple(row[field] for field in keys)
+        key = tuple(row.get(field, "") for field in keys)
     encoded_key = json.dumps(key, ensure_ascii=False, separators=(",", ":"))
     payload = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     existing = connection.execute(
@@ -290,7 +370,23 @@ def _insert_record(connection: sqlite3.Connection, table: str, row: dict[str, st
     ).fetchone()
     if existing is not None:
         if existing[0] != payload:
-            raise ValueError(f"Austrian annual components conflict in {table} for identifier {key!r}")
+            previous = json.loads(existing[0])
+            merged, resolution, changed_fields = _merge_annual_identity_row(table, previous, row)
+            if merged is None:
+                raise ValueError(f"Austrian annual components conflict in {table} for identifier {key!r}")
+            merged_payload = json.dumps(merged, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            connection.execute(
+                "UPDATE records SET payload=? WHERE table_name=? AND record_key=?",
+                (merged_payload, table, encoded_key),
+            )
+            if identity_resolutions is not None:
+                identity_resolutions.append({
+                    "table": table,
+                    "keyFingerprint": hashlib.sha256(encoded_key.encode("utf-8")).hexdigest()[:16],
+                    "resolution": resolution,
+                    "changedFields": changed_fields,
+                    "componentIndex": component_index,
+                })
         return
     connection.execute(
         "INSERT INTO records(table_name, record_key, payload) VALUES (?, ?, ?)",
@@ -316,6 +412,26 @@ def build_window_scoped_archive(
         }
         for component_index, dates in evidence["activeServicesByComponent"].items()
     }
+    service_components: dict[str, set[int]] = {}
+    raw_service_ids: set[str] = set()
+    for component_index, component in enumerate(components):
+        for table in ("calendar.txt", "calendar_dates.txt", "trips.txt"):
+            for _row_headers, row in _rows(component, table):
+                service_id = row.get("service_id", "")
+                if service_id:
+                    raw_service_ids.add(service_id)
+                if table == "trips.txt" and service_id in services_by_component.get(component_index, set()):
+                    service_components.setdefault(service_id, set()).add(component_index)
+    service_id_map: dict[tuple[int, str], str] = {}
+    for service_id, indexes in service_components.items():
+        for component_index in indexes:
+            output_service_id = service_id
+            if len(indexes) > 1:
+                digest = hashlib.sha256(service_id.encode("utf-8")).hexdigest()
+                output_service_id = f"__hw_component_{component_index}_{digest}"
+                if output_service_id in raw_service_ids:
+                    raise ValueError("Austrian generated service identifier collides with an upstream identifier")
+            service_id_map[(component_index, service_id)] = output_service_id
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary_root = Path(tempfile.mkdtemp(prefix=".austrian-window-", dir=output.parent))
     index_path = temporary_root / "records.sqlite"
@@ -330,6 +446,7 @@ def build_window_scoped_archive(
             connection.execute("CREATE TABLE records(table_name TEXT, record_key TEXT, payload TEXT, PRIMARY KEY(table_name, record_key)) WITHOUT ROWID")
 
             headers: dict[str, list[str]] = {}
+            identity_resolutions: list[dict[str, object]] = []
 
             def absorb(table: str, paths_to_read: Iterable[Path], predicate=None, *, collect=True):
                 for component_index, component in enumerate(paths_to_read):
@@ -339,7 +456,10 @@ def build_window_scoped_archive(
                             if field not in merged_headers:
                                 merged_headers.append(field)
                         if predicate is None or predicate(row, component_index):
-                            _insert_record(connection, table, row)
+                            _insert_record(
+                                connection, table, row, component_index=component_index,
+                                identity_resolutions=identity_resolutions,
+                            )
                 connection.commit()
                 cursor = connection.execute(
                     "SELECT payload FROM records WHERE table_name=? ORDER BY record_key", (table,),
@@ -350,51 +470,107 @@ def build_window_scoped_archive(
                     "SELECT COUNT(*) FROM records WHERE table_name=?", (table,),
                 ).fetchone()[0]
 
-            all_stops = absorb("stops.txt", components)
-            stop_ids = {row.get("stop_id", "") for row in all_stops}
             for table in ("calendar.txt", "calendar_dates.txt"):
                 for component in components:
                     for field in _headers(component, table):
                         merged_headers = headers.setdefault(table, [])
                         if field not in merged_headers:
                             merged_headers.append(field)
-            for component_index, component in enumerate(components):
-                service_ids = services_by_component.get(component_index, set())
-                for _row_headers, row in _rows(component, "calendar.txt"):
-                    if row.get("service_id") in service_ids:
-                        _insert_record(connection, "calendar.txt", row)
-                for _row_headers, row in _rows(component, "calendar_dates.txt"):
-                    if row.get("service_id") in service_ids:
-                        day = _parse_yyyymmdd(row.get("date", ""), "calendar_dates.txt")
-                        if service_start <= day <= end:
-                            _insert_record(connection, "calendar_dates.txt", row)
-            connection.commit()
 
             selected_trip_ids_by_component: dict[int, set[str]] = {
                 index: set() for index in range(len(components))
             }
 
             def select_trips(row, component_index):
-                if row.get("service_id") not in services_by_component.get(component_index, set()):
+                raw_service_id = row.get("service_id", "")
+                if raw_service_id not in services_by_component.get(component_index, set()):
                     return False
-                if row.get("trip_id"):
-                    selected_trip_ids_by_component[component_index].add(row["trip_id"])
+                trip_id = row.get("trip_id", "")
+                if trip_id:
+                    selected_trip_ids_by_component[component_index].add(trip_id)
+                row["_rollover_sources"] = json.dumps([[component_index, raw_service_id]], separators=(",", ":"))
+                row["_rollover_component"] = str(component_index)
+                row["service_id"] = service_id_map[(component_index, raw_service_id)]
                 return True
 
             trips = absorb("trips.txt", components, select_trips)
             trip_ids = {row.get("trip_id", "") for row in trips}
             route_ids = {row.get("route_id", "") for row in trips if row.get("route_id")}
-            selected_services = set().union(*services_by_component.values()) if services_by_component else set()
-            for service_id in selected_services:
-                has_calendar = False
-                for (payload,) in connection.execute(
-                    "SELECT payload FROM records WHERE table_name IN ('calendar.txt','calendar_dates.txt')",
-                ):
-                    if json.loads(payload).get("service_id") == service_id:
-                        has_calendar = True
-                        break
-                if not has_calendar:
-                    raise ValueError(f"Austrian active service has no calendar evidence: {service_id}")
+            trip_service_sources: dict[str, set[tuple[int, str]]] = {}
+            for row in trips:
+                output_service_id = row.get("service_id", "")
+                try:
+                    sources = json.loads(row.get("_rollover_sources", "[]"))
+                except json.JSONDecodeError as error:
+                    raise ValueError("Austrian trip has invalid source-service evidence") from error
+                normalized_sources = {
+                    (int(source[0]), str(source[1]))
+                    for source in sources
+                    if isinstance(source, list) and len(source) == 2
+                }
+                if not output_service_id or not normalized_sources:
+                    raise ValueError("Austrian selected trip has no service provenance")
+                trip_service_sources.setdefault(output_service_id, set()).update(normalized_sources)
+            selected_services = set(trip_service_sources)
+            generated_trip_services = {
+                service_id for service_id in selected_services if service_id.startswith("__hw_trip_")
+            }
+            if generated_trip_services & raw_service_ids:
+                raise ValueError("Austrian generated trip service identifier collides with an upstream identifier")
+
+            active_dates_by_service: dict[str, set[str]] = {service_id: set() for service_id in selected_services}
+            active_by_component = evidence["activeServicesByComponent"]
+            for output_service_id, sources in trip_service_sources.items():
+                for component_index, raw_service_id in sources:
+                    component_dates = active_by_component.get(str(component_index), {})
+                    for day, active_services in component_dates.items():
+                        if raw_service_id in active_services:
+                            active_dates_by_service[output_service_id].add(day)
+            if any(not dates for dates in active_dates_by_service.values()):
+                raise ValueError("Austrian selected trip has no active calendar dates in its source component")
+            calendar_rows = []
+            calendar_date_rows = []
+            for service_id in sorted(selected_services):
+                row = {field: "" for field in headers.get("calendar.txt", [])}
+                row.update({
+                    "service_id": service_id,
+                    **{field: "0" for field in WEEKDAYS},
+                    "start_date": service_start.strftime("%Y%m%d"),
+                    "end_date": end.strftime("%Y%m%d"),
+                })
+                calendar_rows.append(row)
+                calendar_date_rows.extend(
+                    {"service_id": service_id, "date": day.replace("-", ""), "exception_type": "1"}
+                    for day in sorted(active_dates_by_service[service_id])
+                )
+            service_mapping = sorted(
+                (component_index, raw_service_id, output_service_id)
+                for output_service_id, sources in trip_service_sources.items()
+                for component_index, raw_service_id in sources
+            )
+            calendar_resolution = {
+                "schemaVersion": 1,
+                "strategy": "exact-active-date-materialization",
+                "window": {"validFrom": service_start.isoformat(), "validThrough": end.isoformat()},
+                "serviceCount": len(selected_services),
+                "serviceDateCount": sum(len(days) for days in active_dates_by_service.values()),
+                "componentScopedServiceCount": sum(
+                    1 for (component_index, raw_service_id), output_service_id in service_id_map.items()
+                    if output_service_id != raw_service_id
+                ),
+                "sharedTripServiceCount": sum(service_id.startswith("__hw_trip_") for service_id in selected_services),
+                "mappingSHA256": hashlib.sha256(json.dumps(
+                    service_mapping, ensure_ascii=False, separators=(",", ":"),
+                ).encode("utf-8")).hexdigest(),
+                "serviceMappings": [
+                    {
+                        "componentIndex": component_index,
+                        "sourceServiceID": raw_service_id,
+                        "outputServiceID": output_service_id,
+                    }
+                    for component_index, raw_service_id, output_service_id in service_mapping
+                ],
+            }
 
             route_ids_by_component = {
                 index: {
@@ -421,27 +597,44 @@ def build_window_scoped_archive(
             }
             agencies = absorb(
                 "agency.txt", components,
-                lambda row, index: row.get("agency_id") in agency_ids_by_component[index]
-                or not agency_ids_by_component[index],
+                lambda row, index: bool(route_ids_by_component[index]) and (
+                    row.get("agency_id", "") in agency_ids_by_component[index]
+                    if agency_ids_by_component[index]
+                    else not row.get("agency_id", "")
+                ),
             )
             available_agencies = {row.get("agency_id", "") for row in agencies}
             if agency_ids - available_agencies:
                 raise ValueError(f"Austrian routes reference missing agencies: {sorted(agency_ids - available_agencies)[:8]}")
 
-            stop_time_count = absorb(
-                "stop_times.txt", components,
-                lambda row, index: row.get("trip_id") in selected_trip_ids_by_component[index], collect=False,
-            )
+            referenced_stops_by_component: dict[int, set[str]] = {
+                index: set() for index in range(len(components))
+            }
+
+            def select_stop_times(row, component_index):
+                if row.get("trip_id") not in selected_trip_ids_by_component[component_index]:
+                    return False
+                if row.get("stop_id"):
+                    referenced_stops_by_component[component_index].add(row["stop_id"])
+                return True
+
+            stop_time_count = absorb("stop_times.txt", components, select_stop_times, collect=False)
             if trip_ids and not stop_time_count:
                 raise ValueError("Austrian active trips have no stop_times")
-            referenced_stops = set()
+            referenced_stops = set().union(*referenced_stops_by_component.values())
+            all_stops = absorb(
+                "stops.txt", components,
+                lambda row, index: row.get("stop_id") in referenced_stops_by_component[index],
+            )
+            stop_ids = {row.get("stop_id", "") for row in all_stops}
             stop_times = (
                 json.loads(payload) for (payload,) in connection.execute(
                     "SELECT payload FROM records WHERE table_name='stop_times.txt' ORDER BY record_key",
                 )
             )
             for row in stop_times:
-                referenced_stops.add(row.get("stop_id", ""))
+                if not row.get("stop_id"):
+                    raise ValueError("Austrian active stop_times contain an empty stop_id")
             if referenced_stops - stop_ids:
                 raise ValueError(f"Austrian stop_times reference missing stops: {sorted(referenced_stops - stop_ids)[:8]}")
             if len(stop_ids) != len(all_stops):
@@ -463,12 +656,8 @@ def build_window_scoped_archive(
             selected = {
                 "agency.txt": agencies, "stops.txt": all_stops, "routes.txt": routes,
                 "trips.txt": trips,
-                "calendar.txt": [json.loads(payload) for (payload,) in connection.execute(
-                    "SELECT payload FROM records WHERE table_name='calendar.txt' ORDER BY record_key",
-                )],
-                "calendar_dates.txt": [json.loads(payload) for (payload,) in connection.execute(
-                    "SELECT payload FROM records WHERE table_name='calendar_dates.txt' ORDER BY record_key",
-                )],
+                "calendar.txt": calendar_rows,
+                "calendar_dates.txt": calendar_date_rows,
                 "stop_times.txt": (
                     json.loads(payload) for (payload,) in connection.execute(
                         "SELECT payload FROM records WHERE table_name='stop_times.txt' ORDER BY record_key",
@@ -497,6 +686,27 @@ def build_window_scoped_archive(
         import shutil
 
         shutil.rmtree(temporary_root)
+    resolution_summary: dict[str, dict[str, object]] = {}
+    for table in sorted({str(item["table"]) for item in identity_resolutions}):
+        entries = [item for item in identity_resolutions if item["table"] == table]
+        field_counts: dict[str, int] = {}
+        for item in entries:
+            for field in item["changedFields"]:
+                field_counts[field] = field_counts.get(field, 0) + 1
+        resolution_summary[table] = {
+            "count": len(entries),
+            "fieldChanges": dict(sorted(field_counts.items())),
+            "samples": entries[:5],
+        }
+    identity_resolution = {
+        "schemaVersion": 1,
+        "resolvedConflictCount": len(identity_resolutions),
+        "byTable": resolution_summary,
+        "evidenceSHA256": hashlib.sha256(json.dumps(
+            sorted(identity_resolutions, key=lambda item: (str(item["table"]), str(item["keyFingerprint"]))),
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest(),
+    }
     return evidence | {
         "requestedWindow": {"validFrom": start.isoformat(), "validThrough": end.isoformat()},
         "serviceWindowStart": service_start.isoformat(),
@@ -505,4 +715,6 @@ def build_window_scoped_archive(
         "selectedTripCount": len(trip_ids),
         "selectedStopTimeCount": stop_time_count,
         "componentCount": len(components),
+        "calendarResolution": calendar_resolution,
+        "identityResolution": identity_resolution,
     }

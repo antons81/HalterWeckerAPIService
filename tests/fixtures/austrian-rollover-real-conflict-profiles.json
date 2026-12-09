@@ -1,0 +1,62 @@
+[
+  {
+    "observation": "regional-stop-display-change",
+    "table": "stops.txt",
+    "changedFields": ["stop_name"],
+    "expectedResolution": "stop-display-metadata",
+    "before": {
+      "stop_id": "stop-redacted-01",
+      "stop_name": "Redacted stop name A",
+      "stop_lat": "48.0000",
+      "stop_lon": "16.0000",
+      "location_type": "0",
+      "parent_station": "",
+      "platform_code": "",
+      "wheelchair_boarding": "0"
+    },
+    "after": {
+      "stop_id": "stop-redacted-01",
+      "stop_name": "Redacted stop name B",
+      "stop_lat": "48.0000",
+      "stop_lon": "16.0000",
+      "location_type": "0",
+      "parent_station": "",
+      "platform_code": "",
+      "wheelchair_boarding": "0"
+    }
+  },
+  {
+    "observation": "regional-route-display-change",
+    "table": "routes.txt",
+    "changedFields": ["route_long_name"],
+    "expectedResolution": "route-display-metadata",
+    "before": {
+      "route_id": "route-redacted-01",
+      "agency_id": "agency-redacted-01",
+      "route_type": "3",
+      "route_long_name": "Redacted route name A"
+    },
+    "after": {
+      "route_id": "route-redacted-01",
+      "agency_id": "agency-redacted-01",
+      "route_type": "3",
+      "route_long_name": "Redacted route name B"
+    }
+  },
+  {
+    "observation": "regional-route-agency-change",
+    "table": "routes.txt",
+    "changedFields": ["agency_id"],
+    "expectedResolution": "fail-closed",
+    "before": {
+      "route_id": "route-redacted-02",
+      "agency_id": "agency-redacted-A",
+      "route_type": "3"
+    },
+    "after": {
+      "route_id": "route-redacted-02",
+      "agency_id": "agency-redacted-B",
+      "route_type": "3"
+    }
+  }
+]

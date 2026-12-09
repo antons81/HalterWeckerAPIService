@@ -16,6 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from austrian_rollover import (
     AustrianCalendarCoverageError,
+    _merge_annual_identity_row,
     build_window_scoped_archive,
     calendar_window_evidence,
     max_stop_time_day_offset,
@@ -25,6 +26,7 @@ from gtfs_source_cache import GTFSArtifactCache
 from download_austrian_gtfs import download_calendar_valid_source, preserve_cached_sources
 from build_german_departure_index import connect, populate_active_services
 from normalized_provider_artifact import classify_semantic_change, combine_semantic_fingerprints, fingerprint_gtfs_archive
+from austrian_sources import load_austrian_sources
 from scripts.incremental_build_planner import Manifest, Operation, build_plan
 from scripts.artifact_provenance import canonical_content_provenance
 from tests.test_incremental_build_planner import evidence as planner_evidence, source as planner_source
@@ -95,6 +97,31 @@ class AustrianRolloverTests(unittest.TestCase):
         with zipfile.ZipFile(path) as archive:
             return list(csv.DictReader(io.TextIOWrapper(archive.open(table), encoding="utf-8")))
 
+    @staticmethod
+    def rewrite_table(path, table, transform):
+        temporary = path.with_suffix(".rewritten.zip")
+        with zipfile.ZipFile(path) as source, zipfile.ZipFile(
+            temporary, "w", compression=zipfile.ZIP_DEFLATED,
+        ) as destination:
+            for name in source.namelist():
+                if name != table:
+                    destination.writestr(name, source.read(name))
+                    continue
+                with source.open(name) as raw, io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as text:
+                    reader = csv.DictReader(text)
+                    fields = list(reader.fieldnames or [])
+                    records = [transform(dict(row)) for row in reader]
+                    for row in records:
+                        for field in row:
+                            if field not in fields:
+                                fields.append(field)
+                output = io.StringIO(newline="")
+                writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+                writer.writeheader()
+                writer.writerows(records)
+                destination.writestr(name, output.getvalue().encode("utf-8"))
+        temporary.replace(path)
+
     def test_calendar_window_crosses_year_boundary_with_full_daily_coverage(self):
         old = self.archive("2026", "20261101", "20261212")
         new = self.archive("2027", "20261213", "20271231")
@@ -124,7 +151,7 @@ class AustrianRolloverTests(unittest.TestCase):
 
         self.assertEqual(evidence["componentCount"], 2)
         self.assertEqual([row["trip_id"] for row in self.rows(output, "trips.txt")], ["new-trip"])
-        self.assertEqual([row["stop_id"] for row in self.rows(output, "stops.txt")], ["stop-2026", "stop-2027"])
+        self.assertEqual([row["stop_id"] for row in self.rows(output, "stops.txt")], ["stop-2027"])
         self.assertEqual(len(self.rows(output, "stop_times.txt")), 1)
 
     def test_window_fully_after_rollover_excludes_old_schedule_rows(self):
@@ -146,6 +173,231 @@ class AustrianRolloverTests(unittest.TestCase):
 
         self.assertFalse(output.exists())
         self.assertEqual(list(self.root.glob(".austrian-window-*")), [])
+
+    def test_unreferenced_annual_stop_conflict_does_not_block_selected_component(self):
+        old = self.archive(
+            "2026", "20261101", "20261212", service_id="old-service", trip_id="old-trip",
+            stop_id="shared-stop",
+        )
+        new = self.archive(
+            "2027", "20261210", "20271231", service_id="new-service", trip_id="new-trip",
+            stop_id="shared-stop",
+        )
+        with zipfile.ZipFile(old) as archive:
+            old_tables = {name: archive.read(name) for name in archive.namelist()}
+        old_tables["stops.txt"] = b"stop_id,stop_name,stop_lat,stop_lon\nshared-stop,Old Stop,47,15\n"
+        old.write_bytes(b"")
+        with zipfile.ZipFile(old, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, payload in old_tables.items():
+                archive.writestr(name, payload)
+
+        output = self.root / "unreferenced-stop-conflict.zip"
+        build_window_scoped_archive([old, new], output, date(2026, 12, 12), date(2026, 12, 14))
+
+        self.assertEqual(self.rows(output, "trips.txt")[0]["trip_id"], "new-trip")
+        self.assertEqual(self.rows(output, "stops.txt"), [{
+            "stop_id": "shared-stop", "stop_name": "2027", "stop_lat": "48", "stop_lon": "16",
+        }])
+
+    def test_referenced_annual_stop_identity_conflict_fails_closed(self):
+        old = self.archive(
+            "2026", "20261101", "20261212", service_id="old-service", trip_id="old-trip",
+            stop_id="shared-stop",
+        )
+        new = self.archive(
+            "2027", "20261212", "20271231", service_id="new-service", trip_id="new-trip",
+            stop_id="shared-stop",
+        )
+        with zipfile.ZipFile(old) as archive:
+            old_tables = {name: archive.read(name) for name in archive.namelist()}
+        old_tables["stops.txt"] = b"stop_id,stop_name,stop_lat,stop_lon\nshared-stop,Old Stop,47,15\n"
+        old.write_bytes(b"")
+        with zipfile.ZipFile(old, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, payload in old_tables.items():
+                archive.writestr(name, payload)
+
+        output = self.root / "referenced-stop-conflict.zip"
+        with self.assertRaisesRegex(ValueError, "conflict in stops"):
+            build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        self.assertFalse(output.exists())
+        self.assertEqual(list(self.root.glob(".austrian-window-*")), [])
+
+    def test_same_physical_stop_display_update_is_resolved_and_recorded(self):
+        old = self.archive("2026", "20261101", "20261211", stop_id="stable-stop")
+        new = self.archive("2027", "20261212", "20271231", stop_id="stable-stop")
+        output = self.root / "stop-display-update.zip"
+
+        evidence = build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        self.assertEqual(self.rows(output, "stops.txt")[0]["stop_name"], "2027")
+        self.assertEqual(evidence["identityResolution"]["byTable"]["stops.txt"]["count"], 1)
+        self.assertEqual(evidence["identityResolution"]["byTable"]["stops.txt"]["samples"][0]["resolution"], "stop-display-metadata")
+
+    def test_shared_service_id_is_component_scoped_to_prevent_cross_year_trip_leakage(self):
+        old = self.archive(
+            "2026", "20261101", "20261212", service_id="TA", trip_id="old-trip",
+            route_id="stable-route", stop_id="stable-stop",
+        )
+        new = self.archive(
+            "2027", "20261213", "20271231", service_id="TA", trip_id="new-trip",
+            route_id="stable-route", stop_id="stable-stop",
+        )
+        output = self.root / "component-services.zip"
+
+        evidence = build_window_scoped_archive([old, new], output, date(2026, 12, 12), date(2026, 12, 14))
+
+        trips = self.rows(output, "trips.txt")
+        self.assertEqual({row["trip_id"] for row in trips}, {"old-trip", "new-trip"})
+        self.assertEqual(len({row["service_id"] for row in trips}), 2)
+        service_dates = {
+            row["service_id"]: {entry["date"] for entry in self.rows(output, "calendar_dates.txt") if entry["service_id"] == row["service_id"]}
+            for row in trips
+        }
+        self.assertEqual(service_dates[trips[0]["service_id"]] | service_dates[trips[1]["service_id"]], {"20261212", "20261213", "20261214"})
+        self.assertEqual(evidence["calendarResolution"]["strategy"], "exact-active-date-materialization")
+        self.assertEqual(evidence["calendarResolution"]["componentScopedServiceCount"], 2)
+        self.assertEqual(
+            {entry["sourceServiceID"] for entry in evidence["calendarResolution"]["serviceMappings"]},
+            {"TA"},
+        )
+        self.assertEqual(len(evidence["calendarResolution"]["serviceMappings"]), 2)
+
+    def test_identical_shared_trip_id_with_yearly_service_change_keeps_exact_active_dates(self):
+        old = self.archive(
+            "2026", "20261101", "20261211", service_id="TA", trip_id="shared-trip",
+            route_id="stable-route", stop_id="stable-stop",
+        )
+        new = self.archive(
+            "2027", "20261212", "20271231", service_id="TA", trip_id="shared-trip",
+            route_id="stable-route", stop_id="stable-stop",
+        )
+        self.rewrite_table(old, "trips.txt", lambda row: row | {"block_id": "old-block"})
+        self.rewrite_table(new, "trips.txt", lambda row: row | {"block_id": "new-block"})
+        output = self.root / "shared-trip-yearly-service.zip"
+
+        evidence = build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 13))
+
+        trips = self.rows(output, "trips.txt")
+        self.assertEqual(len(trips), 1)
+        self.assertEqual(trips[0]["trip_id"], "shared-trip")
+        self.assertEqual(trips[0]["block_id"], "new-block")
+        self.assertTrue(trips[0]["service_id"].startswith("__hw_trip_"))
+        self.assertEqual(
+            {row["date"] for row in self.rows(output, "calendar_dates.txt")},
+            {"20261211", "20261212", "20261213"},
+        )
+        self.assertEqual(evidence["calendarResolution"]["sharedTripServiceCount"], 1)
+
+    def test_calendar_window_matrix_preserves_old_cross_year_and_new_year_components(self):
+        old = self.archive("2026", "20261101", "20261212", trip_id="old-trip", route_id="old-route")
+        new = self.archive("2027", "20261213", "20271231", trip_id="new-trip", route_id="new-route")
+        cases = (
+            ("old-only", date(2026, 12, 1), date(2026, 12, 5), {"trip-old-only"}),
+            ("dec10-24", date(2026, 12, 10), date(2026, 12, 24), {"trip-old-only", "trip-new-only"}),
+            ("dec12-26", date(2026, 12, 12), date(2026, 12, 26), {"trip-old-only", "trip-new-only"}),
+            ("dec13-27", date(2026, 12, 13), date(2026, 12, 27), {"trip-new-only"}),
+            ("jan-one-component", date(2027, 1, 1), date(2027, 1, 14), {"trip-new-only"}),
+        )
+
+        for name, first, last, expected_trips in cases:
+            output = self.root / f"{name}.zip"
+            build_window_scoped_archive([old, new], output, first, last)
+            expected_trips = {"old-trip" if value == "trip-old-only" else "new-trip" for value in expected_trips}
+            self.assertEqual({row["trip_id"] for row in self.rows(output, "trips.txt")}, expected_trips, name)
+            materialized = {row["date"] for row in self.rows(output, "calendar_dates.txt")}
+            self.assertTrue(all(first.strftime("%Y%m%d") <= value <= last.strftime("%Y%m%d") for value in materialized), name)
+
+    def test_route_agency_identity_change_remains_fail_closed(self):
+        old = self.archive("2026", "20261101", "20261211", route_id="shared-route")
+        new = self.archive("2027", "20261212", "20271231", route_id="shared-route")
+        self.rewrite_table(new, "routes.txt", lambda row: row | {"agency_id": "different-agency"})
+        output = self.root / "route-agency-conflict.zip"
+
+        with self.assertRaisesRegex(ValueError, "conflict in routes"):
+            build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        self.assertFalse(output.exists())
+
+    def test_synthetic_trip_service_identifier_cannot_collide_with_upstream_id(self):
+        trip_id = "shared-trip"
+        generated_service_id = "__hw_trip_" + hashlib.sha256(trip_id.encode("utf-8")).hexdigest()
+        old = self.archive(
+            "2026", "20261101", "20261211", service_id="TA", trip_id=trip_id,
+            route_id="stable-route", stop_id="stable-stop",
+        )
+        new = self.archive(
+            "2027", "20261212", "20271231", service_id=generated_service_id, trip_id=trip_id,
+            route_id="stable-route", stop_id="stable-stop",
+        )
+        output = self.root / "generated-service-collision.zip"
+
+        with self.assertRaisesRegex(ValueError, "generated trip service identifier collides"):
+            build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        self.assertFalse(output.exists())
+        self.assertEqual(list(self.root.glob(".austrian-window-*")), [])
+
+    def test_route_display_change_is_resolved_without_changing_route_id(self):
+        old = self.archive("2026", "20261101", "20261211", route_id="stable-route")
+        new = self.archive("2027", "20261212", "20271231", route_id="stable-route")
+        self.rewrite_table(new, "routes.txt", lambda row: row | {"route_long_name": "Updated display name"})
+        output = self.root / "route-display-update.zip"
+
+        evidence = build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        self.assertEqual(self.rows(output, "routes.txt")[0]["route_id"], "stable-route")
+        self.assertEqual(self.rows(output, "routes.txt")[0]["route_long_name"], "Updated display name")
+        self.assertEqual(evidence["identityResolution"]["byTable"]["routes.txt"]["count"], 1)
+
+    def test_referenced_stop_coordinate_change_remains_fail_closed(self):
+        old = self.archive("2026", "20261101", "20261211", stop_id="stable-stop")
+        new = self.archive("2027", "20261212", "20271231", stop_id="stable-stop")
+        self.rewrite_table(new, "stops.txt", lambda row: row | {"stop_lat": "47.9"})
+        output = self.root / "stop-coordinate-conflict.zip"
+
+        with self.assertRaisesRegex(ValueError, "conflict in stops"):
+            build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        self.assertFalse(output.exists())
+
+    def test_sanitized_real_conflict_profiles_match_identity_rules(self):
+        profiles_path = Path(__file__).parent / "fixtures" / "austrian-rollover-real-conflict-profiles.json"
+        profiles = json.loads(profiles_path.read_text(encoding="utf-8"))
+
+        for profile in profiles:
+            with self.subTest(profile=profile["observation"]):
+                merged, resolution, changed_fields = _merge_annual_identity_row(
+                    profile["table"], profile["before"], profile["after"],
+                )
+                self.assertEqual(changed_fields, profile["changedFields"])
+                if profile["expectedResolution"] == "fail-closed":
+                    self.assertIsNone(merged)
+                    self.assertEqual(resolution, "")
+                else:
+                    self.assertIsNotNone(merged)
+                    self.assertEqual(resolution, profile["expectedResolution"])
+
+    def test_transfer_service_id_extension_is_resolved_and_recorded(self):
+        old = self.archive(
+            "2026", "20261101", "20261211", trip_id="old-trip", route_id="old-route", stop_id="shared-stop",
+        )
+        new = self.archive(
+            "2027", "20261212", "20271231", trip_id="new-trip", route_id="new-route", stop_id="shared-stop",
+        )
+        for path, service_id in ((old, "old-service"), (new, "new-service")):
+            with zipfile.ZipFile(path, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(
+                    "transfers.txt",
+                    "from_stop_id,to_stop_id,transfer_type,min_transfer_time,service_id\n"
+                    f"shared-stop,shared-stop,0,0,{service_id}\n",
+                )
+        output = self.root / "transfer-extension.zip"
+
+        evidence = build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        self.assertEqual(len(self.rows(output, "transfers.txt")), 1)
+        self.assertEqual(evidence["identityResolution"]["byTable"]["transfers.txt"]["fieldChanges"], {"service_id": 1})
 
     def test_scoped_import_preserves_sqlite_integrity_and_has_no_duplicate_departures(self):
         old = self.archive("2026", "20261101", "20261212", service_id="old-service", trip_id="old-trip")
@@ -187,6 +439,132 @@ class AustrianRolloverTests(unittest.TestCase):
         """).fetchone()[0]
         self.assertEqual(departures, 3)
         self.assertEqual(database.execute("SELECT COUNT(*) FROM stop_times").fetchone()[0], 1)
+
+    def test_all_eight_registered_sources_cross_year_windows_and_sqlite_import(self):
+        sources = load_austrian_sources()
+        self.assertEqual(len(sources), 8)
+        manifest_sources = []
+        cases = (
+            ("old-only", date(2026, 12, 1), date(2026, 12, 5), {"old"}),
+            ("dec10-24", date(2026, 12, 10), date(2026, 12, 24), {"old", "new"}),
+            ("dec12-26", date(2026, 12, 12), date(2026, 12, 26), {"old", "new"}),
+            ("dec13-27", date(2026, 12, 13), date(2026, 12, 27), {"new"}),
+            ("jan", date(2027, 1, 1), date(2027, 1, 14), {"new"}),
+        )
+
+        for source in sources:
+            source_id = str(source["id"])
+            old = self.archive(
+                f"{source_id}-2026", "20261101", "20261212", service_id="TA",
+                trip_id=f"trip-{source_id}-old", route_id=f"route-{source_id}-old",
+                stop_id=f"stop-{source_id}",
+            )
+            new = self.archive(
+                f"{source_id}-2027", "20261213", "20271231", service_id="TA",
+                trip_id=f"trip-{source_id}-new", route_id=f"route-{source_id}-new",
+                stop_id=f"stop-{source_id}",
+            )
+            components = []
+            for year, path in ((2026, old), (2027, new)):
+                components.append({
+                    "source": source_id, "datasetId": source["datasetId"], "year": year,
+                    "componentID": f"{source_id}-{year}", "path": str(path),
+                    "immutablePath": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "size": path.stat().st_size,
+                })
+            manifest_sources.append({
+                **components[-1], "sourceId": source_id, "componentSources": components,
+                "componentSchemaVersion": 1,
+            })
+
+            for case_name, first, last, expected_years in cases:
+                output = self.root / f"{source_id}-{case_name}.zip"
+                evidence = build_window_scoped_archive([old, new], output, first, last)
+                expected_trips = {
+                    f"trip-{source_id}-{year}"
+                    for year in expected_years
+                }
+                self.assertEqual(
+                    {row["trip_id"] for row in self.rows(output, "trips.txt")},
+                    expected_trips,
+                    f"{source_id}/{case_name}",
+                )
+                self.assertTrue(
+                    all(first.strftime("%Y%m%d") <= row["date"] <= last.strftime("%Y%m%d")
+                        for row in self.rows(output, "calendar_dates.txt")),
+                    f"{source_id}/{case_name}",
+                )
+                self.assertEqual(
+                    evidence["calendarResolution"]["componentScopedServiceCount"],
+                    2 if len(expected_years) == 2 else 0,
+                )
+
+        manifest = self.root / "all-austria-artifacts.json"
+        manifest.write_text(json.dumps({"sources": manifest_sources}), encoding="utf-8")
+        city_ids = {str(city) for source in sources for city in source["cities"]}
+        database = connect(self.root / "all-austria.sqlite")
+        self.addCleanup(database.close)
+
+        with mock.patch.object(static_importer, "load_austrian_sources", return_value=sources), \
+                mock.patch.object(static_importer, "configured_austrian_static_city_ids", return_value=city_ids), \
+                mock.patch.object(static_importer, "populate_provider_city_memberships", return_value=city_ids), \
+                mock.patch.object(static_importer, "register_city_mode"):
+            imported_cities = static_importer.import_austrian_gtfs(
+                database, self.root, self.root, self.root, self.root / "registry.json", manifest,
+                date(2026, 12, 12), date(2026, 12, 14), self.root,
+            )
+
+        self.assertEqual(imported_cities, city_ids)
+        published_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(len(published_manifest["sources"]), 8)
+        for entry in published_manifest["sources"]:
+            receipt = entry["rolloverPreparationEvidence"]
+            self.assertEqual(len(receipt["inputComponents"]), 2)
+            self.assertEqual(receipt["calendarResolution"]["componentScopedServiceCount"], 2)
+            self.assertEqual(len(receipt["calendarResolution"]["serviceMappings"]), 2)
+            self.assertRegex(receipt["preparedArchive"]["sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(receipt["providerConfigurationSHA256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(receipt["generatorFingerprints"]["rolloverBuilder"], r"^[0-9a-f]{64}$")
+            self.assertIn("componentSources", entry)
+        populate_active_services(
+            database, [date(2026, 12, day) for day in (12, 13, 14)],
+            provider_ids={str(source["id"]) for source in sources},
+        )
+        self.assertEqual(database.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(database.execute("SELECT COUNT(*) FROM trips").fetchone()[0], 16)
+        self.assertEqual(database.execute("SELECT COUNT(*) FROM stop_times").fetchone()[0], 16)
+        for service_day in ("20261212", "20261213", "20261214"):
+            departures = database.execute("""
+                SELECT COUNT(*) FROM stop_times AS st
+                JOIN trips AS t ON t.trip_id=st.trip_id
+                JOIN active_services AS a ON a.service_id=t.service_id
+                WHERE a.service_date=?
+            """, (service_day,)).fetchone()[0]
+            self.assertEqual(departures, 8, service_day)
+
+    def test_rollover_manifest_evidence_merge_is_atomic_idempotent_and_conflict_checked(self):
+        manifest = self.root / "receipt.json"
+        original = {"sources": [{"source": "fixture", "preservedField": {"version": "v1"}}]}
+        manifest.write_text(json.dumps(original), encoding="utf-8")
+        receipt = {"schemaVersion": 1, "preparedArchive": {"sha256": "a" * 64}}
+
+        static_importer._record_austrian_rollover_evidence(manifest, {"fixture": receipt})
+        first_write = manifest.read_bytes()
+        static_importer._record_austrian_rollover_evidence(manifest, {"fixture": receipt})
+
+        self.assertEqual(manifest.read_bytes(), first_write)
+        decoded = json.loads(first_write)
+        self.assertEqual(decoded["sources"][0]["preservedField"], {"version": "v1"})
+        self.assertEqual(decoded["sources"][0]["rolloverPreparationEvidence"], receipt)
+        with self.assertRaisesRegex(ValueError, "Conflicting Austrian rollover preparation evidence"):
+            static_importer._record_austrian_rollover_evidence(
+                manifest, {"fixture": receipt | {"requestedWindow": {"validFrom": "2027-01-01"}}},
+            )
+
+        malformed = self.root / "duplicate-field.json"
+        malformed.write_text('{"sources":[],"sources":[]}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "duplicate field 'sources'"):
+            static_importer._record_austrian_rollover_evidence(malformed, {})
 
     def test_calendar_exceptions_distinguish_no_service_from_uncovered(self):
         archive = self.archive(
