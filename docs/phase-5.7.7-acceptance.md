@@ -16,9 +16,9 @@
 
 ## Revisions и изменения
 
-| Компонент | Начальный revision | Итоговый revision | Состояние |
+| Компонент | Начальный revision | Revision Phase 5.7.7 | Состояние |
 |---|---|---|---|
-| HalteWeckerAPIService | `8064d92f1679caad2feb6e33741a1a9e6ae0a90e` | `d296a3387c0d82b4c3b3117cce11b24b03db733d` | Один локальный feature commit; предыдущие 39 локальных коммитов сохранены как предки |
+| HalteWeckerAPIService | `8064d92f1679caad2feb6e33741a1a9e6ae0a90e` | Code: `d296a3387c0d82b4c3b3117cce11b24b03db733d` | Отдельный feature commit; затем добавлены только acceptance-report documentation commits. Предыдущие 39 локальных коммитов сохранены как предки |
 | RouteRecall iOS | `d7678d481ade3fddb1fbed5460d050ac0a681980` | `588dfc04b45e1c757df137986c1ca812502af889` | Во время задачи checkout продвинут до release commit `release 1.0.8-2`; это не было сделано мной |
 | RouteRecallAPI | `05c70a153230896776804e13a4497cabc0cacec8` | без изменений | Checkout оставлен неизменным |
 
