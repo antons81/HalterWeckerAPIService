@@ -5,10 +5,10 @@ from __future__ import annotations
 
 try:
     from .austrian_artifacts import resolve_austrian_artifact_components, resolve_austrian_artifacts
-    from .austrian_rollover import build_window_scoped_archive
+    from .austrian_rollover import OPERATOR_ASSIGNMENTS, build_window_scoped_archive
 except ImportError:
     from austrian_artifacts import resolve_austrian_artifact_components, resolve_austrian_artifacts
-    from austrian_rollover import build_window_scoped_archive
+    from austrian_rollover import OPERATOR_ASSIGNMENTS, build_window_scoped_archive
 
 import argparse
 import hashlib
@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zipfile
 from contextlib import nullcontext
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -851,6 +852,37 @@ def configured_austrian_static_city_ids(cities_path: Path) -> set[str]:
     }
 
 
+def import_austrian_operator_assignments(
+    connection: sqlite3.Connection, archive: zipfile.ZipFile, prefix: str,
+) -> None:
+    if OPERATOR_ASSIGNMENTS not in archive.namelist():
+        return
+    connection.execute("""CREATE TABLE IF NOT EXISTS schedule_operators (
+        operator_key TEXT PRIMARY KEY, agency_id TEXT NOT NULL, agency_name TEXT NOT NULL
+    ) WITHOUT ROWID""")
+    connection.execute("""CREATE TABLE IF NOT EXISTS trip_operator_assignments (
+        trip_id TEXT NOT NULL REFERENCES trips(trip_id),
+        from_date TEXT NOT NULL, through_date TEXT NOT NULL,
+        operator_key TEXT NOT NULL REFERENCES schedule_operators(operator_key),
+        PRIMARY KEY (trip_id, from_date), CHECK (from_date <= through_date)
+    ) WITHOUT ROWID""")
+    from csv import DictReader
+    from io import TextIOWrapper
+
+    with archive.open(OPERATOR_ASSIGNMENTS) as raw, TextIOWrapper(raw, encoding="utf-8", newline="") as stream:
+        for row in DictReader(stream):
+            trip_id = prefix + row["trip_id"]
+            if connection.execute("SELECT 1 FROM trips WHERE trip_id=?", (trip_id,)).fetchone() is None:
+                raise ValueError(f"Unknown Austrian operator assignment trip {trip_id!r}")
+            agency_id = prefix + row["agency_id"] if row["agency_id"] else ""
+            operator = agency_id, row["agency_name"]
+            key = hashlib.sha256(json.dumps(operator, ensure_ascii=False).encode()).hexdigest()
+            connection.execute("INSERT OR IGNORE INTO schedule_operators VALUES (?,?,?)", (key, *operator))
+            connection.execute("INSERT INTO trip_operator_assignments VALUES (?,?,?,?)", (
+                trip_id, row["from_date"], row["through_date"], key,
+            ))
+
+
 def import_austrian_gtfs(
     connection: sqlite3.Connection,
     stop_data: Path,
@@ -945,6 +977,7 @@ def import_austrian_gtfs(
                         "preparedArchive": {"sha256": prepared_digest, "size": prepared_size},
                         "calendarResolution": evidence["calendarResolution"],
                         "identityResolution": evidence["identityResolution"],
+                        "operatorAssignments": evidence["operatorAssignments"],
                     }
                 component_start = date.fromisoformat(str(evidence["serviceWindowStart"]))
                 service_window_start = min(service_window_start, component_start)
@@ -955,9 +988,11 @@ def import_austrian_gtfs(
                         lambda: populate_gtfs(
                             connection, archive,
                             identifier_prefix=str(source["identifierPrefix"]),
-                            stop_id_prefix=stop_prefix, provider_id=source_id,
+                            stop_id_prefix=stop_prefix, provider_id=source_id, commit=False,
                         ),
                     )
+                    import_austrian_operator_assignments(connection, archive, str(source["identifierPrefix"]))
+                    connection.commit()
         imported_city_ids.update(str(city) for city in source["cities"])
     if window_start is not None and service_window_start is not None and service_window_start < window_start:
         overnight_dates = [

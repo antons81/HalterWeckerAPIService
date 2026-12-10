@@ -586,6 +586,8 @@ def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict
             populate_gtfs(connection, CanonicalTripsInput(normalized, raw), commit=False, **parameters)
     else:
         archives = [Path(path) for path in adapter["archives"]]
+        if adapter["kind"] == "austria" and len(archives) > 1:
+            raise BuildBlocked(f"{provider}: Austrian annual sources require window-aware scoped preparation")
         bundle = workspace / "bundle.zip"
         archive = archives[0]
         try:
@@ -836,6 +838,15 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
         work = job["work"]
         removed = [key for key, value in work.items() if value in (Operation.SCOPED_UPDATE, Operation.REMOVE_SOURCE)]
         imported = list(job["adapters"])
+        if any(name == "trip_operator_assignments" and kind == "table" for kind, name, _, _ in expected):
+            for provider, operation in work.items():
+                if operation not in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
+                    continue
+                if connection.execute("""
+                    SELECT 1 FROM provider_entities p JOIN trip_operator_assignments o ON o.trip_id=p.key_1
+                     WHERE p.provider_id=? AND p.entity_type='trips' LIMIT 1
+                """, (provider,)).fetchone():
+                    raise BuildBlocked(f"{provider}: scoped writes require verified temporal operator preparation")
         registry = source_registry(REPO)
         changed_groups = {
             configured_group_members(registry, provider)

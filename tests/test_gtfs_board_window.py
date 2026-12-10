@@ -98,6 +98,35 @@ def instant(value):
 
 
 class GTFSBoardWindowTests(unittest.TestCase):
+    def test_board_returns_each_trip_operator_without_splitting_line(self):
+        with tempfile.TemporaryDirectory() as temporary, BoardFixture(Path(temporary), [
+            ("early", "20261212", "08:00:00"),
+            ("late", "20261212", "09:00:00"),
+        ]) as fixture:
+            with closing(sqlite3.connect(fixture.path)) as connection:
+                connection.executescript("""
+                    CREATE TABLE schedule_operators (
+                        operator_key TEXT PRIMARY KEY, agency_id TEXT, agency_name TEXT
+                    );
+                    CREATE TABLE trip_operator_assignments (
+                        trip_id TEXT, from_date TEXT, through_date TEXT, operator_key TEXT,
+                        PRIMARY KEY (trip_id, from_date)
+                    );
+                    INSERT INTO schedule_operators VALUES
+                        ('a', 'operator-a', 'Transit A'), ('b', 'operator-b', 'Transit B');
+                    INSERT INTO trip_operator_assignments VALUES
+                        ('early', '20261212', '20261212', 'a'),
+                        ('late', '20261212', '20261212', 'b');
+                """)
+            rows = fixture.legacy.board(
+                CITY, STOP, 4, datetime.fromisoformat("2026-12-12T07:00:00+01:00"),
+                datetime.fromisoformat("2026-12-12T10:00:00+01:00"),
+            )
+            self.assertEqual([(r["routeID"], r["tripID"], r["agencyID"], r["operator"]) for r in rows], [
+                ("route-1", "early", "operator-a", "Transit A"),
+                ("route-1", "late", "operator-b", "Transit B"),
+            ])
+
     def test_bad_homburg_11746_filters_more_than_1000_previous_day_rows_before_limit(self):
         rows = [(f"old-{index:04d}", "20261009", "08:00:00") for index in range(1001)]
         rows += [("current", "20261010", "08:00:00"), ("later", "20261010", "09:00:00")]

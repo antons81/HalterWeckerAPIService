@@ -308,16 +308,70 @@ class AustrianRolloverTests(unittest.TestCase):
             materialized = {row["date"] for row in self.rows(output, "calendar_dates.txt")}
             self.assertTrue(all(first.strftime("%Y%m%d") <= value <= last.strftime("%Y%m%d") for value in materialized), name)
 
-    def test_route_agency_identity_change_remains_fail_closed(self):
+    def test_route_rejects_operator_missing_from_its_component(self):
         old = self.archive("2026", "20261101", "20261211", route_id="shared-route")
         new = self.archive("2027", "20261212", "20271231", route_id="shared-route")
         self.rewrite_table(new, "routes.txt", lambda row: row | {"agency_id": "different-agency"})
         output = self.root / "route-agency-conflict.zip"
 
-        with self.assertRaisesRegex(ValueError, "conflict in routes"):
+        with self.assertRaisesRegex(ValueError, "references a missing agency"):
             build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
 
         self.assertFalse(output.exists())
+
+    def test_shared_trip_and_route_keep_ids_across_operator_handover(self):
+        old = self.archive("2026", "20261101", "20261211", route_id="shared", trip_id="t", stop_id="s")
+        new = self.archive("2027", "20261212", "20271231", route_id="shared", trip_id="t", stop_id="s")
+        self.rewrite_table(new, "routes.txt", lambda row: row | {"agency_id": "b"})
+        self.rewrite_table(new, "agency.txt", lambda row: row | {"agency_id": "b", "agency_name": "New Transit"})
+        output = self.root / "handover.zip"
+        evidence = build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        self.assertEqual(evidence["operatorAssignments"], {"routes": 1, "intervals": 2})
+        self.assertEqual([(row["route_id"], row["agency_id"]) for row in self.rows(output, "routes.txt")],
+                         [("shared", "")])
+        self.assertEqual([row["trip_id"] for row in self.rows(output, "stop_times.txt")], ["t"])
+        from contextlib import closing
+        with closing(connect(self.root / "handover.sqlite")) as connection, zipfile.ZipFile(output) as archive:
+            static_importer.populate_gtfs(connection, archive, identifier_prefix="at:", provider_id="test")
+            static_importer.import_austrian_operator_assignments(connection, archive, "at:")
+            self.assertEqual(connection.execute("""
+                SELECT trip_id, from_date, through_date, agency_id, agency_name
+                FROM trip_operator_assignments JOIN schedule_operators USING (operator_key)
+                ORDER BY from_date
+            """).fetchall(), [
+                ("at:t", "20261211", "20261211", "at:a", "Fixture Transit"),
+                ("at:t", "20261212", "20261212", "at:b", "New Transit"),
+            ])
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+    def test_parent_enrichment_requires_station_in_the_supplying_component(self):
+        old = self.archive("2026", "20261101", "20261211", stop_id="platform")
+        new = self.archive("2027", "20261212", "20271231", stop_id="platform")
+        self.rewrite_table(old, "stops.txt", lambda row: row | {"stop_name": "Platform"})
+        self.rewrite_table(new, "stops.txt", lambda row: row | {
+            "stop_name": "Platform", "parent_station": "station",
+        })
+        output = self.root / "station-enrichment.zip"
+        with self.assertRaisesRegex(ValueError, "missing station"):
+            build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+
+        original = new.with_name("without-station.zip")
+        new.rename(original)
+        with zipfile.ZipFile(original) as source, zipfile.ZipFile(new, "w") as archive:
+            for name in source.namelist():
+                if name == "stops.txt":
+                    archive.writestr(name, "stop_id,stop_name,stop_lat,stop_lon,parent_station,location_type\n"
+                                     "platform,Platform,48,16,station,0\nstation,Station,48,16,,1\n")
+                else:
+                    archive.writestr(name, source.read(name))
+        self.rewrite_table(old, "stops.txt", lambda row: row | {"location_type": "0"})
+        evidence = build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+        self.assertEqual([(row["stop_id"], row["parent_station"]) for row in self.rows(output, "stops.txt")],
+                         [("platform", "station"), ("station", "")])
+        self.assertEqual([row["stop_id"] for row in self.rows(output, "stop_times.txt")], ["platform", "platform"])
+        self.assertEqual(evidence["identityResolution"]["byTable"]["stops.txt"]["fieldChanges"], {"parent_station": 1})
 
     def test_synthetic_trip_service_identifier_cannot_collide_with_upstream_id(self):
         trip_id = "shared-trip"

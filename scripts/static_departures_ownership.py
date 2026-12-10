@@ -625,6 +625,18 @@ def delete_provider_data(
                   IN (SELECT pathway_id, from_stop_id, to_stop_id FROM scoped_pathway_keys)
             """,
         )
+    if _table_exists(connection, "trip_operator_assignments"):
+        operator_keys = connection.execute("""
+            SELECT DISTINCT operator_key FROM trip_operator_assignments
+             WHERE trip_id IN (SELECT trip_id FROM scoped_trip_ids)
+        """).fetchall()
+        connection.execute("""
+            DELETE FROM trip_operator_assignments WHERE trip_id IN (SELECT trip_id FROM scoped_trip_ids)
+        """)
+        connection.executemany("""
+            DELETE FROM schedule_operators WHERE operator_key=?
+              AND NOT EXISTS (SELECT 1 FROM trip_operator_assignments WHERE operator_key=?)
+        """, ((key, key) for (key,) in operator_keys))
     for table, statement_name, column, temp_table in (
         ("trips", "delete-trips", "trip_id", "scoped_trip_ids"),
         ("routes", "delete-routes", "route_id", "scoped_route_ids"),

@@ -954,6 +954,24 @@ class Database:
         connection.execute("PRAGMA query_only=ON")
         return connection
 
+    def _service_operator_projection(
+        self, service_date_sql: str, agency_id: str, agency_name: str,
+    ) -> tuple[str, str, str]:
+        if not self._table_columns("trip_operator_assignments"):
+            return "", agency_id, agency_name
+        joins = f"""
+            LEFT JOIN trip_operator_assignments AS trip_operator
+              ON trip_operator.trip_id=t.trip_id
+             AND {service_date_sql} BETWEEN trip_operator.from_date AND trip_operator.through_date
+            LEFT JOIN schedule_operators AS scheduled_operator
+              ON scheduled_operator.operator_key=trip_operator.operator_key
+        """
+        return (
+            joins,
+            f"COALESCE(scheduled_operator.agency_id,{agency_id})",
+            f"COALESCE(scheduled_operator.agency_name,{agency_name})",
+        )
+
     def _table_columns(self, table: str) -> set[str]:
         return {
             str(row[1])
@@ -2288,6 +2306,9 @@ class Database:
             else ""
         )
         agency_name_expression = "ag.agency_name" if agency_join else "''"
+        operator_join, agency_id_expression, agency_name_expression = self._service_operator_projection(
+            "a.service_date", agency_id_expression, agency_name_expression,
+        )
         route_type_expression = "r.route_type" if "route_type" in route_columns else "''"
         departure_seconds_expression = (
             "s.departure_seconds"
@@ -2330,7 +2351,7 @@ class Database:
             JOIN trips t ON t.trip_id=s.trip_id
             JOIN active_services a ON a.service_id=t.service_id
             LEFT JOIN routes r ON r.route_id=t.route_id
-            {agency_join}
+            {agency_join} {operator_join}
             LEFT JOIN raw_stops AS destination_stops ON destination_stops.stop_id=t.terminal_stop_id
             WHERE s.raw_stop_id IN ({placeholders})
               {ownership_clause}
@@ -2428,15 +2449,21 @@ class Database:
             connection = self._connection()
             route_columns = self._table_columns("routes")
             agency_join = "LEFT JOIN agencies ag ON ag.agency_id=r.agency_id" if "agency_id" in route_columns and self._table_columns("agencies") else ""
-            agency_fields = "r.agency_id,ag.agency_name" if agency_join else "NULL,NULL"
+            agency_id, agency_name = ("r.agency_id", "ag.agency_name") if agency_join else ("NULL", "NULL")
+            operator_join = ""
+            operator_parameters = ()
+            if service_date and self._table_columns("trip_operator_assignments"):
+                operator_join, agency_id, agency_name = self._service_operator_projection("?", agency_id, agency_name)
+                operator_parameters = (service_date,)
+            agency_fields = f"{agency_id},{agency_name}"
             route_type = "r.route_type" if "route_type" in route_columns else "NULL"
             arrival_time = "s.arrival_time" if "arrival_time" in self._table_columns("stop_times") else "NULL"
             row = connection.execute(f"""
                 SELECT t.trip_id,t.route_id,COALESCE(NULLIF(r.short_name,''),NULLIF(r.long_name,''),t.route_id),
                        t.headsign,t.direction_id,{agency_fields},{route_type},t.service_id
-                FROM trips t LEFT JOIN routes r ON r.route_id=t.route_id {agency_join}
+                FROM trips t LEFT JOIN routes r ON r.route_id=t.route_id {agency_join} {operator_join}
                 WHERE t.trip_id IN ({','.join('?' for _ in candidates)}) ORDER BY t.trip_id LIMIT 1
-            """, candidates).fetchone()
+            """, (*operator_parameters, *candidates)).fetchone()
             if row is None:
                 return None
             if not self._trip_belongs_to_city(connection, city_id, str(row[0])):
@@ -2531,6 +2558,9 @@ class Database:
             agency_id_expression = "r.agency_id" if "agency_id" in route_columns else "''"
             agency_join = "LEFT JOIN agencies a ON a.agency_id=r.agency_id" if has_agencies and "agency_id" in route_columns else ""
             agency_name_expression = "a.agency_name" if agency_join else "''"
+            operator_join, agency_id_expression, agency_name_expression = self._service_operator_projection(
+                "matched.service_date", agency_id_expression, agency_name_expression,
+            )
             route_type_expression = "r.route_type" if "route_type" in route_columns else "''"
             cursor = self._connection().execute(
                 f"""
@@ -2559,7 +2589,7 @@ class Database:
                 JOIN raw_stops rs ON rs.stop_id=matched.raw_stop_id
                 JOIN trips t ON t.trip_id=matched.trip_id
                 LEFT JOIN routes r ON r.route_id=t.route_id
-                {agency_join}
+                {agency_join} {operator_join}
                 LEFT JOIN raw_stops AS destination_stops ON destination_stops.stop_id=t.terminal_stop_id
                 ORDER BY matched.departure_epoch,t.trip_id,matched.stop_sequence
                 """,

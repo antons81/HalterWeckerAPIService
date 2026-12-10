@@ -19,6 +19,9 @@ CALENDAR_FIELDS = (
     "service_id", "monday", "tuesday", "wednesday", "thursday", "friday",
     "saturday", "sunday", "start_date", "end_date",
 )
+OPERATOR_ASSIGNMENTS = "haltewecker_trip_operators.txt"
+OPERATOR_FIELDS = ("trip_id", "from_date", "through_date", "agency_id", "agency_name")
+
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
@@ -295,6 +298,11 @@ def _merge_annual_identity_row(
             return None, "", changed
         if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
             return None, "", changed
+        if (set(changed) == {"parent_station"}
+                and not previous.get("parent_station", "") and incoming.get("parent_station")
+                and incoming.get("location_type", "") in {"0", ""}
+                and incoming.get("parent_station") != incoming.get("stop_id")):
+            return incoming, "stop-parent-enrichment", changed
         if any(previous.get(field, "") != incoming.get(field, "") for field in stable_fields):
             return None, "", changed
         if set(changed) <= display_fields:
@@ -307,7 +315,7 @@ def _merge_annual_identity_row(
         if set(changed) <= display_fields:
             return incoming, "route-display-metadata", changed
     elif table == "agency.txt":
-        display_fields = {"agency_name", "agency_phone", "agency_email", "agency_fare_url"}
+        display_fields = {"agency_name", "agency_url", "agency_lang", "agency_phone", "agency_email", "agency_fare_url"}
         if set(changed) <= display_fields:
             return incoming, "agency-contact-metadata", changed
     elif table == "trips.txt":
@@ -579,53 +587,174 @@ def build_window_scoped_archive(
                 }
                 for index in range(len(components))
             }
-            routes = absorb(
-                "routes.txt", components,
-                lambda row, index: row.get("route_id") in route_ids_by_component[index],
-            )
-            available_routes = {row.get("route_id", "") for row in routes}
-            missing_routes = route_ids - available_routes - {""}
-            if missing_routes:
-                raise ValueError(f"Austrian trips reference missing routes: {sorted(missing_routes)[:8]}")
-            agency_ids = {row.get("agency_id", "") for row in routes if row.get("agency_id")}
-            agency_ids_by_component = {
-                index: {
-                    row.get("agency_id", "") for row in routes
-                    if row.get("agency_id") and row.get("route_id") in route_ids_by_component[index]
-                }
-                for index in range(len(components))
-            }
-            agencies = absorb(
-                "agency.txt", components,
-                lambda row, index: bool(route_ids_by_component[index]) and (
-                    row.get("agency_id", "") in agency_ids_by_component[index]
-                    if agency_ids_by_component[index]
-                    else not row.get("agency_id", "")
-                ),
-            )
-            available_agencies = {row.get("agency_id", "") for row in agencies}
-            if agency_ids - available_agencies:
-                raise ValueError(f"Austrian routes reference missing agencies: {sorted(agency_ids - available_agencies)[:8]}")
+            route_operators = {}
+            agency_ids_by_component = {index: set() for index in range(len(components))}
+
+            def select_routes(row, index):
+                route_id = row.get("route_id", "")
+                if route_id not in route_ids_by_component[index]:
+                    return False
+                agency_id = row.get("agency_id", "")
+                key = (index, route_id)
+                if key in route_operators and route_operators[key] != agency_id:
+                    raise ValueError(f"Austrian component has multiple operators for route {route_id!r}")
+                route_operators[key] = agency_id
+                agency_ids_by_component[index].add(agency_id)
+                # Compare route identity independently of its operator.
+                row["agency_id"] = ""
+                return True
+
+            headers["routes.txt"] = ["agency_id"]
+            routes = absorb("routes.txt", components, select_routes)
+            if set(route_operators) != {
+                (index, route_id) for index, ids in route_ids_by_component.items() for route_id in ids
+            }:
+                raise ValueError("Austrian trips reference missing routes in their component")
+
+            component_agencies = {}
+
+            def select_agencies(row, index):
+                agency_id = row.get("agency_id", "")
+                if agency_id not in agency_ids_by_component[index]:
+                    return False
+                key = (index, agency_id)
+                if key in component_agencies and component_agencies[key] != row:
+                    raise ValueError(f"Austrian component has conflicting agency {agency_id!r}")
+                component_agencies[key] = dict(row)
+                return True
+
+            agencies = absorb("agency.txt", components, select_agencies)
+            agencies_by_id = {row.get("agency_id", ""): row for row in agencies}
+            operators_by_route = {}
+            for (index, route_id), agency_id in route_operators.items():
+                agency = component_agencies.get((index, agency_id))
+                if agency_id and agency is None:
+                    raise ValueError(f"Austrian route {route_id!r} references a missing agency {agency_id!r}")
+                operator = (agency_id, (agency or {}).get("agency_name", ""))
+                operators_by_route.setdefault(route_id, set()).add(operator)
+            operator_sensitive = set()
+            for row in routes:
+                route_id = row["route_id"]
+                operators = operators_by_route[route_id]
+                if len(operators) == 1:
+                    agency_id, agency_name = next(iter(operators))
+                    if (agencies_by_id.get(agency_id) or {}).get("agency_name", "") == agency_name:
+                        row["agency_id"] = agency_id
+                        continue
+                operator_sensitive.add(route_id)
+
+            operator_assignments = []
+            active_days_by_component_service = {}
+            if operator_sensitive:
+                for index, dates in active_by_component.items():
+                    for day, active_services in dates.items():
+                        for service_id in active_services:
+                            active_days_by_component_service.setdefault((int(index), service_id), []).append(day)
+            for trip in trips:
+                route_id = trip["route_id"]
+                if route_id not in operator_sensitive:
+                    continue
+                trip_id = trip["trip_id"]
+                by_date = {}
+                for index, raw_service_id in json.loads(trip["_rollover_sources"]):
+                    agency_id = route_operators[(index, route_id)]
+                    agency = component_agencies.get((index, agency_id), {})
+                    operator = (agency_id, agency.get("agency_name", ""))
+                    for day in active_days_by_component_service.get((index, raw_service_id), ()):
+                        if day in by_date and by_date[day] != operator:
+                            raise ValueError(f"Austrian trip {trip_id!r} has conflicting operators on {day}")
+                        by_date[day] = operator
+                previous = None
+                previous_day = None
+                if set(by_date) != active_dates_by_service[trip["service_id"]]:
+                    raise ValueError(f"Austrian trip {trip_id!r} has incomplete operator coverage")
+                for day, (agency_id, agency_name) in sorted(by_date.items()):
+                    current = date.fromisoformat(day)
+                    encoded = current.strftime("%Y%m%d")
+                    if (previous is not None
+                            and previous["agency_id"] == agency_id and previous["agency_name"] == agency_name
+                            and current == previous_day + timedelta(days=1)):
+                        previous["through_date"] = encoded
+                    else:
+                        previous = dict(zip(OPERATOR_FIELDS, (trip_id, encoded, encoded, agency_id, agency_name)))
+                        operator_assignments.append(previous)
+                    previous_day = current
 
             referenced_stops_by_component: dict[int, set[str]] = {
                 index: set() for index in range(len(components))
             }
+
+            shared_trip_indexes = {}
+            for index, ids in selected_trip_ids_by_component.items():
+                for trip_id in ids:
+                    shared_trip_indexes.setdefault(trip_id, []).append(index)
+            shared_trip_indexes = {key: value for key, value in shared_trip_indexes.items() if len(value) > 1}
+            shared_trip_sequences = {}
 
             def select_stop_times(row, component_index):
                 if row.get("trip_id") not in selected_trip_ids_by_component[component_index]:
                     return False
                 if row.get("stop_id"):
                     referenced_stops_by_component[component_index].add(row["stop_id"])
+                trip_id = row["trip_id"]
+                if trip_id in shared_trip_indexes:
+                    shared_trip_sequences.setdefault((trip_id, component_index), set()).add(row.get("stop_sequence", ""))
                 return True
 
             stop_time_count = absorb("stop_times.txt", components, select_stop_times, collect=False)
+            for trip_id, indexes in shared_trip_indexes.items():
+                first = shared_trip_sequences.get((trip_id, indexes[0]), set())
+                if not first or "" in first or any(
+                    shared_trip_sequences.get((trip_id, index), set()) != first for index in indexes[1:]
+                ):
+                    raise ValueError(f"Austrian annual trip {trip_id!r} has different stop sequences")
             if trip_ids and not stop_time_count:
                 raise ValueError("Austrian active trips have no stop_times")
             referenced_stops = set().union(*referenced_stops_by_component.values())
-            all_stops = absorb(
-                "stops.txt", components,
-                lambda row, index: row.get("stop_id") in referenced_stops_by_component[index],
-            )
+            parent_sources = {}
+
+            def select_stops(row, index):
+                stop_id = row.get("stop_id", "")
+                if stop_id not in referenced_stops_by_component[index]:
+                    return False
+                parent = row.get("parent_station", "")
+                if parent:
+                    parent_sources.setdefault(stop_id, set()).add((index, parent))
+                return True
+
+            all_stops = absorb("stops.txt", components, select_stops)
+            enriched = {
+                item["keyFingerprint"] for item in identity_resolutions
+                if item["resolution"] == "stop-parent-enrichment"
+            }
+            if enriched:
+                def fingerprint_stop(stop_id):
+                    encoded = json.dumps((stop_id,), ensure_ascii=False, separators=(",", ":"))
+                    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+
+                additional_parents = set()
+                for stop in all_stops:
+                    if fingerprint_stop(stop["stop_id"]) not in enriched:
+                        continue
+                    parent_id = stop["parent_station"]
+                    for index, referenced_parent in parent_sources[stop["stop_id"]]:
+                        if referenced_parent != parent_id:
+                            raise ValueError(f"Austrian stop {stop['stop_id']!r} has conflicting parents")
+                        additional_parents.add((index, parent_id))
+                parents_seen = set()
+
+                def select_parents(row, index):
+                    key = (index, row.get("stop_id", ""))
+                    if key not in additional_parents:
+                        return False
+                    if row.get("location_type") != "1" or row.get("parent_station") or key in parents_seen:
+                        raise ValueError(f"Invalid Austrian parent station {key[1]!r}")
+                    parents_seen.add(key)
+                    return True
+
+                all_stops = absorb("stops.txt", components, select_parents)
+                if parents_seen != additional_parents:
+                    raise ValueError("Austrian parent station enrichment references a missing station")
             stop_ids = {row.get("stop_id", "") for row in all_stops}
             stop_times = (
                 json.loads(payload) for (payload,) in connection.execute(
@@ -653,7 +782,10 @@ def build_window_scoped_archive(
                 lambda row, _index: row.get("from_stop_id") in stop_ids and row.get("to_stop_id") in stop_ids,
             )
 
+            if operator_assignments:
+                headers[OPERATOR_ASSIGNMENTS] = list(OPERATOR_FIELDS)
             selected = {
+                OPERATOR_ASSIGNMENTS: operator_assignments,
                 "agency.txt": agencies, "stops.txt": all_stops, "routes.txt": routes,
                 "trips.txt": trips,
                 "calendar.txt": calendar_rows,
@@ -665,7 +797,7 @@ def build_window_scoped_archive(
                 ), "transfers.txt": transfers, "pathways.txt": pathways,
             }
             with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-                for table in IMPORT_TABLES:
+                for table in (*IMPORT_TABLES, OPERATOR_ASSIGNMENTS):
                     fields = headers.get(table, [])
                     if table in {"stops.txt", "routes.txt", "trips.txt", "stop_times.txt"} and not fields:
                         raise ValueError(f"Austrian component set is missing required table {table}")
@@ -717,4 +849,7 @@ def build_window_scoped_archive(
         "componentCount": len(components),
         "calendarResolution": calendar_resolution,
         "identityResolution": identity_resolution,
+        "operatorAssignments": {
+            "routes": len(operator_sensitive), "intervals": len(operator_assignments),
+        },
     }
