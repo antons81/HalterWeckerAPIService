@@ -372,6 +372,9 @@ class AustrianRolloverTests(unittest.TestCase):
                          [("platform", "station"), ("station", "")])
         self.assertEqual([row["stop_id"] for row in self.rows(output, "stop_times.txt")], ["platform", "platform"])
         self.assertEqual(evidence["identityResolution"]["byTable"]["stops.txt"]["fieldChanges"], {"parent_station": 1})
+        build_window_scoped_archive([new], output, date(2027, 1, 1), date(2027, 1, 2))
+        self.assertEqual([(row["stop_id"], row["parent_station"]) for row in self.rows(output, "stops.txt")],
+                         [("platform", "station"), ("station", "")])
 
     def test_synthetic_trip_service_identifier_cannot_collide_with_upstream_id(self):
         trip_id = "shared-trip"

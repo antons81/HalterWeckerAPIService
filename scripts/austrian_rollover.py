@@ -727,34 +727,40 @@ def build_window_scoped_archive(
                 item["keyFingerprint"] for item in identity_resolutions
                 if item["resolution"] == "stop-parent-enrichment"
             }
-            if enriched:
-                def fingerprint_stop(stop_id):
-                    encoded = json.dumps((stop_id,), ensure_ascii=False, separators=(",", ":"))
-                    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+            def fingerprint_stop(stop_id):
+                encoded = json.dumps((stop_id,), ensure_ascii=False, separators=(",", ":"))
+                return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
-                additional_parents = set()
-                for stop in all_stops:
-                    if fingerprint_stop(stop["stop_id"]) not in enriched:
-                        continue
-                    parent_id = stop["parent_station"]
-                    for index, referenced_parent in parent_sources[stop["stop_id"]]:
-                        if referenced_parent != parent_id:
-                            raise ValueError(f"Austrian stop {stop['stop_id']!r} has conflicting parents")
-                        additional_parents.add((index, parent_id))
-                parents_seen = set()
+            # Stations can be absent from stop_times even when platforms refer to them.
+            additional_parents = set().union(*parent_sources.values())
+            required_parents = set()
+            for stop in all_stops:
+                if fingerprint_stop(stop["stop_id"]) not in enriched:
+                    continue
+                parent_id = stop["parent_station"]
+                for index, referenced_parent in parent_sources[stop["stop_id"]]:
+                    if referenced_parent != parent_id:
+                        raise ValueError(f"Austrian stop {stop['stop_id']!r} has conflicting parents")
+                    required_parents.add((index, parent_id))
+            parents_seen = set()
 
-                def select_parents(row, index):
-                    key = (index, row.get("stop_id", ""))
-                    if key not in additional_parents:
-                        return False
-                    if row.get("location_type") != "1" or row.get("parent_station") or key in parents_seen:
+            def select_parents(row, index):
+                key = (index, row.get("stop_id", ""))
+                if key not in additional_parents:
+                    return False
+                if row.get("location_type") != "1" or row.get("parent_station"):
+                    if key in required_parents:
                         raise ValueError(f"Invalid Austrian parent station {key[1]!r}")
-                    parents_seen.add(key)
-                    return True
+                    return False
+                if key in parents_seen:
+                    raise ValueError(f"Duplicate Austrian parent station {key[1]!r}")
+                parents_seen.add(key)
+                return True
 
+            if additional_parents:
                 all_stops = absorb("stops.txt", components, select_parents)
-                if parents_seen != additional_parents:
-                    raise ValueError("Austrian parent station enrichment references a missing station")
+            if not required_parents <= parents_seen:
+                raise ValueError("Austrian parent station enrichment references a missing station")
             stop_ids = {row.get("stop_id", "") for row in all_stops}
             stop_times = (
                 json.loads(payload) for (payload,) in connection.execute(
