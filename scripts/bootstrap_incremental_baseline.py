@@ -476,6 +476,11 @@ def make_evidence(release, repository, metadata):
                 "mergeGroupOwnershipVerified": False if grouped else None,
                 "blockers": ["provider-trip-ownership-missing"],
             }
+            if role == "austria" and len(components) > 1:
+                scope_evidence = scope_evidence | {
+                    "supported": False, "productionEvidenceVerified": False,
+                    "blockers": sorted(set(scope_evidence["blockers"]) | {"annual-window-aware-scoped-import-unverified"}),
+                }
             scope = bool(scope_evidence["supported"])
             calendar_output_verified = bool(
                 expects_sql_trips and scope_evidence["supported"] and owned and window

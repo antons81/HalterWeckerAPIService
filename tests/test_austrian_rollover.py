@@ -872,6 +872,7 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertEqual(decision["semanticClassification"], semantic_delta["classification"])
         self.assertEqual(decision["proposedOperation"], Operation.SCOPED_UPDATE)
         self.assertEqual(decision["operation"], Operation.FULL_REBUILD)
+        self.assertIn("annual-window-aware-scoped-import-unverified", decision["fullRebuildReasons"])
 
 
 if __name__ == "__main__":

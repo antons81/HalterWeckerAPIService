@@ -266,6 +266,9 @@ def import_provider_calendar(
     if not archive_paths:
         raise BuildBlocked(f"{provider}: calendar input archive is missing")
 
+    if adapter["kind"] == "austria" and len(archive_paths) > 1:
+        raise BuildBlocked(f"{provider}: Austrian annual sources require window-aware calendar preparation")
+
     names = ("phase3_calendar_new", "phase3_calendar_dates_new", "phase3_calendar_services_new",
              "phase3_calendar_services_old")
     connection.execute("""CREATE TEMP TABLE phase3_calendar_new (

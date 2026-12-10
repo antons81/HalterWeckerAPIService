@@ -828,6 +828,13 @@ def source_decision(
             permitted = Operation.FULL_REBUILD
             result["fullRebuildReasons"].append("published-calendar-window-missing")
 
+    if (source.source_role == "austria"
+            and proposed in (Operation.ADD_SOURCE, Operation.SCOPED_UPDATE, Operation.CALENDAR_ONLY)
+            and (len(source.components) > 1 or (previous and len(previous.components) > 1))):
+        permitted = Operation.FULL_REBUILD
+        capability = False
+        result["fullRebuildReasons"].append("annual-window-aware-scoped-import-unverified")
+
     stale = any(archive.status == "preserved-stale" for archive in archives.values())
     if result["blockers"] and has_sql_ownership:
         permitted, reason = Operation.FULL_REBUILD, "source-evidence-incomplete"
