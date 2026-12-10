@@ -4,20 +4,25 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from services.release_activation_requirements import validate_provider_contract, validate_shared_release
+from scripts.gtfs_failure_report import RELEASE_ID, atomic_json
 from scripts.static_departures_coverage import validate_city_coverage
 from scripts.external_geometry_compatibility import pin_mounted_indexes, probe_consumer
 
@@ -266,6 +271,94 @@ def route_consumer_configuration(
     return environment, mounts
 
 
+def transport_failure(error):
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, TimeoutError):
+        return "timeout"
+    if isinstance(cause, OSError) and cause.errno in {
+        errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED, errno.ETIMEDOUT,
+    }:
+        return errno.errorcode[cause.errno].lower()
+    return None
+
+
+def probe_json(url, attempts, *, startup=False, check_running=lambda: None):
+    parsed = urlsplit(url)
+    # Probe paths are generated locally. Exclude userinfo and non-probe query keys.
+    endpoint = parsed.path
+    parameters = {key: value for key, value in parse_qsl(parsed.query)
+                  if key in {"city", "line"}}
+    deadline = time.monotonic() + 60 if startup else None
+    for attempt in range(1, 61 if startup else 4):
+        started = time.monotonic()
+        result = {"endpoint": endpoint, "parameters": parameters, "attempt": attempt, "status": None}
+        try:
+            timeout = 60 if deadline is None else min(15, max(0.001, deadline - started))
+            with urlopen(url, timeout=timeout) as response:
+                result["status"] = response.status
+                payload = json.load(response)
+            result["outcome"] = "ok"
+            return payload, result
+        except Exception as error:
+            failure = transport_failure(error)
+            if isinstance(error, HTTPError):
+                result["status"] = error.code
+                error.close()
+            result["outcome"] = failure or ("invalid-response" if result["status"] == 200 else "request-failed")
+            if not failure or (deadline is None and attempt == 3):
+                raise
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+            check_running()
+        finally:
+            result["elapsed"] = round(time.monotonic() - started, 3)
+            attempts.append(result)
+            print("[ConsumerPreflight] " + json.dumps(result), file=sys.stderr, flush=True)
+        time.sleep(5 if deadline is None else min(1, max(0, deadline - time.monotonic())))
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("consumer startup readiness deadline exceeded")
+    raise TimeoutError("consumer startup readiness attempts exhausted")
+
+
+def collect_failure_diagnostics(data_root, release, token, names, attempts, error):
+    containers = []
+    for name in names:
+        entry = {"container": name}
+        try:
+            logs = subprocess.run(
+                ["docker", "logs", "--tail", "40", name],
+                capture_output=True, timeout=5, check=False,
+            )
+            # Arbitrary application messages can carry credentials. Retain only fixed event labels.
+            entry["logEvents"] = [
+                event for line in (logs.stdout + logs.stderr).splitlines()
+                for event, signature in (
+                    ("timeout", rb"\bTimeoutError\b"), ("traceback", rb"^Traceback \(most recent call last\):"),
+                    ("connection-refused", rb"\bConnectionRefusedError\b"),
+                    ("server-startup", rb"Application startup complete|Uvicorn running"),
+                ) if re.search(signature, line)
+            ]
+            entry["logExitStatus"] = logs.returncode
+        except (OSError, subprocess.SubprocessError) as log_error:
+            entry["logError"] = type(log_error).__name__
+        containers.append(entry)
+    if not RELEASE_ID.fullmatch(release.name):
+        raise ValueError("invalid release ID for consumer preflight report")
+    directory = data_root / "pipeline-diagnostics" / "consumer-preflight"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = directory / f"{release.name}.{token}.json"
+    atomic_json(target, {
+        "releaseID": release.name, "timestamp": datetime.now(timezone.utc).isoformat(),
+        "errorType": type(error).__name__, "attempts": attempts[-24:], "containers": containers,
+    })
+    reports = (path for path in directory.glob("*.json")
+               if not path.is_symlink() and path.is_file()
+               and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.[a-f0-9]{12}\.json", path.name))
+    for old in sorted(reports, key=lambda path: path.stat().st_mtime_ns, reverse=True)[32:]:
+        old.unlink()
+    print(f"[ConsumerPreflight] failureReport={target}", file=sys.stderr)
+
+
 def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
               static_container: str, route_container: str, *, reference: Path | None = None,
               static_image: str | None = None,
@@ -349,27 +442,18 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
         binding = state["NetworkSettings"]["Ports"][f"{port}/tcp"][0]
         return name, "http://127.0.0.1:" + binding["HostPort"]
 
+    attempts = []
+
+    def check_running():
+        for name in names:
+            state = docker_json("inspect", name)[0]["State"]
+            if state["Status"] in {"exited", "dead"}:
+                raise RuntimeError(f"consumer stopped: {name}; exit={state['ExitCode']}")
+
     def get(url: str, *, startup: bool = False):
-        deadline = time.monotonic() + (60 if startup else 0)
-        while True:
-            started = time.monotonic()
-            try:
-                with urlopen(url, timeout=15) as response:
-                    payload = json.load(response)
-                    results.append({"url": url, "status": response.status,
-                                    "elapsed": round(time.monotonic() - started, 3)})
-                    return payload
-            except Exception:
-                if not startup or time.monotonic() >= deadline:
-                    raise
-                for name in names:
-                    state = docker_json("inspect", name)[0]["State"]
-                    if state["Status"] == "exited":
-                        logs = subprocess.check_output(
-                            ["docker", "logs", "--tail", "30", name], stderr=subprocess.STDOUT, text=True,
-                        )
-                        raise RuntimeError(f"consumer startup failed: {name}; exit={state['ExitCode']}\n{logs}")
-                time.sleep(1)
+        payload, result = probe_json(url, attempts, startup=startup, check_running=check_running)
+        results.append({"url": url, **result})
+        return payload
 
     try:
         relative = release.relative_to(data_root).as_posix()
@@ -447,6 +531,12 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
                 "cityCoverage": candidate_coverage, "controlFlows": control_flows, "coveragePlan": coverage, "results": results,
                 **({"externalGeometryProbes": geometry_results} if geometry_results is not None else {}),
                 "currentUnchanged": str(initial_target), "geometryUnchanged": str(initial_geometry)}
+    except Exception as error:
+        try:
+            collect_failure_diagnostics(data_root, release, token, names, attempts, error)
+        except (OSError, ValueError) as diagnostic_error:
+            print(f"[ConsumerPreflight] reportError={type(diagnostic_error).__name__}", file=sys.stderr)
+        raise
     finally:
         for name in reversed(names):
             subprocess.run(["docker", "stop", "--time", "5", name], stdout=subprocess.DEVNULL,
@@ -539,4 +629,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        print(f"[ConsumerPreflight] status=FAIL errorType={type(error).__name__}", file=sys.stderr)
+        raise SystemExit(1) from None
