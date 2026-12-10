@@ -234,6 +234,195 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertEqual(evidence["identityResolution"]["byTable"]["stops.txt"]["count"], 1)
         self.assertEqual(evidence["identityResolution"]["byTable"]["stops.txt"]["samples"][0]["resolution"], "stop-display-metadata")
 
+    def test_tariff_zone_changes_do_not_change_physical_stop_identity(self):
+        old = self.archive("2026-zone", "20261101", "20261211", stop_id="stable-stop")
+        new = self.archive("2027-zone", "20261212", "20271231", stop_id="stable-stop")
+        self.rewrite_table(old, "stops.txt", lambda row: row | {"stop_name": "Stable", "zone_id": "zone-old"})
+        self.rewrite_table(new, "stops.txt", lambda row: row | {"stop_name": "Stable", "zone_id": "zone-new"})
+        output = self.root / "zone-handover.zip"
+
+        evidence = build_window_scoped_archive(
+            [old, new], output, date(2026, 12, 11), date(2026, 12, 12),
+        )
+
+        stops = self.rows(output, "stops.txt")
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0]["stop_id"], "stable-stop")
+        self.assertEqual(stops[0]["zone_id"], "")
+        self.assertEqual(
+            evidence["identityResolution"]["byTable"]["stops.txt"]["samples"][0]["resolution"],
+            "stop-tariff-metadata",
+        )
+        self.assertEqual(len(self.rows(output, "trips.txt")), 2)
+
+    def test_missing_tariff_zone_preserves_available_component_value(self):
+        old = self.archive("2026-zone-empty", "20261101", "20261211", stop_id="stable-stop")
+        new = self.archive("2027-zone-empty", "20261212", "20271231", stop_id="stable-stop")
+        self.rewrite_table(old, "stops.txt", lambda row: row | {"zone_id": "zone-old"})
+        self.rewrite_table(new, "stops.txt", lambda row: row | {"zone_id": ""})
+        output = self.root / "zone-enrichment.zip"
+
+        build_window_scoped_archive(
+            [old, new], output, date(2026, 12, 11), date(2026, 12, 12),
+        )
+
+        self.assertEqual(self.rows(output, "stops.txt")[0]["zone_id"], "zone-old")
+
+    def test_parent_enrichment_and_tariff_change_are_classified_independently(self):
+        old = self.archive("2026-parent-zone", "20261101", "20261211", stop_id="platform")
+        new = self.archive("2027-parent-zone", "20261212", "20271231", stop_id="platform")
+        self.rewrite_table(old, "stops.txt", lambda row: row | {
+            "stop_name": "Platform", "zone_id": "old-zone", "location_type": "0",
+        })
+        raw = new.with_name("parent-zone-raw.zip")
+        new.rename(raw)
+        with zipfile.ZipFile(raw) as source, zipfile.ZipFile(new, "w") as archive:
+            for name in source.namelist():
+                archive.writestr(name, source.read(name) if name != "stops.txt" else
+                                 "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,zone_id\n"
+                                 "platform,Platform,48,16,0,station,new-zone\n"
+                                 "station,Station,48,16,1,,new-zone\n")
+        output = self.root / "parent-zone-enrichment.zip"
+
+        evidence = build_window_scoped_archive(
+            [old, new], output, date(2026, 12, 11), date(2026, 12, 12),
+        )
+
+        platform = next(row for row in self.rows(output, "stops.txt") if row["stop_id"] == "platform")
+        self.assertEqual(platform["parent_station"], "station")
+        self.assertEqual(platform["zone_id"], "")
+        self.assertIn(
+            "parent_station",
+            evidence["identityResolution"]["byTable"]["stops.txt"]["samples"][0]["changedFields"],
+        )
+
+    def test_verified_catalog_stops_survive_window_scoping_without_departures(self):
+        old = self.archive("catalog", "20261101", "20261231", stop_id="operating-stop")
+        self.rewrite_table(
+            old, "stops.txt",
+            lambda row: row | {"stop_name": "Operating stop", "zone_id": ""},
+        )
+        with zipfile.ZipFile(old) as source:
+            tables = {name: source.read(name) for name in source.namelist()}
+        tables["stops.txt"] += b"catalog-only-stop,Catalog only,48.1,16.1\n"
+        with zipfile.ZipFile(old, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, payload in tables.items():
+                archive.writestr(name, payload)
+        output = self.root / "catalog-window.zip"
+        evidence = build_window_scoped_archive(
+            [old], output, date(2026, 12, 1), date(2026, 12, 2),
+            catalog_stop_ids={"catalog-only-stop"},
+            catalog_evidence={"status": "verified", "providerID": "fixture"},
+        )
+
+        self.assertEqual(
+            {row["stop_id"] for row in self.rows(output, "stops.txt")},
+            {"operating-stop", "catalog-only-stop"},
+        )
+        self.assertEqual(len(self.rows(output, "trips.txt")), 1)
+        self.assertEqual(evidence["stopCatalog"]["status"], "verified")
+        self.assertEqual(evidence["stopCatalog"]["selectedStopCount"], 1)
+
+    def test_linz_catalog_stop_is_owned_without_a_trip_or_departure(self):
+        source = {
+            "id": "linz-ag", "datasetId": 69, "identifierPrefix": "linz-ag:",
+            "cities": ["linz"],
+        }
+        stop_data = self.root / "linz-stop-data"
+        (stop_data / "stops").mkdir(parents=True)
+        package = [{
+            "id": "linz-ag:at:44:41072:4",
+            "sourceStopIDs": ["linz-ag:at:44:41072:4"],
+            "name": "Linz Hbf",
+        }]
+        (stop_data / "manifest.json").write_text(json.dumps({
+            "cities": [{"id": "linz", "url": "stops/linz.json"}],
+        }), encoding="utf-8")
+        (stop_data / "stops" / "linz.json").write_text(json.dumps(package), encoding="utf-8")
+        catalog_ids, catalog_evidence = static_importer._austrian_catalog_stop_evidence(
+            stop_data, source,
+        )
+        annual = self.archive("linz-catalog", "20261101", "20261231", stop_id="at:44:41072:0:11")
+        self.rewrite_table(annual, "stops.txt", lambda row: row | {
+            "stop_name": "Linz Hbf", "location_type": "0",
+        })
+        with zipfile.ZipFile(annual) as archive:
+            tables = {name: archive.read(name) for name in archive.namelist()}
+        tables["stops.txt"] += b"at:44:41072:4,Linz Hbf,48.2904,14.2914,1\n"
+        with zipfile.ZipFile(annual, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, payload in tables.items():
+                archive.writestr(name, payload)
+        prepared = self.root / "linz-window.zip"
+        build_window_scoped_archive(
+            [annual], prepared, date(2026, 12, 1), date(2026, 12, 2),
+            catalog_stop_ids=catalog_ids, catalog_evidence=catalog_evidence,
+        )
+
+        database = connect(self.root / "catalog-only.sqlite")
+        self.addCleanup(database.close)
+        with zipfile.ZipFile(prepared) as archive:
+            static_importer.populate_gtfs(
+                database, archive, identifier_prefix="linz-ag:",
+                stop_id_prefix="linz-ag:", provider_id="linz-ag", commit=False,
+            )
+        city_ids = static_importer.populate_provider_city_memberships(
+            database, stop_data, {"linz"}, indexed_ownership_lookup=True,
+        )
+
+        self.assertEqual(city_ids, {"linz"})
+        self.assertEqual(
+            database.execute(
+                "SELECT stop_id FROM raw_stops WHERE stop_id='linz-ag:at:44:41072:4'"
+            ).fetchall(),
+            [("linz-ag:at:44:41072:4",)],
+        )
+        self.assertEqual(
+            database.execute(
+                "SELECT provider_id FROM provider_entities "
+                "WHERE entity_type='raw_stops' AND key_1='linz-ag:at:44:41072:4'"
+            ).fetchall(),
+            [("linz-ag",)],
+        )
+        self.assertEqual(
+            database.execute(
+                "SELECT provider_id, city_id, stop_id FROM provider_city_stops "
+                "WHERE provider_id='linz-ag' AND stop_id='linz-ag:at:44:41072:4'"
+            ).fetchall(),
+            [("linz-ag", "linz", "linz-ag:at:44:41072:4")],
+        )
+        self.assertEqual(
+            database.execute("SELECT COUNT(*) FROM stop_times WHERE raw_stop_id='linz-ag:at:44:41072:4'").fetchone()[0],
+            0,
+        )
+        self.assertEqual(database.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_unknown_city_package_stop_still_fails_provider_ownership(self):
+        stop_data = self.root / "unknown-linz-stop-data"
+        (stop_data / "stops").mkdir(parents=True)
+        (stop_data / "manifest.json").write_text(json.dumps({
+            "cities": [{"id": "linz", "url": "stops/linz.json"}],
+        }), encoding="utf-8")
+        (stop_data / "stops" / "linz.json").write_text(json.dumps([{
+            "id": "linz-ag:invented-stop",
+            "sourceStopIDs": ["linz-ag:invented-stop"],
+        }]), encoding="utf-8")
+        database = connect(self.root / "unknown-city-stop.sqlite")
+        self.addCleanup(database.close)
+        with self.assertRaisesRegex(ValueError, "Could not resolve provider ownership"):
+            static_importer.populate_provider_city_memberships(
+                database, stop_data, {"linz"}, indexed_ownership_lookup=True,
+            )
+
+    def test_verified_catalog_rejects_stop_missing_from_all_components(self):
+        archive = self.archive("missing-catalog", "20261101", "20261231")
+        output = self.root / "missing-catalog-window.zip"
+        with self.assertRaisesRegex(ValueError, "absent from its source components"):
+            build_window_scoped_archive(
+                [archive], output, date(2026, 12, 1), date(2026, 12, 2),
+                catalog_stop_ids={"invented-stop"},
+            )
+        self.assertFalse(output.exists())
+
     def test_shared_service_id_is_component_scoped_to_prevent_cross_year_trip_leakage(self):
         old = self.archive(
             "2026", "20261101", "20261212", service_id="TA", trip_id="old-trip",
@@ -376,7 +565,7 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertEqual([(row["stop_id"], row["parent_station"]) for row in self.rows(output, "stops.txt")],
                          [("platform", "station"), ("station", "")])
 
-    def test_full_stop_package_keeps_one_search_entry_for_verified_parent(self):
+    def test_full_stop_package_keeps_station_and_platform_identity(self):
         from scripts.build_stop_packages import build_austrian_stop_packages_from_sources
         old = self.archive("2026", "20261101", "20261211", stop_id="platform")
         new = self.archive("2027", "20261212", "20271231", stop_id="platform")
@@ -395,9 +584,11 @@ class AustrianRolloverTests(unittest.TestCase):
         with zipfile.ZipFile(old) as old_archive, zipfile.ZipFile(new) as new_archive:
             build_austrian_stop_packages_from_sources({"test": [old_archive, new_archive]}, [city], output, [config])
         rows = json.loads((output / "stops/test-city.json").read_text())
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["id"], "test:platform")
-        self.assertEqual(rows[0]["sourceStopIDs"], ["test:parent", "test:platform"])
+        self.assertEqual({row["id"] for row in rows}, {"test:parent", "test:platform"})
+        platform = next(row for row in rows if row["id"] == "test:platform")
+        self.assertEqual(platform["parentStation"], "test:parent")
+        self.assertEqual(platform["parentStations"], ["test:parent"])
+        self.assertEqual(platform["sourceStopIDs"], ["test:platform"])
 
     def test_synthetic_trip_service_identifier_cannot_collide_with_upstream_id(self):
         trip_id = "shared-trip"

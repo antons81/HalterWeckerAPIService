@@ -645,6 +645,24 @@ class UniversalSemanticFingerprintTests(unittest.TestCase):
                     self._write(path, overrides={filename: content})
                     self.assertEqual(self._classify(base, self._fingerprint(path)), classification)
 
+    def test_stop_zone_change_is_metadata_not_geometry_or_structure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_path = root / "zone-old.zip"
+            changed_path = root / "zone-new.zip"
+            self._write(base_path, overrides={
+                "stops.txt": "stop_id,stop_name,stop_lat,stop_lon,zone_id\nS1,Station,52.5,13.4,A\n",
+            })
+            self._write(changed_path, overrides={
+                "stops.txt": "stop_id,stop_name,stop_lat,stop_lon,zone_id\nS1,Station,52.5,13.4,B\n",
+            })
+            before, after = self._fingerprint(base_path), self._fingerprint(changed_path)
+
+            self.assertEqual(self._classify(before, after), "METADATA_ONLY")
+            self.assertEqual(before["structureFingerprint"], after["structureFingerprint"])
+            self.assertEqual(before["geometryFingerprint"], after["geometryFingerprint"])
+            self.assertNotEqual(before["metadataFingerprint"], after["metadataFingerprint"])
+
     def test_unknown_tables_columns_and_corrupt_archives_fail_closed(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

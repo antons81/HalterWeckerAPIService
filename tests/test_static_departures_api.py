@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import static_departures_api
 from build_german_departure_index import connect
 from import_static_departures_database import add_external_gtfs, populate_german_city_memberships
-from static_departures_api import Database, Handler
+from static_departures_api import Database, ExternalStaticData, Handler
 from apple_store_notification_store import AppleStoreNotificationStore
 from swap_static_departures_database import activate_database
 
@@ -277,6 +277,59 @@ class StaticDeparturesDatabaseTests(unittest.TestCase):
 
 
 class StaticDeparturesImportTests(unittest.TestCase):
+    def test_multi_parent_platform_is_visible_only_through_station_and_uses_platform_departure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "stops").mkdir()
+            (root / "routes").mkdir()
+            (root / "departures").mkdir()
+            (root / "stops" / "linz.json").write_text(json.dumps([
+                {
+                    "id": "station-a", "name": "Linz Hbf", "locationType": 1,
+                    "latitude": 48.2904, "longitude": 14.2914,
+                },
+                {
+                    "id": "station-b", "name": "Linz Central", "locationType": 1,
+                    "latitude": 48.2904, "longitude": 14.2914,
+                },
+                {
+                    "id": "platform-11", "name": "Linz Hbf", "locationType": 0,
+                    "latitude": 48.2904, "longitude": 14.2914, "platform": "11",
+                    "parentStation": "station-a",
+                    "parentStations": ["station-a", "station-b"],
+                    "sourceStopIDs": ["platform-11"],
+                },
+            ]), encoding="utf-8")
+            (root / "routes" / "linz.json").write_text(json.dumps({
+                "route-1": {"short_name": "1", "type": "3"},
+            }), encoding="utf-8")
+            (root / "departures" / "linz.json").write_text(json.dumps({
+                "generatedAt": "2026-12-10T12:00:00+01:00",
+                "timezone": "Europe/Vienna",
+                "stops": {
+                    "platform-11": [{
+                        "t": "trip-1", "r": "route-1", "p": "08:00:00",
+                        "s": "platform-11", "serviceDate": "2026-12-11",
+                    }],
+                },
+            }), encoding="utf-8")
+            service = ExternalStaticData(
+                str(root), "linz", "linz-ag:", "Europe/Vienna",
+                now_provider=lambda: datetime(2026, 12, 10, 12, tzinfo=ZoneInfo("Europe/Vienna")),
+            )
+
+            search = service.search("Linz", 10)
+            station_a = service.station("station-a")
+            station_b = service.station("station-b")
+            departures_a = service.departures_for("station-a", 5)
+            departures_b = service.departures_for("station-b", 5)
+
+            self.assertEqual({item["id"] for item in search}, {"station-a", "station-b"})
+            self.assertEqual(station_a["platforms"][0]["id"], "platform-11")
+            self.assertEqual(station_b["platforms"][0]["id"], "platform-11")
+            self.assertEqual(departures_a[0]["stopID"], "platform-11")
+            self.assertEqual(departures_b[0]["stopID"], "platform-11")
+
     def test_known_package_stop_is_registered_without_matching_gtfs_stop(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

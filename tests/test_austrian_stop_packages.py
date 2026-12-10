@@ -64,6 +64,49 @@ class AustrianStopPackageTests(unittest.TestCase):
             payload = json.loads((Path(temp) / "out" / "stops" / "wien.json").read_text())
             self.assertEqual(payload[0]["id"], "8103000")
 
+    def test_austrian_station_keeps_distinct_platform_ids_and_hierarchy(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive_path = root / "linz.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr(
+                    "stops.txt",
+                    "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,platform_code\n"
+                    "at:44:41072:4,Linz Hbf,48.2904,14.2914,1,,\n"
+                    "at:44:41072:5,Linz Hbf,48.2904,14.2914,1,,\n"
+                    "at:44:41072:0:11,Linz Hbf,48.2904,14.2914,0,at:44:41072:4,11\n"
+                    "at:44:41072:0:12,Linz Hbf,48.2904,14.2914,0,at:44:41072:4,12\n",
+                )
+            city = {
+                "id": "linz", "name": "Linz", "aliases": [],
+                "latitude": 48.3069, "longitude": 14.2858,
+                "radiusMeters": 5_000, "packageMode": "austrian",
+            }
+            source = {
+                "id": "linz-ag", "datasetId": 69, "identifierPrefix": "linz-ag:",
+                "cities": ["linz"], "linzPriority": 1,
+            }
+            from build_stop_packages import build_austrian_stop_packages_from_sources
+
+            with zipfile.ZipFile(archive_path) as archive:
+                build_austrian_stop_packages_from_sources(
+                    {"linz-ag": archive}, [city], root / "output", [source],
+                )
+            stops = json.loads((root / "output/stops/linz.json").read_text())
+
+            self.assertEqual({stop["id"] for stop in stops}, {
+                "linz-ag:at:44:41072:4",
+                "linz-ag:at:44:41072:5",
+                "linz-ag:at:44:41072:0:11",
+                "linz-ag:at:44:41072:0:12",
+            })
+            by_id = {stop["id"]: stop for stop in stops}
+            for suffix in ("11", "12"):
+                platform = by_id[f"linz-ag:at:44:41072:0:{suffix}"]
+                self.assertEqual(platform["parentStation"], "linz-ag:at:44:41072:4")
+                self.assertEqual(platform["platform"], suffix)
+                self.assertEqual(platform["sourceStopIDs"], [platform["id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

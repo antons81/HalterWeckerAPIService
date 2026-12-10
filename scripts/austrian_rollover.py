@@ -287,6 +287,7 @@ def _merge_annual_identity_row(
     )
     if table == "stops.txt":
         display_fields = {"stop_name", "stop_desc", "tts_stop_name", "stop_url"}
+        tariff_fields = {"zone_id"}
         stable_fields = {
             "stop_code", "location_type", "parent_station", "platform_code", "level_id",
             "wheelchair_boarding", "vehicle_type",
@@ -298,15 +299,40 @@ def _merge_annual_identity_row(
             return None, "", changed
         if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
             return None, "", changed
-        if (set(changed) == {"parent_station"}
-                and not previous.get("parent_station", "") and incoming.get("parent_station")
-                and incoming.get("location_type", "") in {"0", ""}
-                and incoming.get("parent_station") != incoming.get("stop_id")):
-            return incoming, "stop-parent-enrichment", changed
-        if any(previous.get(field, "") != incoming.get(field, "") for field in stable_fields):
+        parent_enrichment = (
+            "parent_station" in changed
+            and not previous.get("parent_station", "")
+            and bool(incoming.get("parent_station"))
+            and incoming.get("location_type", "") in {"0", ""}
+            and incoming.get("parent_station") != incoming.get("stop_id")
+        )
+        stable_changes = set(changed) - ({"parent_station"} if parent_enrichment else set())
+        if any(field in stable_fields for field in stable_changes):
             return None, "", changed
-        if set(changed) <= display_fields:
-            return incoming, "stop-display-metadata", changed
+        if stable_changes <= display_fields | tariff_fields:
+            resolved = dict(incoming)
+            previous_zone = previous.get("zone_id", "")
+            incoming_zone = incoming.get("zone_id", "")
+            if previous_zone and incoming_zone and previous_zone != incoming_zone:
+                # Fare-zone assignments are not consumed by timetable or geometry importers.
+                # Preserve raw component provenance and avoid claiming either value is timeless.
+                resolved["zone_id"] = ""
+            else:
+                resolved["zone_id"] = previous_zone or incoming_zone
+            if parent_enrichment:
+                if stable_changes <= display_fields:
+                    resolution = "stop-parent-enrichment-and-display-metadata"
+                elif stable_changes <= tariff_fields:
+                    resolution = "stop-parent-enrichment-and-tariff-metadata"
+                else:
+                    resolution = "stop-parent-enrichment-and-display-and-tariff-metadata"
+            elif stable_changes <= display_fields:
+                resolution = "stop-display-metadata"
+            elif stable_changes <= tariff_fields:
+                resolution = "stop-tariff-metadata"
+            else:
+                resolution = "stop-display-and-tariff-metadata"
+            return resolved, resolution, changed
     elif table == "routes.txt":
         display_fields = {
             "route_short_name", "route_long_name", "route_desc", "route_url",
@@ -404,11 +430,14 @@ def _insert_record(
 
 def build_window_scoped_archive(
     paths: Iterable[Path], output: Path, start: date, end: date,
+    *, catalog_stop_ids: set[str] | None = None,
+    catalog_evidence: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Create a deterministic GTFS archive for active trips in a bounded window."""
     components = [Path(path) for path in paths]
     if not components:
         raise ValueError("Austrian component set is empty")
+    verified_catalog_stop_ids = {str(stop_id) for stop_id in (catalog_stop_ids or set()) if str(stop_id)}
     maximum_offset = max_stop_time_day_offset(components)
     service_start = start - timedelta(days=maximum_offset)
     evidence = calendar_window_evidence(components, service_start, end)
@@ -683,6 +712,7 @@ def build_window_scoped_archive(
             referenced_stops_by_component: dict[int, set[str]] = {
                 index: set() for index in range(len(components))
             }
+            catalog_stops_seen: set[str] = set()
 
             shared_trip_indexes = {}
             for index, ids in selected_trip_ids_by_component.items():
@@ -715,7 +745,10 @@ def build_window_scoped_archive(
 
             def select_stops(row, index):
                 stop_id = row.get("stop_id", "")
-                if stop_id not in referenced_stops_by_component[index]:
+                is_catalog_stop = stop_id in verified_catalog_stop_ids
+                if is_catalog_stop:
+                    catalog_stops_seen.add(stop_id)
+                if stop_id not in referenced_stops_by_component[index] and not is_catalog_stop:
                     return False
                 parent = row.get("parent_station", "")
                 if parent:
@@ -723,9 +756,16 @@ def build_window_scoped_archive(
                 return True
 
             all_stops = absorb("stops.txt", components, select_stops)
+            missing_catalog_stops = verified_catalog_stop_ids - catalog_stops_seen
+            if missing_catalog_stops:
+                raise ValueError(
+                    "Austrian verified stop catalog references IDs absent from its source components: "
+                    + ", ".join(sorted(missing_catalog_stops)[:8])
+                )
             enriched = {
                 item["keyFingerprint"] for item in identity_resolutions
-                if item["resolution"] == "stop-parent-enrichment"
+                if "parent_station" in item.get("changedFields", [])
+                and item["resolution"].startswith("stop-parent-enrichment")
             }
             def fingerprint_stop(stop_id):
                 encoded = json.dumps((stop_id,), ensure_ascii=False, separators=(",", ":"))
@@ -857,5 +897,12 @@ def build_window_scoped_archive(
         "identityResolution": identity_resolution,
         "operatorAssignments": {
             "routes": len(operator_sensitive), "intervals": len(operator_assignments),
+        },
+        "stopCatalog": {
+            **(catalog_evidence or {}),
+            "selectedStopCount": len(verified_catalog_stop_ids),
+            "selectedStopIDsSHA256": hashlib.sha256(json.dumps(
+                sorted(verified_catalog_stop_ids), ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest(),
         },
     }

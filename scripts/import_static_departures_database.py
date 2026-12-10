@@ -883,6 +883,86 @@ def import_austrian_operator_assignments(
             ))
 
 
+def _austrian_catalog_stop_evidence(
+    stop_data: Path,
+    source: Mapping[str, object],
+) -> tuple[set[str], dict[str, object]]:
+    """Resolve provider-owned stop IDs from the already-built city packages."""
+    manifest_path = stop_data / "manifest.json"
+    if not manifest_path.is_file():
+        return set(), {"status": "unavailable", "reason": "stop-data-manifest-missing"}
+
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    cities = manifest.get("cities")
+    if not isinstance(cities, list):
+        raise ValueError("Austrian stop catalog manifest has no cities array")
+
+    source_city_ids = {str(city) for city in source.get("cities", [])}
+    entries: dict[str, dict[str, object]] = {}
+    for city in cities:
+        if not isinstance(city, dict) or not isinstance(city.get("id"), str):
+            raise ValueError("Austrian stop catalog manifest contains an invalid city")
+        city_id = str(city["id"])
+        if city_id in source_city_ids:
+            if city_id in entries:
+                raise ValueError(f"Austrian stop catalog has duplicate city {city_id}")
+            entries[city_id] = city
+
+    missing_cities = source_city_ids - set(entries)
+    if missing_cities:
+        raise ValueError(
+            "Austrian stop catalog is missing configured cities: "
+            + ", ".join(sorted(missing_cities))
+        )
+
+    prefix = str(source.get("identifierPrefix", ""))
+    preserve_ids = bool(source.get("preserveStopIDs", False))
+    stop_ids: set[str] = set()
+    package_hashes: dict[str, str] = {}
+    for city_id in sorted(source_city_ids):
+        entry = entries[city_id]
+        relative_path = Path(str(entry.get("url", "")))
+        package_path = (stop_data / relative_path).resolve()
+        root = stop_data.resolve()
+        if not relative_path.parts or package_path == root or root not in package_path.parents:
+            raise ValueError(f"Austrian stop catalog package path escapes its root for {city_id}")
+        package_bytes = package_path.read_bytes()
+        package = json.loads(package_bytes.decode("utf-8"))
+        if not isinstance(package, list):
+            raise ValueError(f"Austrian stop catalog package is invalid for {city_id}")
+        package_hashes[city_id] = hashlib.sha256(package_bytes).hexdigest()
+        city_source_ids: set[str] = set()
+        for stop in package:
+            if not isinstance(stop, dict):
+                raise ValueError(f"Austrian stop catalog contains an invalid stop in {city_id}")
+            raw_ids = stop.get("sourceStopIDs")
+            public_ids = raw_ids if isinstance(raw_ids, list) else [stop.get("id", "")]
+            for value in public_ids:
+                public_id = str(value or "").strip()
+                if not public_id:
+                    continue
+                if preserve_ids:
+                    city_source_ids.add(public_id)
+                elif public_id.startswith(prefix):
+                    city_source_ids.add(public_id[len(prefix):])
+        if not city_source_ids:
+            raise ValueError(f"Austrian stop catalog has no IDs for provider city {city_id}")
+        stop_ids.update(city_source_ids)
+
+    encoded_ids = json.dumps(sorted(stop_ids), ensure_ascii=False, separators=(",", ":"))
+    return stop_ids, {
+        "schemaVersion": 1,
+        "status": "verified",
+        "providerID": str(source.get("id", "")),
+        "cityIDs": sorted(source_city_ids),
+        "manifestSHA256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "packageSHA256ByCity": package_hashes,
+        "sourceStopIDCount": len(stop_ids),
+        "sourceStopIDsSHA256": hashlib.sha256(encoded_ids.encode("utf-8")).hexdigest(),
+    }
+
+
 def import_austrian_gtfs(
     connection: sqlite3.Connection,
     stop_data: Path,
@@ -937,10 +1017,15 @@ def import_austrian_gtfs(
             import_root.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=f".austrian-import-{source_id}-", dir=import_root) as temporary:
                 filtered = Path(temporary) / f"{source_id}-window.zip"
+                catalog_stop_ids, catalog_evidence = _austrian_catalog_stop_evidence(
+                    stop_data, source,
+                )
                 evidence = timed_stage(
                     f"austria:{source_id}", "window-scope",
                     lambda: build_window_scoped_archive(
                         component_paths, filtered, window_start, window_through,
+                        catalog_stop_ids=catalog_stop_ids,
+                        catalog_evidence=catalog_evidence,
                     ),
                 )
                 if artifacts_manifest is not None:
@@ -978,6 +1063,7 @@ def import_austrian_gtfs(
                         "calendarResolution": evidence["calendarResolution"],
                         "identityResolution": evidence["identityResolution"],
                         "operatorAssignments": evidence["operatorAssignments"],
+                        "stopCatalog": evidence["stopCatalog"],
                     }
                 component_start = date.fromisoformat(str(evidence["serviceWindowStart"]))
                 service_window_start = min(service_window_start, component_start)

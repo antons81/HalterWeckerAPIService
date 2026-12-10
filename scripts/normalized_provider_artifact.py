@@ -132,10 +132,10 @@ GTFS_DOMAIN_COLUMNS = {
         "metadata": GTFS_KNOWN_COLUMNS["routes.txt"] - {"route_id", "agency_id", "route_type", "network_id"},
     },
     "stops.txt": {
-        "structure": {"stop_id", "stop_lat", "stop_lon", "zone_id", "location_type",
+        "structure": {"stop_id", "stop_lat", "stop_lon", "location_type",
                       "parent_station", "stop_timezone", "wheelchair_boarding", "level_id"},
         "metadata": GTFS_KNOWN_COLUMNS["stops.txt"] - {
-            "stop_id", "stop_lat", "stop_lon", "zone_id", "location_type", "parent_station",
+            "stop_id", "stop_lat", "stop_lon", "location_type", "parent_station",
             "stop_timezone", "wheelchair_boarding", "level_id",
         },
     },

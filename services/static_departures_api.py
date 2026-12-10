@@ -550,8 +550,20 @@ class ExternalStaticData:
                 continue
             normalized = dict(item)
             normalized["id"] = self._storage_id(str(item["id"]))
-            if item.get("parentStation"):
-                normalized["parentStation"] = self._storage_id(str(item["parentStation"]))
+            parent_values = item.get("parentStations")
+            if isinstance(parent_values, list):
+                normalized["parentStations"] = sorted({
+                    self._storage_id(str(value)) for value in parent_values if value
+                })
+            elif item.get("parentStation"):
+                normalized["parentStations"] = [self._storage_id(str(item["parentStation"]))]
+            else:
+                normalized["parentStations"] = []
+            normalized["parentStation"] = (
+                self._storage_id(str(item["parentStation"]))
+                if item.get("parentStation")
+                else (normalized["parentStations"][0] if normalized["parentStations"] else "")
+            )
             self.stops[normalized["id"]] = normalized
         log_memory_stage(
             "external-after-stops",
@@ -563,8 +575,7 @@ class ExternalStaticData:
         nearby_cells: dict[tuple[int, int], list[str]] = {}
         for stop_id, stop in self.stops.items():
             if int(stop.get("locationType") or 0) == 0:
-                parent_id = self._parent_id(stop)
-                if parent_id:
+                for parent_id in self._parent_ids(stop):
                     children_by_parent.setdefault(parent_id, []).append(stop_id)
             try:
                 latitude = float(stop["latitude"])
@@ -684,14 +695,23 @@ class ExternalStaticData:
     def _parent_id(self, stop: dict[str, object]) -> str:
         return self._storage_id(str(stop.get("parentStation") or ""))
 
+    def _parent_ids(self, stop: dict[str, object]) -> tuple[str, ...]:
+        values = stop.get("parentStations")
+        if isinstance(values, list):
+            return tuple(sorted({self._storage_id(str(value)) for value in values if value}))
+        parent_id = self._parent_id(stop)
+        return (parent_id,) if parent_id else ()
+
     def _nearby_cell(self, latitude: float, longitude: float) -> tuple[int, int]:
         cell_size = self.NEARBY_GRID_CELL_DEGREES
         return math.floor(latitude / cell_size), math.floor(longitude / cell_size)
 
     def _has_valid_parent(self, stop: dict[str, object]) -> bool:
-        parent_id = self._parent_id(stop)
-        parent = self.stops.get(parent_id)
-        return bool(parent and int(parent.get("locationType") or 0) == 1)
+        return any(
+            (parent := self.stops.get(parent_id))
+            and int(parent.get("locationType") or 0) == 1
+            for parent_id in self._parent_ids(stop)
+        )
 
     def _visible_stops(self) -> list[dict[str, object]]:
         return [self.stops[stop_id] for stop_id in self.visible_stop_ids]
@@ -705,6 +725,7 @@ class ExternalStaticData:
             "longitude": stop.get("longitude"),
             "locationType": int(stop.get("locationType") or 0),
             "parentStation": self._public_id(self._parent_id(stop)) or None,
+            "parentStations": [self._public_id(value) for value in self._parent_ids(stop)],
             "platform": stop.get("platform"),
             "floor": stop.get("floor"),
         }

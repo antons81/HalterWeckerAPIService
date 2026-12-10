@@ -2617,26 +2617,30 @@ def _austrian_package_stops(archives: list[zipfile.ZipFile], source_id: str) -> 
             merged[stop_id] = row
 
     stops = {str(stop["id"]): stop for stop in swiss_stops(merged.values())}
-    groups = {}
-    for stop_id, row in merged.items():
-        parent_id = row.get("parent_station", "")
-        if stop_id not in stops or parent_id not in stops or merged[parent_id].get("location_type") != "1":
-            continue
-        child, parent = stops[stop_id], stops[parent_id]
-        if child["searchName"] == parent["searchName"] and distance_meters(
-            float(child["latitude"]), float(child["longitude"]),
-            float(parent["latitude"]), float(parent["longitude"]),
-        ) <= 250:
-            groups.setdefault(parent_id, []).append(stop_id)
-    merged_ids = set()
-    for parent_id, children in sorted(groups.items()):
-        # Keep a platform ID as the public entry so prior searches and saved stops
-        # can retain their ID. The station and other platforms remain aliases.
-        representative = stops[min(children)]
-        representative["sourceStopIDs"] = sorted({parent_id, *children})
-        merged_ids.update(representative["sourceStopIDs"])
-        yield representative
-    yield from (row for stop_id, row in stops.items() if stop_id not in merged_ids)
+    for stop_id, stop in stops.items():
+        raw = merged[stop_id]
+        try:
+            location_type = int(raw.get("location_type", "0") or 0)
+        except ValueError:
+            location_type = 0
+        parent_id = raw.get("parent_station", "")
+        parent = stops.get(parent_id)
+        parent_identity = None
+        if parent is not None:
+            parent_identity = (
+                parent_id,
+                str(parent["searchName"]),
+                round(float(parent["latitude"]) * 20_000),
+                round(float(parent["longitude"]) * 20_000),
+            )
+        yield {
+            **stop,
+            "locationType": location_type,
+            "platform": raw.get("platform_code", "") or None,
+            "parentStations": [parent_id] if parent_id else [],
+            "_parentIdentity": parent_identity,
+            "sourceStopIDs": [stop_id],
+        }
 
 
 def build_austrian_stop_packages_from_sources(
@@ -2647,9 +2651,9 @@ def build_austrian_stop_packages_from_sources(
 ) -> list[dict[str, object]]:
     """Build Austrian radius packages from all configured regional feeds.
 
-    Physical duplicates in Linz are collapsed by normalized name and a 50 m
-    coordinate bucket. The higher-priority feed remains the public stop while
-    all source IDs are retained in ``sourceStopIDs`` for static timetable joins.
+    Verified Linz station and non-platform identities are shared across feeds.
+    Platforms require matching platform codes and parent-station identity before
+    they can share a package entry; otherwise they retain separate IDs.
     """
     registry = registry or load_austrian_sources()
     source_by_id = {str(source["id"]): source for source in registry}
@@ -2662,8 +2666,21 @@ def build_austrian_stop_packages_from_sources(
         priority = int(source.get("linzPriority", 0))
         archives = raw_archives if isinstance(raw_archives, list) else [raw_archives]
         for stop in _austrian_package_stops(archives, source_id):
-            stop["id"] = public_stop_id(source, str(stop["id"]))
-            source_ids = [public_stop_id(source, str(sid)) for sid in stop.get("sourceStopIDs", [])] or [str(stop["id"])]
+            raw_stop_id = str(stop["id"])
+            source_ids = [
+                public_stop_id(source, str(stop_id))
+                for stop_id in stop.get("sourceStopIDs", [])
+            ] or [raw_stop_id]
+            stop["id"] = public_stop_id(source, raw_stop_id)
+            parent_ids = [
+                public_stop_id(source, str(parent_id))
+                for parent_id in stop.get("parentStations", [])
+                if parent_id
+            ]
+            stop["parentStations"] = sorted(set(parent_ids))
+            stop["parentStation"] = stop["parentStations"][0] if stop["parentStations"] else None
+            parent_identity = stop.get("_parentIdentity")
+            stop.pop("_parentIdentity", None)
             for city in austria_cities:
                 city_id = str(city["id"])
                 if city_id not in source.get("cities", []):
@@ -2673,20 +2690,49 @@ def build_austrian_stop_packages_from_sources(
                     float(city["latitude"]), float(city["longitude"])
                 ) > float(city["radiusMeters"]):
                     continue
-                key = (
-                    normalized(str(stop["name"])),
-                    round(float(stop["latitude"] * 20)),
-                    round(float(stop["longitude"] * 20)),
-                ) if city_id == "linz" else (str(stop["id"]),)
+                if city_id != "linz":
+                    key = (str(stop["id"]),)
+                else:
+                    normalized_name = normalized(str(stop["name"]))
+                    coordinate_bucket = (
+                        round(float(stop["latitude"]) * 20),
+                        round(float(stop["longitude"]) * 20),
+                    )
+                    location_type = int(stop.get("locationType") or 0)
+                    if location_type == 0 and stop.get("parentStations"):
+                        if stop.get("platform") and parent_identity:
+                            key = (
+                                "platform", normalized_name, parent_identity,
+                                str(stop["platform"]).strip().casefold(),
+                                round(float(stop["latitude"]) * 20_000),
+                                round(float(stop["longitude"]) * 20_000),
+                            )
+                        else:
+                            key = ("unverified-platform", source_id, raw_stop_id)
+                    elif location_type == 1:
+                        key = ("station", raw_stop_id, normalized_name, coordinate_bucket)
+                    else:
+                        key = ("stop", raw_stop_id, normalized_name, coordinate_bucket)
                 existing = stops_by_city_id[city_id].get(key)
                 if existing is None:
-                    stops_by_city_id[city_id][key] = dict(stop, sourceStopIDs=source_ids, sourcePriority=priority)
+                    stops_by_city_id[city_id][key] = dict(
+                        stop, sourceStopIDs=source_ids, sourcePriority=priority,
+                    )
                     continue
                 aliases = list(dict.fromkeys([*existing.get("sourceStopIDs", []), *source_ids]))
+                parent_aliases = sorted(set([
+                    *existing.get("parentStations", []), *stop.get("parentStations", []),
+                ]))
                 if priority < int(existing.get("sourcePriority", 0)):
-                    stops_by_city_id[city_id][key] = dict(stop, sourceStopIDs=aliases, sourcePriority=priority)
+                    stops_by_city_id[city_id][key] = dict(
+                        stop, sourceStopIDs=aliases, parentStations=parent_aliases,
+                        parentStation=parent_aliases[0] if parent_aliases else None,
+                        sourcePriority=priority,
+                    )
                 else:
                     existing["sourceStopIDs"] = aliases
+                    existing["parentStations"] = parent_aliases
+                    existing["parentStation"] = parent_aliases[0] if parent_aliases else None
 
     packages_directory = output / "stops"
     packages_directory.mkdir(parents=True, exist_ok=True)
