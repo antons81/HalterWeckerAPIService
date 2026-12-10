@@ -5,8 +5,10 @@ from __future__ import annotations
 
 try:
     from .austrian_artifacts import resolve_austrian_artifact_components, resolve_austrian_artifacts
+    from .austrian_rollover import _merge_annual_identity_row
 except ImportError:
     from austrian_artifacts import resolve_austrian_artifact_components, resolve_austrian_artifacts
+    from austrian_rollover import _merge_annual_identity_row
 
 import argparse
 from contextlib import ExitStack
@@ -2589,6 +2591,54 @@ def build_austrian_stop_packages(
     return build_austrian_stop_packages_from_sources({"vor": archive}, cities, output, [source])
 
 
+def _austrian_package_stops(archives: list[zipfile.ZipFile], source_id: str) -> Iterable[dict[str, object]]:
+    merged = {}
+    for archive in archives:
+        component = {}
+        for raw in iter_table(archive, "stops.txt"):
+            row = {key: str(value or "").strip() for key, value in raw.items() if key is not None}
+            stop_id = row.get("stop_id", "")
+            if not stop_id:
+                continue
+            if stop_id in component and component[stop_id] != row:
+                raise ValueError(f"Austrian component has conflicting stop_id {stop_id!r} in {source_id}")
+            component[stop_id] = row
+        for stop_id, row in component.items():
+            previous = merged.get(stop_id)
+            if previous is not None and previous != row:
+                resolved, reason, _fields = _merge_annual_identity_row("stops.txt", previous, row)
+                if resolved is None:
+                    raise ValueError(f"Austrian annual components conflict for stop_id {stop_id!r} in {source_id}")
+                if reason == "stop-parent-enrichment":
+                    parent = component.get(row["parent_station"])
+                    if parent is None or parent.get("location_type") != "1" or parent.get("parent_station"):
+                        raise ValueError(f"Austrian annual stop {stop_id!r} has no verified parent station in {source_id}")
+                row = resolved
+            merged[stop_id] = row
+
+    stops = {str(stop["id"]): stop for stop in swiss_stops(merged.values())}
+    groups = {}
+    for stop_id, row in merged.items():
+        parent_id = row.get("parent_station", "")
+        if stop_id not in stops or parent_id not in stops or merged[parent_id].get("location_type") != "1":
+            continue
+        child, parent = stops[stop_id], stops[parent_id]
+        if child["searchName"] == parent["searchName"] and distance_meters(
+            float(child["latitude"]), float(child["longitude"]),
+            float(parent["latitude"]), float(parent["longitude"]),
+        ) <= 250:
+            groups.setdefault(parent_id, []).append(stop_id)
+    merged_ids = set()
+    for parent_id, children in sorted(groups.items()):
+        # Keep a platform ID as the public entry so prior searches and saved stops
+        # can retain their ID. The station and other platforms remain aliases.
+        representative = stops[min(children)]
+        representative["sourceStopIDs"] = sorted({parent_id, *children})
+        merged_ids.update(representative["sourceStopIDs"])
+        yield representative
+    yield from (row for stop_id, row in stops.items() if stop_id not in merged_ids)
+
+
 def build_austrian_stop_packages_from_sources(
     archives_by_source: dict[str, zipfile.ZipFile | list[zipfile.ZipFile]],
     cities: list[dict[str, object]],
@@ -2607,53 +2657,36 @@ def build_austrian_stop_packages_from_sources(
     stops_by_city_id: dict[str, dict[tuple[object, ...], dict[str, object]]] = {
         str(city["id"]): {} for city in austria_cities
     }
-    seen_source_stops: dict[str, dict[str, tuple[object, ...]]] = {}
     for source_id, raw_archives in archives_by_source.items():
         source = source_by_id[source_id]
         priority = int(source.get("linzPriority", 0))
         archives = raw_archives if isinstance(raw_archives, list) else [raw_archives]
-        source_stop_rows = seen_source_stops.setdefault(source_id, {})
-        for archive in archives:
-            for stop in swiss_stops(iter_table(archive, "stops.txt")):
-                public_id = public_stop_id(source, str(stop["id"]))
-                identity = (
-                    stop.get("name"), stop.get("latitude"), stop.get("longitude"),
-                    stop.get("platformCode"), stop.get("locationType"), stop.get("parentStation"),
-                )
-                previous = source_stop_rows.get(public_id)
-                if previous is not None and previous != identity:
-                    raise ValueError(
-                        f"Austrian annual components conflict for stop_id {public_id!r} in {source_id}"
-                    )
-                if previous is not None:
+        for stop in _austrian_package_stops(archives, source_id):
+            stop["id"] = public_stop_id(source, str(stop["id"]))
+            source_ids = [public_stop_id(source, str(sid)) for sid in stop.get("sourceStopIDs", [])] or [str(stop["id"])]
+            for city in austria_cities:
+                city_id = str(city["id"])
+                if city_id not in source.get("cities", []):
                     continue
-                source_stop_rows[public_id] = identity
-                stop["id"] = public_id
-                for city in austria_cities:
-                    city_id = str(city["id"])
-                    if city_id not in source.get("cities", []):
-                        continue
-                    if distance_meters(
-                        float(stop["latitude"]), float(stop["longitude"]),
-                        float(city["latitude"]), float(city["longitude"])
-                    ) > float(city["radiusMeters"]):
-                        continue
-                    key = (
-                        normalized(str(stop["name"])),
-                        round(float(stop["latitude"] * 20)),
-                        round(float(stop["longitude"] * 20)),
-                    ) if city_id == "linz" else (str(stop["id"]),)
-                    existing = stops_by_city_id[city_id].get(key)
-                    if existing is None:
-                        stop["sourceStopIDs"] = [str(stop["id"])]
-                        stop["sourcePriority"] = priority
-                        stops_by_city_id[city_id][key] = stop
-                    elif priority < int(existing.get("sourcePriority", 0)):
-                        stop["sourceStopIDs"] = list(existing.get("sourceStopIDs", [])) + [str(stop["id"])]
-                        stop["sourcePriority"] = priority
-                        stops_by_city_id[city_id][key] = stop
-                    else:
-                        existing.setdefault("sourceStopIDs", []).append(str(stop["id"]))
+                if distance_meters(
+                    float(stop["latitude"]), float(stop["longitude"]),
+                    float(city["latitude"]), float(city["longitude"])
+                ) > float(city["radiusMeters"]):
+                    continue
+                key = (
+                    normalized(str(stop["name"])),
+                    round(float(stop["latitude"] * 20)),
+                    round(float(stop["longitude"] * 20)),
+                ) if city_id == "linz" else (str(stop["id"]),)
+                existing = stops_by_city_id[city_id].get(key)
+                if existing is None:
+                    stops_by_city_id[city_id][key] = dict(stop, sourceStopIDs=source_ids, sourcePriority=priority)
+                    continue
+                aliases = list(dict.fromkeys([*existing.get("sourceStopIDs", []), *source_ids]))
+                if priority < int(existing.get("sourcePriority", 0)):
+                    stops_by_city_id[city_id][key] = dict(stop, sourceStopIDs=aliases, sourcePriority=priority)
+                else:
+                    existing["sourceStopIDs"] = aliases
 
     packages_directory = output / "stops"
     packages_directory.mkdir(parents=True, exist_ok=True)

@@ -376,6 +376,29 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertEqual([(row["stop_id"], row["parent_station"]) for row in self.rows(output, "stops.txt")],
                          [("platform", "station"), ("station", "")])
 
+    def test_full_stop_package_keeps_one_search_entry_for_verified_parent(self):
+        from scripts.build_stop_packages import build_austrian_stop_packages_from_sources
+        old = self.archive("2026", "20261101", "20261211", stop_id="platform")
+        new = self.archive("2027", "20261212", "20271231", stop_id="platform")
+        self.rewrite_table(old, "stops.txt", lambda row: row | {"stop_name": "Station"})
+        raw = new.with_name("unlinked.zip")
+        new.rename(raw)
+        with zipfile.ZipFile(raw) as source, zipfile.ZipFile(new, "w") as archive:
+            for name in source.namelist():
+                archive.writestr(name, source.read(name) if name != "stops.txt" else
+                                 "stop_id,stop_name,stop_lat,stop_lon,parent_station,location_type\n"
+                                 "platform,Station,48,16,parent,\nparent,Station,48.001,16,,1\n")
+        city = {"id": "test-city", "name": "City", "packageMode": "austrian",
+                "latitude": 48, "longitude": 16, "radiusMeters": 500}
+        config = {"id": "test", "identifierPrefix": "test:", "cities": ["test-city"]}
+        output = self.root / "stopdata"
+        with zipfile.ZipFile(old) as old_archive, zipfile.ZipFile(new) as new_archive:
+            build_austrian_stop_packages_from_sources({"test": [old_archive, new_archive]}, [city], output, [config])
+        rows = json.loads((output / "stops/test-city.json").read_text())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "test:platform")
+        self.assertEqual(rows[0]["sourceStopIDs"], ["test:parent", "test:platform"])
+
     def test_synthetic_trip_service_identifier_cannot_collide_with_upstream_id(self):
         trip_id = "shared-trip"
         generated_service_id = "__hw_trip_" + hashlib.sha256(trip_id.encode("utf-8")).hexdigest()
