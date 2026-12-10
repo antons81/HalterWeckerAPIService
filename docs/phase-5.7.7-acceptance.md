@@ -19,7 +19,7 @@
 | Компонент | Начальный revision | Итоговый revision | Состояние |
 |---|---|---|---|
 | HalteWeckerAPIService | `8064d92f1679caad2feb6e33741a1a9e6ae0a90e` | `d296a3387c0d82b4c3b3117cce11b24b03db733d` | Один локальный feature commit; предыдущие 39 локальных коммитов сохранены как предки |
-| RouteRecall iOS | `d7678d481ade3fddb1fbed5460d050ac0a681980` | без изменений | Сохранён пользовательский diff `.pbxproj`, версия `CURRENT_PROJECT_VERSION` 18; не включён в коммит |
+| RouteRecall iOS | `d7678d481ade3fddb1fbed5460d050ac0a681980` | `588dfc04b45e1c757df137986c1ca812502af889` | Во время задачи checkout продвинут до release commit `release 1.0.8-2`; это не было сделано мной |
 | RouteRecallAPI | `05c70a153230896776804e13a4497cabc0cacec8` | без изменений | Checkout оставлен неизменным |
 
 Кодовый коммит: `d296a3387c0d82b4c3b3117cce11b24b03db733d` — `Preserve Austrian stop identity and city ownership`.
@@ -127,7 +127,7 @@ RouteRecallAPI `geometry_v2` формирует `GeometryRequest` из route pat
 
 RouteRecallAPI full suite: **537 passed, 1 skipped, 362 subtests passed** за 37.09 s. Код API не менялся.
 
-RouteRecall iOS: `xcodebuild build-for-testing` завершился `TEST BUILD SUCCEEDED`. Полный XCTest был начат до пользовательского запрета запускать симуляторы и прерван сразу после него: `TEST EXECUTE INTERRUPTED`, exit 130. После остановки `simctl list devices booted` показал пустой список; повторных запусков не было. Поэтому iOS runtime regression, StoreKit hang analysis и gesture baseline comparison в Phase 5.7.7 имеют статус **UNVERIFIED**. Ранее подтверждённые 50 целевых iOS tests PASS из Phase 5.7.6 не заменяют полный прогон.
+RouteRecall iOS: `xcodebuild build-for-testing` завершился `TEST BUILD SUCCEEDED` на исходнике `d7678d4` с `.pbxproj` build number 18. Во время задачи в 23:36 CET появился commit `588dfc0` `release 1.0.8-2` и fast-forward `main` до `origin/versions/1.0.8-2`; `git show` подтверждает, что он меняет только четыре значения `CURRENT_PROJECT_VERSION` 17 → 18. Это не были мои Git-операции. Следовательно, собранный проект имел те же исходники и значения `.pbxproj`, что и текущий revision `588dfc0`. Полный XCTest был начат до пользовательского запрета запускать симуляторы и прерван сразу после него: `TEST EXECUTE INTERRUPTED`, exit 130. После остановки `simctl list devices booted` показал пустой список; повторных запусков не было. Поэтому iOS runtime regression, StoreKit hang analysis и gesture baseline comparison в Phase 5.7.7 имеют статус **UNVERIFIED**. Ранее подтверждённые 50 целевых iOS tests PASS из Phase 5.7.6 не заменяют полный прогон.
 
 `git diff --check` и Python syntax compilation прошли. Синтаксические изменения в RouteRecall iOS/API не вносились.
 
@@ -165,7 +165,7 @@ Read-only status snapshot снят 10.12.2026 около 23:34 CET:
 
 Логический размер удалённых объектов — 787,681,433 bytes. До удаления доступно на filesystem `/private/tmp`: 269,600,000 KiB; после — 270,400,000 KiB. Изменение доступных блоков всего filesystem нельзя приписать задаче целиком из-за параллельной системной активности. Все перечисленные точные пути после очистки проверены как отсутствующие. На VPS временных файлов этой задачи не создавалось.
 
-Существующие ignored `.ruff_cache`, `__pycache__`, `.DS_Store` и `docs/data` в репозитории не создавались этой задачей и оставлены нетронутыми. Пользовательский RouteRecall `.pbxproj` diff сохранён.
+Существующие ignored `.ruff_cache`, `__pycache__`, `.DS_Store` и `docs/data` в HalteWecker checkout не создавались этой задачей и оставлены нетронутыми. Во время задачи пользовательский RouteRecall `.pbxproj` diff был зафиксирован в его release commit `588dfc0`; я не изменял RouteRecall Git history или рабочие файлы.
 
 ## Решения
 
