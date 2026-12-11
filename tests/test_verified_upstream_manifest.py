@@ -257,6 +257,29 @@ class VerifiedUpstreamTests(unittest.TestCase):
         self.assertEqual(stale["status"], "preserved-stale")
         self.assertEqual(head.path.read_bytes(), Path(old["path"]).read_bytes())
 
+    def test_isolated_cache_seed_keeps_configured_annual_components_only(self):
+        source = self.root / "production-cache"
+        destination = self.root / "isolated-cache"
+        for parent, cache_id in (
+            (Path("."), "germany"),
+            (Path("austria"), "vor-2026"),
+            (Path("austria"), "retired-feed-2026"),
+        ):
+            entry = source / parent / cache_id
+            entry.mkdir(parents=True)
+            (entry / "current.zip").write_bytes(b"archive")
+            (entry / "state.json").write_text("{}", encoding="utf-8")
+
+        builder.cache_seed(source, destination, {"germany", "vor"})
+
+        self.assertTrue((destination / "germany/current.zip").is_file())
+        self.assertTrue((destination / "austria/vor-2026/current.zip").is_file())
+        self.assertFalse((destination / "austria/retired-feed-2026").exists())
+        self.assertNotEqual(
+            (source / "austria/vor-2026/current.zip").stat().st_ino,
+            (destination / "austria/vor-2026/current.zip").stat().st_ino,
+        )
+
     def test_calendar_exclusion_does_not_remove_rule_coverage(self):
         path = self.root / "exceptions.zip"
         make_feed(path, "exceptions", exceptions=True)

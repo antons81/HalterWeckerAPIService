@@ -1135,6 +1135,8 @@ def inspect_plan(data_root: Path, inputs: Path) -> dict:
 
 
 def execute(args) -> dict:
+    if os.environ.get("HALTEWECKER_INCREMENTAL_SUPERVISED") == "1":
+        return _execute(args)
     with operation_context(args.data_root, args.minimum_free_gib):
         return _execute(args)
 

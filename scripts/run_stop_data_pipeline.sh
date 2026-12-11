@@ -50,6 +50,23 @@ REUSED_STOP_DATA_METADATA_SHA256=""
 
 cleanup_failed_no_activate() {
   local status="$?"
+  if [[ -n "${EARLY_INCREMENTAL_RESULT_FILE:-}" && -f "$EARLY_INCREMENTAL_RESULT_FILE" &&
+        ! -L "$EARLY_INCREMENTAL_RESULT_FILE" && "$(dirname "$EARLY_INCREMENTAL_RESULT_FILE")" == "${DATA_ROOT:-}" ]]; then
+    rm -f -- "$EARLY_INCREMENTAL_RESULT_FILE"
+  fi
+  if [[ "$status" -ne 0 && "${EARLY_INCREMENTAL_CANDIDATE_CREATED:-0}" == "1" &&
+        -n "${INCREMENTAL_RELEASE_DIR:-}" && "$INCREMENTAL_RELEASE_DIR" == "$INCREMENTAL_RELEASES_ROOT/$RELEASE_ID" &&
+        -d "$INCREMENTAL_RELEASE_DIR" && ! -L "$INCREMENTAL_RELEASE_DIR" ]]; then
+    local candidate_real current_real rollback_real rollback_pointer
+    candidate_real="$(readlink -f "$INCREMENTAL_RELEASE_DIR" 2>/dev/null || true)"
+    current_real="$(readlink -f "$CURRENT_RELEASE" 2>/dev/null || true)"
+    rollback_pointer="${HALTEWECKER_ROLLBACK_POINTER:-$DATA_ROOT/rollback}"
+    rollback_real="$(readlink -f "$rollback_pointer" 2>/dev/null || true)"
+    if [[ -n "$candidate_real" && "$candidate_real" != "$current_real" && "$candidate_real" != "$rollback_real" ]]; then
+      rm -rf -- "$INCREMENTAL_RELEASE_DIR"
+      DIAGNOSTICS_CLEANUP_ACTIONS="removed failed early incremental candidate=$INCREMENTAL_RELEASE_DIR"
+    fi
+  fi
   if [[ "$status" -ne 0 && -n "${DIAGNOSTICS_ROOT:-}" && -n "${RELEASE_DIR:-}" ]]; then
     write_pipeline_gtfs_report "$status"
   fi
@@ -133,7 +150,6 @@ elif [[ "${1:-}" == "--incremental-no-activate" ]]; then
     esac
   done
 elif [[ "${1:-}" == "--incremental" && "$#" -eq 1 ]]; then
-  INCREMENTAL_PRODUCTION=0
   UNIFIED_SQLITE_PIPELINE=1
 elif [[ "${1:-}" == "--activate-existing-candidate" && "$#" -eq 2 ]]; then
   RUN_MODE="activate-existing"
@@ -196,6 +212,7 @@ if [[ -n "$COMMON_SNAPSHOT_FINGERPRINT" || -n "$TRUSTED_COMMON_STOP_DATA" ]]; th
     exit 64
   fi
 fi
+INCREMENTAL_RUNTIME_PROVIDER_IDS="${HALTEWECKER_RUNTIME_PROVIDER_IDS:-germany}"
 if [[ "$INCREMENTAL_PRODUCTION" != "0" && "$INCREMENTAL_PRODUCTION" != "1" ]]; then
   echo "[StopData] ERROR: HALTEWECKER_INCREMENTAL_PRODUCTION must be 0 or 1" >&2
   exit 64
@@ -207,7 +224,9 @@ if [[ "$RUN_MODE" == "resume" ]]; then
   INCREMENTAL_PRODUCTION=0
 fi
 if [[ "$RUN_MODE" == "normal" || "$RUN_MODE" == "resume" ]]; then
-  INCREMENTAL_PRODUCTION=0
+  if [[ "$NO_ACTIVATE" == "1" || "$LEGACY_FULL" == "1" || "$STOP_DATA_ONLY" == "1" || "$RUN_MODE" == "resume" ]]; then
+    INCREMENTAL_PRODUCTION=0
+  fi
   if [[ "$LEGACY_FULL" != "1" && "$STOP_DATA_ONLY" != "1" ]]; then
     UNIFIED_SQLITE_PIPELINE=1
   fi
@@ -237,6 +256,9 @@ INCREMENTAL_RELEASES_ROOT="${HALTEWECKER_INCREMENTAL_RELEASES_ROOT:-$DATA_ROOT/r
 INCREMENTAL_RELEASE_DIR="$INCREMENTAL_RELEASES_ROOT/$RELEASE_ID"
 INCREMENTAL_RELEASE_DIR_PREEXISTED=0
 if [[ -e "$INCREMENTAL_RELEASE_DIR" || -L "$INCREMENTAL_RELEASE_DIR" ]]; then INCREMENTAL_RELEASE_DIR_PREEXISTED=1; fi
+EARLY_INCREMENTAL_CANDIDATE_CREATED=0
+EARLY_INCREMENTAL_RESULT_FILE=""
+EARLY_SOURCE_FRESHNESS_MANIFEST=""
 BUILD_DIR="$RELEASE_DIR/stop-data"
 FROZEN_COMMON_STOP_DATA=0
 if [[ -n "$TRUSTED_COMMON_STOP_DATA" ]]; then
@@ -276,6 +298,16 @@ STOP_DATA_ENV_FILE="${STOP_DATA_ENV_FILE:-/etc/haltewecker-stop-data.env}"
 set -a
 source "$STOP_DATA_ENV_FILE"
 set +a
+INCREMENTAL_PRODUCTION="${HALTEWECKER_INCREMENTAL_PRODUCTION:-$INCREMENTAL_PRODUCTION}"
+if [[ "$INCREMENTAL_PRODUCTION" != "0" && "$INCREMENTAL_PRODUCTION" != "1" ]]; then
+  echo "[StopData] ERROR: HALTEWECKER_INCREMENTAL_PRODUCTION must be 0 or 1" >&2
+  exit 64
+fi
+if [[ "$NO_ACTIVATE" == "1" || "$RUN_MODE" == "resume" || "$LEGACY_FULL" == "1" || "$STOP_DATA_ONLY" == "1" ]]; then
+  INCREMENTAL_PRODUCTION=0
+fi
+HALTEWECKER_INCREMENTAL_PRODUCTION="$INCREMENTAL_PRODUCTION"
+export HALTEWECKER_INCREMENTAL_PRODUCTION
 
 WMATA_ENV_FILE="${WMATA_ENV_FILE:-/srv/haltewecker/secrets/wmata/.env}"
 if [[ -f "$WMATA_ENV_FILE" ]]; then
@@ -928,7 +960,8 @@ PY
 }
 
 validate_incremental_source_freshness() {
-  python3 - "$ARTIFACTS_JSON" "$REPO" <<'PY'
+  local freshness_manifest="${EARLY_SOURCE_FRESHNESS_MANIFEST:-$ARTIFACTS_JSON}"
+  python3 - "$freshness_manifest" "$REPO" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -1760,7 +1793,7 @@ proof_disk_preflight() {
   fi
 }
 
-if [[ "$RUN_MODE" == "normal" && ( "$NO_ACTIVATE" == "1" || "$INCREMENTAL_PRODUCTION" == "1" || "$UNIFIED_SQLITE_PIPELINE" == "1" ) ]]; then
+if [[ "$RUN_MODE" == "normal" && ( "$NO_ACTIVATE" == "1" || "$INCREMENTAL_PRODUCTION" != "1" ) ]]; then
   log_disk_state "run-start"
   proof_disk_preflight
 fi
@@ -1791,6 +1824,102 @@ run_disk_guarded() {
     python3 "$REPO/scripts/disk_budget.py" --root "$DATA_ROOT" \
     --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" -- "$@"
 }
+
+if [[ "$RUN_MODE" == "normal" && "$NO_ACTIVATE" != "1" &&
+      "$INCREMENTAL_PRODUCTION" == "1" && "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
+  export HALTEWECKER_BUILD_MIN_FREE_GIB=25
+  EARLY_INCREMENTAL_RESULT_FILE="$DATA_ROOT/.phase510-result-$RELEASE_ID.json"
+  if [[ -e "$EARLY_INCREMENTAL_RESULT_FILE" || -L "$EARLY_INCREMENTAL_RESULT_FILE" ]]; then
+    echo "[Nightly] ERROR: early incremental result path already exists" >&2
+    exit 1
+  fi
+  early_args=(
+    python3 -B "$REPO/scripts/incremental_pipeline_orchestrator.py"
+    --repository "$REPO"
+    --data-root "$DATA_ROOT"
+    --release-id "$RELEASE_ID"
+    --baseline "$CURRENT_RELEASE"
+    --workspace-parent "$(dirname "$DATA_ROOT")"
+    --seed-cache "$CACHE_ROOT"
+    --seed-kyiv-cache "$DATA_ROOT/kyiv-open-data-cache"
+    --mvo-env "$MVO_ENV_FILE"
+    --window-days 21
+    --provider-ids "$HALTEWECKER_INCREMENTAL_PROVIDER_IDS"
+    --runtime-provider-ids "$INCREMENTAL_RUNTIME_PROVIDER_IDS"
+    --normalized-cache-root "${HALTEWECKER_NORMALIZED_PROVIDER_CACHE_ROOT:-$DATA_ROOT/provider-artifacts/normalized}"
+    --static-artifact-root "${HALTEWECKER_STATIC_PROVIDER_ARTIFACT_ROOT:-$DATA_ROOT/provider-artifacts/static}"
+    --minimum-free-gib 25
+    --result "$EARLY_INCREMENTAL_RESULT_FILE"
+  )
+  if [[ -n "${HALTEWECKER_EXTERNAL_GEOMETRY_CONTRACT:-}" ]]; then
+    early_args+=(--external-geometry-contract "$HALTEWECKER_EXTERNAL_GEOMETRY_CONTRACT")
+  fi
+  diagnostics_set_stage "incremental-preflight"
+  echo "[Nightly] stage=incremental-preflight status=started release=$RELEASE_ID"
+  run_disk_guarded "${early_args[@]}"
+  early_status="$(python3 - "$EARLY_INCREMENTAL_RESULT_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+print(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["status"])
+PY
+)"
+  early_reason="$(python3 - "$EARLY_INCREMENTAL_RESULT_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+print(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("reason", ""))
+PY
+)"
+  case "$early_status" in
+    FULL_FALLBACK)
+      echo "[Nightly] stage=incremental-preflight status=FALLBACK release=$RELEASE_ID reason=$early_reason"
+      rm -f -- "$EARLY_INCREMENTAL_RESULT_FILE"
+      EARLY_INCREMENTAL_RESULT_FILE=""
+      INCREMENTAL_PRODUCTION=0
+      HALTEWECKER_INCREMENTAL_PRODUCTION=0
+      export HALTEWECKER_INCREMENTAL_PRODUCTION
+      log_disk_state "full-fallback-preflight"
+      proof_disk_preflight
+      ;;
+    NOOP)
+      echo "[Nightly] stage=incremental-preflight status=NOOP release=$RELEASE_ID reason=$early_reason"
+      rm -f -- "$EARLY_INCREMENTAL_RESULT_FILE"
+      EARLY_INCREMENTAL_RESULT_FILE=""
+      echo "[Nightly] stage=nightly-complete status=PASS release=$RELEASE_ID mode=incremental-noop activeReleaseUnchanged=true"
+      log_disk_state "after-noop"
+      log_disk_peak
+      exit 0
+      ;;
+    CANDIDATE_READY)
+      INCREMENTAL_RELEASE_DIR="$(python3 - "$EARLY_INCREMENTAL_RESULT_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+print(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["candidateReleaseDirectory"])
+PY
+)"
+      HALTEWECKER_RUNTIME_PROVIDER_IDS="$INCREMENTAL_RUNTIME_PROVIDER_IDS"
+      export HALTEWECKER_RUNTIME_PROVIDER_IDS
+      EARLY_SOURCE_FRESHNESS_MANIFEST="$INCREMENTAL_RELEASE_DIR/gtfs-artifacts.json"
+      EARLY_INCREMENTAL_CANDIDATE_CREATED=1
+      echo "[Nightly] stage=incremental-preflight status=CANDIDATE_READY release=$RELEASE_ID operation=CALENDAR_ONLY"
+      rm -f -- "$EARLY_INCREMENTAL_RESULT_FILE"
+      EARLY_INCREMENTAL_RESULT_FILE=""
+      if ! activate_incremental_production; then
+        exit 1
+      fi
+      echo "[Nightly] stage=nightly-complete status=PASS release=$RELEASE_ID mode=incremental-production activation=FULL_INCREMENTAL"
+      log_disk_state "after-incremental-activation"
+      log_disk_peak
+      exit 0
+      ;;
+    *)
+      echo "[Nightly] ERROR: invalid early incremental decision: $early_status" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 forecast_provider_disk() {
   local budget_stage="${1:-stop-data}"

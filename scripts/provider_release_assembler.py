@@ -564,6 +564,31 @@ def validate_candidate_release(
     ):
         raise ReleaseAssemblyError("stop-data provenance is missing")
 
+    freshness = payload.get("sourceFreshness")
+    if freshness is not None:
+        if not isinstance(freshness, Mapping):
+            raise ReleaseAssemblyError("source freshness provenance is invalid")
+        relative = freshness.get("path")
+        if relative != "gtfs-artifacts.json":
+            raise ReleaseAssemblyError("source freshness path is unsupported")
+        expected_digest = freshness.get("sha256")
+        expected_size = freshness.get("size")
+        if (not isinstance(expected_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_digest)
+                or type(expected_size) is not int or expected_size < 0):
+            raise ReleaseAssemblyError("source freshness checksum is invalid")
+        freshness_path = root / relative
+        if freshness_path.is_symlink() or not freshness_path.is_file():
+            raise ReleaseAssemblyError("source freshness manifest is missing or unsafe")
+        actual_digest, actual_size = artifact_provenance(freshness_path)
+        if (actual_digest, actual_size) != (expected_digest, expected_size):
+            raise ReleaseAssemblyError("source freshness provenance mismatch")
+        try:
+            from scripts.release_integrity import validate_candidate_source_freshness
+
+            validate_candidate_source_freshness(_read_object(freshness_path))
+        except (OSError, ValueError, TypeError) as error:
+            raise ReleaseAssemblyError("source freshness validation failed") from error
+
     common_path = root / str(common["path"])
     if not common_path.is_file():
         raise ReleaseAssemblyError(f"common catalog is missing: {common_path}")
@@ -633,6 +658,8 @@ def assemble_release(
     trusted_common_stop_data: Path | str | None = None,
     common_snapshot_fingerprint: str | None = None,
     fallback_database: Path | str | None = None,
+    consume_fallback_database: bool = False,
+    source_freshness_manifest: Path | str | None = None,
 ) -> ReleaseAssembly:
     """Build, validate, fsync, and rename one immutable release directory."""
     _validate_release_id(release_id)
@@ -670,6 +697,9 @@ def assemble_release(
         raise ReleaseAssemblyError("release has no providers")
     staging = releases / f".{release_id}.staging-{uuid.uuid4().hex}"
     reused = 0
+    fallback_source_to_restore: Path | None = None
+    fallback_was_consumed = False
+    published = False
     profiler = _AssemblyProfiler()
     total_started = time.monotonic()
     total_read, total_write = _io_bytes()
@@ -706,9 +736,33 @@ def assemble_release(
                 fallback_metadata = dict(connection.execute("SELECT key, value FROM metadata"))
             if fallback_metadata.get("releaseID") != release_id or fallback_metadata.get("stopDataReleaseID") != stop_data.get("releaseID"):
                 raise ReleaseAssemblyError("fallback database does not match the candidate generation")
-            _link_reference(fallback_source, staging / "departures.sqlite", publish_root=releases)
-            fallback_digest, fallback_size = artifact_provenance(fallback_source)
+            fallback_destination = staging / "departures.sqlite"
+            if consume_fallback_database:
+                source_info = fallback_source.stat()
+                if source_info.st_nlink != 1 or source_info.st_dev != staging.stat().st_dev:
+                    raise ReleaseAssemblyError("consumed fallback database must be an independent same-filesystem file")
+                os.replace(fallback_source, fallback_destination)
+                fallback_source_to_restore = fallback_source
+                fallback_was_consumed = True
+                _fsync_directory(fallback_source.parent)
+                if fallback_destination.stat().st_nlink != 1:
+                    raise ReleaseAssemblyError("consumed fallback database acquired an unexpected hardlink")
+            else:
+                _link_reference(fallback_source, fallback_destination, publish_root=releases)
+            fallback_digest, fallback_size = artifact_provenance(fallback_destination)
             fallback_reference = {"path": "departures.sqlite", "sha256": fallback_digest, "size": fallback_size}
+        source_freshness_reference = None
+        if source_freshness_manifest is not None:
+            source_freshness_source = Path(source_freshness_manifest)
+            if source_freshness_source.is_symlink() or not source_freshness_source.is_file():
+                raise ReleaseAssemblyError("source freshness manifest is not a regular file")
+            source_freshness_source = source_freshness_source.resolve(strict=True)
+            source_freshness_destination = staging / "gtfs-artifacts.json"
+            shutil.copyfile(source_freshness_source, source_freshness_destination)
+            freshness_digest, freshness_size = artifact_provenance(source_freshness_destination)
+            source_freshness_reference = {
+                "path": "gtfs-artifacts.json", "sha256": freshness_digest, "size": freshness_size,
+            }
         common_metadata_path = staging / "common-metadata.json"
         with __import__("sqlite3").connect(staging / "common.sqlite") as connection:
             metadata = dict(connection.execute("SELECT key, value FROM metadata"))
@@ -765,6 +819,8 @@ def assemble_release(
             }
             if fallback_reference is not None:
                 manifest["fallbackDatabase"] = fallback_reference
+            if source_freshness_reference is not None:
+                manifest["sourceFreshness"] = source_freshness_reference
             _write_json_atomic(staging / "release.json", manifest)
         with profiler.stage("release-json-validation"):
             validate_candidate_release(staging, profiler=profiler)
@@ -780,8 +836,18 @@ def assemble_release(
             _fsync_directories(staging)
         with profiler.stage("final-rename"):
             os.replace(staging, final)
+            published = True
             _fsync_directory(releases)
-    except Exception:
+    except BaseException:
+        if fallback_was_consumed and fallback_source_to_restore is not None:
+            candidate_database = (
+                final / "departures.sqlite" if published else staging / "departures.sqlite"
+            )
+            if candidate_database.is_file() and not fallback_source_to_restore.exists():
+                os.replace(candidate_database, fallback_source_to_restore)
+                _fsync_directory(fallback_source_to_restore.parent)
+        if published and final.exists():
+            shutil.rmtree(final)
         if staging.exists():
             shutil.rmtree(staging)
         raise

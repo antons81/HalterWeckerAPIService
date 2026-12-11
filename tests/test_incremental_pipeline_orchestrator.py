@@ -1,0 +1,254 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from scripts import incremental_pipeline_orchestrator as orchestrator  # noqa: E402
+from scripts.incremental_build_planner import Operation  # noqa: E402
+from scripts.incremental_workspace import workspace  # noqa: E402
+
+
+class IncrementalPipelineOrchestratorTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="haltewecker-phase510-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.repository = self.root / "repository"
+        self.repository.mkdir()
+        self.data_root = self.root / "data"
+        self.data_root.mkdir()
+        self.releases = self.data_root / "releases"
+        self.active = self.releases / "baseline"
+        self.active.mkdir(parents=True)
+        self.active = self.active.resolve()
+        (self.active / "departures.sqlite").write_bytes(b"active database fixture")
+        self.stop_data = self.active / "stop-data"
+        self.stop_data.mkdir()
+        self.fingerprint = "a" * 64
+        (self.stop_data / "manifest.json").write_text(json.dumps({
+            "releaseID": "stop-data-baseline",
+            "stopDataFingerprint": self.fingerprint,
+        }), encoding="utf-8")
+        self.pointer = self.data_root / "current-release"
+        self.pointer.symlink_to(Path("releases") / "baseline")
+        self.workspace_parent = self.root / "work"
+        self.workspace_parent.mkdir()
+        self.baseline_state = {
+            "inventory": {"germany"},
+            "baseline": object(),
+            "releaseID": "baseline",
+            "database": self.active / "departures.sqlite",
+            "stopData": self.stop_data,
+            "stopDataFingerprint": self.fingerprint,
+            "releaseManifest": {
+                "stopData": {
+                    "releaseID": "stop-data-baseline",
+                    "snapshotFingerprint": self.fingerprint,
+                },
+            },
+        }
+
+    def args(self):
+        return SimpleNamespace(
+            repository=self.repository,
+            data_root=self.data_root,
+            baseline=self.pointer,
+            release_id="candidate-1",
+            window_days=21,
+            provider_ids="germany",
+            runtime_provider_ids="germany",
+            workspace_parent=self.workspace_parent,
+            seed_cache=self.root / "cache",
+            seed_kyiv_cache=self.root / "kyiv-cache",
+            mvo_env=self.root / "mvo.env",
+            external_geometry_contract=None,
+            normalized_cache_root=self.root / "normalized",
+            static_artifact_root=self.root / "static",
+            minimum_free_gib=25,
+            incremental_releases_root=self.data_root / "releases" / "incremental",
+        )
+
+    @staticmethod
+    def plan(operation, *, artifact_only=False):
+        return {
+            "operation": operation,
+            "sqliteOperation": operation,
+            "artifactOperation": "REUSE",
+            "artifactOnly": artifact_only,
+            "blockers": [],
+            "fullRebuildReasons": [],
+            "artifactBlockers": [],
+            "geometryBlockers": [],
+            "sources": {"germany": {"effectiveWork": operation.value}},
+            "skippedSources": {},
+        }
+
+    def run_with_plan(self, plan, *, extra_patches=()):
+        def collect(_args, work_root):
+            inputs = work_root / "inputs"
+            inputs.mkdir()
+            archive = work_root / "verified.zip"
+            archive.write_bytes(b"verified archive fixture")
+            (inputs / "gtfs-artifacts.json").write_text(json.dumps({
+                "external": {
+                    "germany": {
+                        "path": str(archive),
+                        "sha256": "b" * 64,
+                        "sourceRefresh": {
+                            "status": "warning",
+                            "calendarStatus": "expired",
+                            "serviceThrough": "2026-12-10",
+                            "reason": "provider refresh returned HTTP 503",
+                        },
+                    },
+                },
+            }), encoding="utf-8")
+            return {"germany": {"path": str(archive)}}
+
+        payload = {
+            "sources": {
+                "germany": {
+                    "sourceRole": "dated-schedule",
+                    "status": "verified",
+                    "sha256": "b" * 64,
+                    "requiredWindow": {"validFrom": "2026-12-11", "validThrough": "2026-12-25"},
+                    "components": {},
+                    "provenance": {"mode": "online-verification"},
+                },
+            },
+            "skippedSources": {},
+            "requiredCalendarWindow": {"validFrom": "2026-12-11", "validThrough": "2026-12-25"},
+        }
+        patchers = [
+            mock.patch.object(
+                orchestrator, "baseline_compatibility",
+                return_value=(self.active, self.baseline_state, "compatible"),
+            ),
+            mock.patch.object(orchestrator, "workspace", workspace),
+            mock.patch.object(orchestrator, "collect_online", side_effect=collect),
+            mock.patch.object(orchestrator, "build_manifest", return_value=payload),
+            mock.patch.object(orchestrator, "plan_candidate", return_value=plan),
+        ]
+        patchers.extend(extra_patches)
+        with ExitStack() as stack:
+            for patcher in patchers:
+                stack.enter_context(patcher)
+            report = orchestrator.run(self.args())
+        self.assertEqual(list(self.workspace_parent.iterdir()), [])
+        return report
+
+    def test_noop_returns_before_sqlite_staging_or_release_assembly(self):
+        report = self.run_with_plan(
+            self.plan(Operation.NOOP),
+            extra_patches=(
+                mock.patch.object(orchestrator, "execute_sqlite_plan", side_effect=AssertionError("staging ran")),
+                mock.patch.object(orchestrator, "build_incremental_candidate", side_effect=AssertionError("assembly ran")),
+            ),
+        )
+        self.assertEqual(report["status"], "NOOP")
+        self.assertEqual(self.pointer.resolve(), self.active.resolve())
+
+    def test_noop_with_full_rebuild_reason_falls_back_before_staging(self):
+        plan = self.plan(Operation.NOOP)
+        plan["fullRebuildReasons"] = ["provider-ownership-witness-missing"]
+        report = self.run_with_plan(
+            plan,
+            extra_patches=(
+                mock.patch.object(
+                    orchestrator,
+                    "execute_sqlite_plan",
+                    side_effect=AssertionError("staging ran"),
+                ),
+                mock.patch.object(
+                    orchestrator,
+                    "build_incremental_candidate",
+                    side_effect=AssertionError("assembly ran"),
+                ),
+            ),
+        )
+        self.assertEqual(report["status"], "FULL_FALLBACK")
+        self.assertEqual(report["reason"], "noop-plan-has-unresolved-blockers")
+        self.assertEqual(self.pointer.resolve(), self.active.resolve())
+
+    def test_incompatible_bootstrap_baseline_falls_back_before_online_work(self):
+        metadata_path = self.active / "release-metadata.json"
+        metadata_path.write_text(json.dumps({"releaseID": "baseline"}), encoding="utf-8")
+        with mock.patch.object(
+            orchestrator, "collect_online", side_effect=AssertionError("network verification ran"),
+        ):
+            report = orchestrator.run(self.args())
+        self.assertEqual(report["status"], "FULL_FALLBACK")
+        self.assertEqual(report["reason"], "bootstrap-baseline-missing")
+        self.assertEqual(list(self.workspace_parent.iterdir()), [])
+        self.assertEqual(self.pointer.resolve(), self.active.resolve())
+
+    def test_temporary_processing_paths_are_scoped_and_restored(self):
+        original_environment = os.environ.copy()
+        original_tempdir = tempfile.tempdir
+        with orchestrator.workspace_environment(self.workspace_parent):
+            self.assertEqual(Path(tempfile.gettempdir()), self.workspace_parent.resolve())
+            self.assertEqual(Path(os.environ["TMPDIR"]), self.workspace_parent.resolve())
+            self.assertEqual(Path(os.environ["SQLITE_TMPDIR"]), self.workspace_parent.resolve())
+            self.assertEqual(
+                Path(os.environ["HALTEWECKER_GTFS_VALIDATION_WORKSPACE"]),
+                self.workspace_parent.resolve(),
+            )
+        self.assertEqual(os.environ, original_environment)
+        self.assertEqual(tempfile.tempdir, original_tempdir)
+
+    def test_unsupported_scoped_update_fails_closed_to_full(self):
+        report = self.run_with_plan(
+            self.plan(Operation.SCOPED_UPDATE),
+            extra_patches=(
+                mock.patch.object(orchestrator, "execute_sqlite_plan", side_effect=AssertionError("staging ran")),
+            ),
+        )
+        self.assertEqual(report["status"], "FULL_FALLBACK")
+        self.assertEqual(report["reason"], "operation-not-calendar-only")
+
+    def test_calendar_only_assembles_candidate_with_detached_database_and_freshness(self):
+        def build_candidate(**kwargs):
+            self.assertTrue(kwargs["consume_fallback_database"])
+            self.assertEqual(kwargs["fallback_database"].parent.name, "candidate-1")
+            freshness = json.loads(kwargs["source_freshness_manifest"].read_text(encoding="utf-8"))
+            self.assertNotIn("path", json.dumps(freshness))
+            self.assertEqual(
+                freshness["external"]["germany"]["sourceRefresh"],
+                {
+                    "status": "warning",
+                    "calendarStatus": "expired",
+                    "serviceThrough": "2026-12-10",
+                    "reason": "provider refresh returned HTTP 503",
+                },
+            )
+            candidate = kwargs["releases_root"] / kwargs["release_id"]
+            candidate.mkdir(parents=True)
+            return {"releaseDirectory": candidate, "status": "PASS"}
+
+        report = self.run_with_plan(
+            self.plan(Operation.CALENDAR_ONLY),
+            extra_patches=(
+                mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}),
+                mock.patch.object(orchestrator, "forecast_calendar_artifacts", return_value={"additionalBytes": 0}),
+                mock.patch.object(orchestrator, "execute_sqlite_plan", return_value={
+                    "status": "DETACHED_READY", "metrics": {"bytes": 1},
+                }),
+                mock.patch.object(orchestrator, "build_incremental_candidate", side_effect=build_candidate),
+                mock.patch.object(orchestrator, "validate_candidate_release", return_value={}),
+            ),
+        )
+        self.assertEqual(report["status"], "CANDIDATE_READY")
+        self.assertTrue(Path(report["candidateReleaseDirectory"]).is_dir())
+        self.assertEqual(self.pointer.resolve(), self.active.resolve())
+
+
+if __name__ == "__main__":
+    unittest.main()

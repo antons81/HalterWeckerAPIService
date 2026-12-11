@@ -15,6 +15,7 @@ PREFIXES = (
     ".phase2-artifacts-",
     ".phase3-sqlite-",
     ".phase41-release-",
+    ".phase510-upstream-",
     ".detached-geometry-",
     "haltewecker-geometry-fingerprint-",
     ".semantic-fingerprint-",

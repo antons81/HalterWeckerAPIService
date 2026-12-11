@@ -34,6 +34,41 @@ from test_static_departures_multi_provider import (  # noqa: E402
 
 
 class ProviderReleaseAssemblerTests(unittest.TestCase):
+    def _fixture_with_synthetic_retired_provider(self, root: Path):
+        registry_path = REPOSITORY_ROOT / "config" / "external-gtfs-sources.json"
+        original_read_text = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            contents = original_read_text(path, *args, **kwargs)
+            if Path(path) != registry_path:
+                return contents
+            sources = json.loads(contents)
+            if not any(item.get("id") == "israel-mot" for item in sources):
+                sources.append({
+                    "id": "israel-mot",
+                    "cities": "unused-fixture-path",
+                    "timezone": "Asia/Jerusalem",
+                    "identifierPrefix": "il:",
+                    "stopIDMode": "exact",
+                    "buildStops": True,
+                    "buildRoutes": True,
+                    "buildDepartures": True,
+                    "importIntoStaticDepartures": True,
+                    "country": "IL",
+                    "artifactCapabilities": {
+                        "persistentNormalizedArtifactEligible": True,
+                        "staticProviderArtifactEligible": True,
+                    },
+                })
+            return json.dumps(sources)
+
+        with mock.patch.object(Path, "read_text", read_text), mock.patch(
+            "normalized_provider_artifact.provider_enabled", return_value=True,
+        ), mock.patch(
+            "static_provider_artifact.provider_capability", return_value=True,
+        ):
+            return self._fixture(root)
+
     def test_complete_fallback_database_is_pinned_without_copying(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -65,6 +100,66 @@ class ProviderReleaseAssemblerTests(unittest.TestCase):
             with self.assertRaisesRegex(ReleaseAssemblyError, "fallback database does not match"):
                 assemble_release(root / "releases", "release-a", common_database=common_copy,
                                  stop_data_root=stop_data, providers=providers, fallback_database=legacy)
+            self.assertFalse((root / "releases/release-a").exists())
+
+    def test_consumed_fallback_database_is_independent_and_source_freshness_is_sealed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fallback, common, stop_data, providers = self._fixture_with_synthetic_retired_provider(root / "fixture")
+            stop_release = json.loads((stop_data / "manifest.json").read_text()).get("releaseID")
+            with sqlite3.connect(fallback) as connection:
+                connection.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT)")
+                connection.execute("INSERT OR REPLACE INTO metadata VALUES ('releaseID','release-a')")
+                connection.execute("INSERT OR REPLACE INTO metadata VALUES ('stopDataReleaseID',?)", (stop_release,))
+            common_copy = self._common_for_release(common, root / "common-a.sqlite", "release-a")
+            source_freshness = root / "gtfs-artifacts.json"
+            source_freshness.write_text(json.dumps({
+                "sources": {
+                    "germany": {
+                        "sourceRefresh": {"status": "succeeded", "calendarStatus": "current"},
+                    },
+                },
+            }), encoding="utf-8")
+
+            assembly = assemble_release(
+                root / "releases", "release-a", common_database=common_copy,
+                stop_data_root=stop_data, providers=providers,
+                fallback_database=fallback, consume_fallback_database=True,
+                source_freshness_manifest=source_freshness,
+            )
+
+            candidate_database = assembly.release_directory / "departures.sqlite"
+            self.assertFalse(fallback.exists())
+            self.assertEqual(candidate_database.stat().st_nlink, 1)
+            payload = validate_candidate_release(assembly.release_directory)
+            self.assertIn("sourceFreshness", payload)
+            self.assertEqual(payload["sourceFreshness"]["path"], "gtfs-artifacts.json")
+            self.assertTrue((assembly.release_directory / "gtfs-artifacts.json").is_file())
+
+    def test_failed_assembly_restores_consumed_fallback_database(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fallback, common, stop_data, providers = self._fixture_with_synthetic_retired_provider(root / "fixture")
+            stop_release = json.loads((stop_data / "manifest.json").read_text()).get("releaseID")
+            with sqlite3.connect(fallback) as connection:
+                connection.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT)")
+                connection.execute("INSERT OR REPLACE INTO metadata VALUES ('releaseID','release-a')")
+                connection.execute("INSERT OR REPLACE INTO metadata VALUES ('stopDataReleaseID',?)", (stop_release,))
+            common_copy = self._common_for_release(common, root / "common-a.sqlite", "release-a")
+
+            with mock.patch(
+                "provider_release_assembler.validate_candidate_release",
+                side_effect=ReleaseAssemblyError("injected validation failure"),
+            ):
+                with self.assertRaisesRegex(ReleaseAssemblyError, "injected validation failure"):
+                    assemble_release(
+                        root / "releases", "release-a", common_database=common_copy,
+                        stop_data_root=stop_data, providers=providers,
+                        fallback_database=fallback, consume_fallback_database=True,
+                    )
+
+            self.assertTrue(fallback.is_file())
+            self.assertEqual(fallback.stat().st_nlink, 1)
             self.assertFalse((root / "releases/release-a").exists())
 
     def test_release_receipt_is_reused_for_runtime_provider_subset(self) -> None:

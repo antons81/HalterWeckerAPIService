@@ -1393,6 +1393,8 @@ def build_incremental_candidate(
     common_snapshot_fingerprint: str | None = None,
     trusted_common_stop_data: Path | None = None,
     fallback_database: Path | None = None,
+    consume_fallback_database: bool = False,
+    source_freshness_manifest: Path | None = None,
 ) -> dict[str, object]:
     selection_plan = provider_selection_plan(
         repository_root,
@@ -1615,6 +1617,8 @@ def build_incremental_candidate(
                 trusted_common_stop_data=trusted_common_stop_data,
                 common_snapshot_fingerprint=common_snapshot_fingerprint,
                 fallback_database=fallback_database,
+                consume_fallback_database=consume_fallback_database,
+                source_freshness_manifest=source_freshness_manifest,
             ),
         )
         published_release_directory = _published_release_directory(

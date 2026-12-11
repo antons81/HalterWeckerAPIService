@@ -1,0 +1,563 @@
+"""Run the verified incremental decision before the scheduled full importer."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from scripts.artifact_provenance import artifact_provenance
+from scripts.artifact_reuse_evidence import verified_baseline
+from scripts.bootstrap_incremental_baseline import SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+from scripts.disk_budget import free_bytes
+from scripts.incremental_build_planner import (
+    Manifest,
+    Operation,
+    apply_geometry_evidence,
+    build_plan,
+    disk_plan,
+    load_baseline,
+    read_object,
+)
+from scripts.incremental_unified_sqlite import execute as execute_sqlite_plan
+from scripts.incremental_workspace import workspace
+from scripts.provider_release_assembler import validate_candidate_release
+from scripts.run_incremental_provider_pipeline import (
+    build_incremental_candidate,
+    full_chain_preflight,
+    provider_selection_plan,
+    service_dates,
+)
+from scripts.verified_upstream_manifest import (
+    build_manifest,
+    collect_online,
+    configured_inputs,
+)
+
+
+def allocated_bytes(path: Path) -> int:
+    """Return allocated blocks, counting each inode once."""
+    total = 0
+    seen: set[tuple[int, int]] = set()
+    for current, directories, files in os.walk(path, followlinks=False):
+        for name in (*directories, *files):
+            item = Path(current, name)
+            info = item.lstat()
+            if item.is_symlink() or not item.is_file():
+                continue
+            identity = (info.st_dev, info.st_ino)
+            if identity not in seen:
+                seen.add(identity)
+                total += info.st_blocks * 512
+    return total
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    if path.exists() or path.is_symlink():
+        raise ValueError("result path already exists")
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            json.dump(payload, stream, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+
+
+def result(status: str, reason: str, *, plan: dict | None = None, **extra) -> dict:
+    operations: dict[str, int] = {}
+    if plan:
+        for decision in plan.get("sources", {}).values():
+            operation = str(decision.get("effectiveWork", decision.get("operation", "UNKNOWN")))
+            operations[operation] = operations.get(operation, 0) + 1
+        for decision in plan.get("skippedSources", {}).values():
+            operation = str(decision.get("operation", "SKIPPED_UNAVAILABLE"))
+            operations[operation] = operations.get(operation, 0) + 1
+    return {
+        "schemaVersion": 1,
+        "status": status,
+        "reason": reason,
+        "sqliteOperation": plan.get("sqliteOperation", plan.get("operation")) if plan else None,
+        "artifactOperation": plan.get("artifactOperation") if plan else None,
+        "providerOperationCounts": operations,
+        "candidateReleaseDirectory": extra.get("candidateReleaseDirectory"),
+        "disk": extra.get("disk"),
+    }
+
+
+@contextmanager
+def workspace_environment(directory: Path):
+    keys = (
+        "TMPDIR",
+        "SQLITE_TMPDIR",
+        "HALTEWECKER_GTFS_VALIDATION_WORKSPACE",
+        "HALTEWECKER_GTFS_FAILURE_EVENT",
+        "KYIV_OPEN_DATA_CACHE_ROOT",
+        "HALTEWECKER_KYIV_STALE_CACHE_ROOT",
+        "HALTEWECKER_GTFS_EARLY_VALIDATION",
+        "HALTEWECKER_UPSTREAM_VERIFICATION",
+    )
+    original_environment = {
+        key: (key in os.environ, os.environ.get(key))
+        for key in keys
+    }
+    original_tempdir = tempfile.tempdir
+    workspace_path = str(directory.resolve(strict=True))
+    os.environ["TMPDIR"] = workspace_path
+    os.environ["SQLITE_TMPDIR"] = workspace_path
+    os.environ["HALTEWECKER_GTFS_VALIDATION_WORKSPACE"] = workspace_path
+    os.environ["HALTEWECKER_GTFS_FAILURE_EVENT"] = str(directory / "validation-event.json")
+    os.environ["KYIV_OPEN_DATA_CACHE_ROOT"] = str(directory / "kyiv-cache")
+    os.environ["HALTEWECKER_KYIV_STALE_CACHE_ROOT"] = str(directory / "cache")
+    os.environ["HALTEWECKER_GTFS_EARLY_VALIDATION"] = "1"
+    os.environ["HALTEWECKER_UPSTREAM_VERIFICATION"] = "1"
+    tempfile.tempdir = workspace_path
+    try:
+        yield
+    finally:
+        for key, (was_present, value) in original_environment.items():
+            if was_present:
+                os.environ[key] = value or ""
+            else:
+                os.environ.pop(key, None)
+        tempfile.tempdir = original_tempdir
+
+
+def baseline_compatibility(data_root: Path, pointer: Path, repository: Path) -> tuple[Path | None, dict, str]:
+    try:
+        release = pointer.resolve(strict=True)
+        expected_parent = (data_root / "releases").resolve(strict=True)
+        if not pointer.is_symlink() or release.parent != expected_parent:
+            return None, {}, "active-release-pointer-is-not-a-unified-release"
+        metadata_path = release / "release-metadata.json"
+        if metadata_path.is_symlink() or not metadata_path.is_file():
+            return None, {}, "active-release-metadata-missing"
+        metadata = read_object(metadata_path)
+        evidence = metadata.get("incrementalBuild")
+        if not isinstance(evidence, dict):
+            return None, {}, "bootstrap-baseline-missing"
+        if evidence.get("semanticFingerprintSchemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA_VERSION:
+            return None, {}, "semantic-fingerprint-baseline-incompatible"
+        active_database = release / "departures.sqlite"
+        if active_database.is_symlink() or not active_database.is_file() or active_database.stat().st_size == 0:
+            return None, {}, "active-unified-sqlite-missing"
+        release_id, inventory, baseline = load_baseline(release)
+        if baseline is None or release_id != metadata.get("releaseID"):
+            return None, {}, "bootstrap-baseline-unreadable"
+        configured = configured_inputs(repository)
+        known = set(baseline.sources) | set(baseline.skipped_sources)
+        if set(configured) != known:
+            return None, {}, "bootstrap-source-inventory-mismatch"
+        source_release = release / "release.json"
+        stop_data_link = release / "stop-data"
+        if source_release.is_symlink() or not source_release.is_file() or not stop_data_link.exists():
+            return None, {}, "incremental-release-artifact-baseline-missing"
+        source_manifest = read_object(source_release)
+        stop_data_path = stop_data_link.resolve(strict=True)
+        stop_manifest = read_object(stop_data_path / "manifest.json")
+        fingerprint = stop_manifest.get("stopDataFingerprint")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            return None, {}, "active-stop-data-snapshot-fingerprint-missing"
+        if source_manifest.get("stopData", {}).get("snapshotFingerprint") not in (None, fingerprint):
+            return None, {}, "active-stop-data-snapshot-fingerprint-mismatch"
+        return release, {
+            "inventory": inventory,
+            "baseline": baseline,
+            "releaseID": release_id,
+            "database": active_database,
+            "stopData": stop_data_path,
+            "stopDataFingerprint": fingerprint,
+            "releaseManifest": source_manifest,
+        }, "compatible"
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return None, {}, f"bootstrap-baseline-invalid:{type(error).__name__}"
+
+
+def attach_input_paths(payload: dict, records: dict) -> None:
+    for source_id, record in records.items():
+        target = payload.get("sources", {}).get(source_id)
+        if not isinstance(target, dict):
+            continue
+        path = record.get("path")
+        if isinstance(path, str) and path:
+            target["path"] = path
+        component_paths = {
+            str(item.get("componentID")): item.get("path")
+            for item in record.get("componentSources", ())
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        }
+        components = target.get("components")
+        if isinstance(components, dict):
+            for component_id, component in components.items():
+                if isinstance(component, dict) and component_id in component_paths:
+                    component["path"] = component_paths[component_id]
+
+
+def _without_local_paths(value):
+    if isinstance(value, dict):
+        return {key: _without_local_paths(item) for key, item in value.items() if key != "path"}
+    if isinstance(value, list):
+        return [_without_local_paths(item) for item in value]
+    return value
+
+
+def source_freshness_payload(payload: dict, artifact_manifest: dict) -> dict:
+    artifact_groups: dict[str, dict] = {}
+    for group in ("sources", "external", "supplemental"):
+        entries = artifact_manifest.get(group)
+        if not isinstance(entries, dict):
+            continue
+        compact_entries = {}
+        for source_id, entry in sorted(entries.items()):
+            if not isinstance(entry, dict):
+                continue
+            compact_entries[source_id] = _without_local_paths(entry)
+        artifact_groups[group] = compact_entries
+
+    verified_sources: dict[str, dict] = {}
+    for source_id, entry in sorted(payload.get("sources", {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        verified_sources[source_id] = _without_local_paths({
+            "sourceID": source_id,
+            "sourceRole": entry.get("sourceRole"),
+            "status": entry.get("status"),
+            "sha256": entry.get("sha256"),
+            "components": entry.get("components", {}),
+            "semanticFingerprints": entry.get("semanticFingerprints"),
+            "provenance": entry.get("provenance"),
+            "validation": entry.get("validation"),
+            "requiredWindow": entry.get("requiredWindow"),
+            "coverage": entry.get("coverage"),
+            "calendarEvidence": entry.get("calendarEvidence"),
+            "reason": entry.get("reason"),
+        })
+    return {
+        "schemaVersion": 1,
+        "baselineReleaseID": payload.get("baselineReleaseID"),
+        "requiredCalendarWindow": payload.get("requiredCalendarWindow"),
+        **artifact_groups,
+        "verifiedSources": verified_sources,
+        "skippedSources": payload.get("skippedSources", {}),
+    }
+
+
+def plan_candidate(repository: Path, active_release: Path, baseline_state: dict,
+                   payload: dict, geometry_contract: Path | None) -> dict:
+    candidate = Manifest.parse(payload, baseline=False)
+    baseline = verified_baseline(
+        active_release,
+        baseline_state["baseline"],
+        candidate,
+        repository,
+    )
+    plan = build_plan(candidate, baseline, baseline_state["inventory"], set())
+    geometry_report = {}
+    if geometry_contract is not None:
+        from scripts.external_geometry_compatibility import planner_evidence
+
+        geometry_report = {"externalGeometry": planner_evidence(read_object(geometry_contract), candidate)}
+    apply_geometry_evidence(plan, geometry_report or None)
+    return plan
+
+
+def operation_counts(plan: dict) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in plan.get("sources", {}).values():
+        operation = str(row.get("effectiveWork", row.get("operation", "UNKNOWN")))
+        counts[operation] = counts.get(operation, 0) + 1
+    for row in plan.get("skippedSources", {}).values():
+        operation = str(row.get("operation", "SKIPPED_UNAVAILABLE"))
+        counts[operation] = counts.get(operation, 0) + 1
+    return counts
+
+
+def eligible_for_calendar_only(plan: dict) -> tuple[bool, str]:
+    if plan.get("operation") != Operation.CALENDAR_ONLY:
+        return False, "operation-not-calendar-only"
+    if plan.get("artifactOnly") or plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE"}:
+        return False, "calendar-plan-has-artifact-work"
+    for key in ("blockers", "fullRebuildReasons", "artifactBlockers", "geometryBlockers"):
+        if plan.get(key):
+            return False, f"planner-{key}-present"
+    allowed = {
+        Operation.REUSE.value,
+        Operation.CALENDAR_ONLY.value,
+        Operation.PRESERVED_STALE.value,
+        Operation.SKIPPED_UNAVAILABLE.value,
+    }
+    unsupported = sorted({
+        str(row.get("effectiveWork", row.get("operation", "UNKNOWN")))
+        for row in plan.get("sources", {}).values()
+        if str(row.get("effectiveWork", row.get("operation", "UNKNOWN"))) not in allowed
+    })
+    if unsupported:
+        return False, "unsupported-provider-work:" + ",".join(unsupported)
+    return True, "calendar-only-capabilities-proven"
+
+
+def forecast_calendar_artifacts(repository: Path, stop_data: Path, gtfs_artifacts: Path,
+                                active_release: Path, normalized_root: Path,
+                                static_root: Path, provider_ids: tuple[str, ...],
+                                runtime_ids: tuple[str, ...], dates: list[date]) -> dict:
+    from scripts.estimate_provider_disk import forecast_provider_allocations
+
+    selection = provider_selection_plan(repository, provider_ids=provider_ids)
+    plan = full_chain_preflight(
+        repository_root=repository,
+        stop_data_root=stop_data,
+        normalized_cache_root=normalized_root,
+        static_artifact_root=static_root,
+        dates=dates,
+        provider_ids=tuple(selection["selectedProviders"]),
+        raw_snapshot=None,
+        runtime_provider_ids=runtime_ids,
+        gtfs_artifacts=read_object(gtfs_artifacts),
+    )
+    forecast = forecast_provider_allocations(
+        plan,
+        active_release,
+        normalized_cache_root=normalized_root,
+    )
+    common = active_release / "common.sqlite"
+    common_allocated = common.stat().st_blocks * 512 if common.is_file() else 0
+    forecast["commonDatabaseBytes"] = common_allocated
+    forecast["additionalBytes"] += common_allocated + 8 * 1024 * 1024
+    return forecast
+
+
+def run(args) -> dict:
+    repository = args.repository.resolve(strict=True)
+    data_root = args.data_root.resolve(strict=True)
+    pointer = args.baseline
+    active_release, baseline_state, baseline_status = baseline_compatibility(
+        data_root, pointer, repository,
+    )
+    if active_release is None:
+        return result("FULL_FALLBACK", baseline_status)
+
+    reference_date = datetime.now(ZoneInfo("Europe/Vienna")).date()
+    calendar_window = service_dates(
+        valid_from=reference_date,
+        window_days=args.window_days,
+    )
+    window_start, window_through = calendar_window[0], calendar_window[-1]
+    provider_ids = tuple(item for item in args.provider_ids.split(",") if item)
+    runtime_ids = tuple(item for item in args.runtime_provider_ids.split(",") if item)
+    if not provider_ids or not runtime_ids:
+        return result("FULL_FALLBACK", "incremental-provider-selection-is-empty")
+
+    with workspace(args.workspace_parent, ".phase510-upstream-") as (work_root, _lease):
+        manifest_args = argparse.Namespace(
+            online=True,
+            offline_inputs=None,
+            baseline=active_release,
+            valid_from=window_start.isoformat(),
+            valid_through=window_through.isoformat(),
+            workspace_parent=args.workspace_parent,
+            seed_cache=args.seed_cache,
+            seed_kyiv_cache=args.seed_kyiv_cache,
+            mvo_env=args.mvo_env,
+            external_geometry_contract=args.external_geometry_contract,
+            maximum_workspace_gib=70,
+        )
+        try:
+            with workspace_environment(work_root):
+                records = collect_online(manifest_args, work_root)
+                payload = build_manifest(manifest_args, work_root, records=records)
+        except Exception as error:
+            raise RuntimeError(f"verified-upstream-inputs-failed:{type(error).__name__}") from None
+
+        attach_input_paths(payload, records)
+        inputs_path = work_root / "planner-inputs.json"
+        inputs_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        plan = plan_candidate(
+            repository,
+            active_release,
+            baseline_state,
+            payload,
+            args.external_geometry_contract,
+        )
+        if plan.get("operation") == Operation.NOOP and not plan.get("artifactOnly"):
+            if any(
+                plan.get(key)
+                for key in (
+                    "blockers",
+                    "fullRebuildReasons",
+                    "artifactBlockers",
+                    "geometryBlockers",
+                )
+            ):
+                return result("FULL_FALLBACK", "noop-plan-has-unresolved-blockers", plan=plan)
+            if pointer.resolve(strict=True) != active_release:
+                raise RuntimeError("active-release-changed-during-noop-planning")
+            return result("NOOP", "verified-inputs-and-output-evidence-are-unchanged", plan=plan)
+
+        eligible, eligibility_reason = eligible_for_calendar_only(plan)
+        if not eligible:
+            return result("FULL_FALLBACK", eligibility_reason, plan=plan)
+
+        artifact_manifest = work_root / "inputs" / "gtfs-artifacts.json"
+        if not artifact_manifest.is_file():
+            return result("FULL_FALLBACK", "verified-upstream-artifact-manifest-missing", plan=plan)
+        stop_manifest = read_object(baseline_state["stopData"] / "manifest.json")
+        release_manifest = baseline_state["releaseManifest"]
+        pinned_stop_reference = release_manifest.get("stopData", {})
+        if (pinned_stop_reference.get("releaseID") != stop_manifest.get("releaseID")
+                or pinned_stop_reference.get("snapshotFingerprint") != baseline_state["stopDataFingerprint"]):
+            return result("FULL_FALLBACK", "published-stop-data-reference-is-not-pinned", plan=plan)
+
+        freshness_path = work_root / "source-freshness.json"
+        freshness_path.write_text(
+            json.dumps(
+                source_freshness_payload(payload, read_object(artifact_manifest)),
+                ensure_ascii=False,
+                sort_keys=True,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        workspace_bytes = allocated_bytes(work_root)
+        active_database = baseline_state["database"]
+        active_allocated = active_database.stat().st_blocks * 512
+        candidate_database = max(active_allocated, (active_allocated * 5 + 3) // 4)
+        forecasts = forecast_calendar_artifacts(
+            repository,
+            baseline_state["stopData"],
+            artifact_manifest,
+            active_release,
+            args.normalized_cache_root,
+            args.static_artifact_root,
+            provider_ids,
+            runtime_ids,
+            service_dates(
+                valid_from=window_start,
+                valid_through=window_through,
+                window_days=args.window_days,
+            ),
+        )
+        payload["diskEstimates"] = {
+            "candidateDatabaseBytes": candidate_database,
+            "artifactsBytes": forecasts["additionalBytes"],
+            "workspaceBytes": workspace_bytes,
+            "beforeCloneWorkspaceBytes": 0,
+        }
+        inputs_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        estimates_available = free_bytes(data_root) + workspace_bytes
+        budget = disk_plan(
+            plan,
+            payload["diskEstimates"],
+            active_allocated,
+            estimates_available,
+            args.minimum_free_gib,
+        )
+        if budget.get("status") != "PASS":
+            return result("FULL_FALLBACK", "incremental-disk-budget-" + str(budget.get("status")),
+                          plan=plan, disk=budget)
+
+        detached_output = work_root / args.release_id
+        staged = execute_sqlite_plan(argparse.Namespace(
+            data_root=data_root,
+            inputs=inputs_path,
+            output=detached_output,
+            minimum_free_gib=args.minimum_free_gib,
+        ))
+        if staged.get("status") != "DETACHED_READY":
+            raise RuntimeError("calendar-only-sqlite-staging-did-not-produce-a-candidate")
+
+        snapshot = build_incremental_candidate(
+            repository_root=repository,
+            release_id=args.release_id,
+            releases_root=args.incremental_releases_root,
+            stop_data_root=baseline_state["stopData"],
+            gtfs_artifacts_path=artifact_manifest,
+            normalized_cache_root=args.normalized_cache_root,
+            static_artifact_root=args.static_artifact_root,
+            dates=service_dates(
+                valid_from=window_start,
+                valid_through=window_through,
+                window_days=args.window_days,
+            ),
+            provider_ids=provider_ids,
+            runtime_provider_ids=runtime_ids,
+            trusted_common_stop_data=baseline_state["stopData"],
+            common_snapshot_fingerprint=baseline_state["stopDataFingerprint"],
+            fallback_database=detached_output / "departures.sqlite",
+            consume_fallback_database=True,
+            source_freshness_manifest=freshness_path,
+        )
+        candidate_directory = Path(str(snapshot["releaseDirectory"])).resolve(strict=True)
+        if candidate_directory != (args.incremental_releases_root / args.release_id).resolve(strict=True):
+            raise RuntimeError("incremental-provider-candidate-path-mismatch")
+        validate_candidate_release(candidate_directory)
+        if pointer.resolve(strict=True) != active_release:
+            raise RuntimeError("active-release-changed-during-candidate-assembly")
+        return result(
+            "CANDIDATE_READY",
+            "verified-calendar-only-candidate-assembled",
+            plan=plan,
+            disk={"planner": budget, "providerArtifactForecast": forecasts,
+                  "sqliteStage": staged.get("metrics"), "candidateAssembly": snapshot.get("status")},
+            candidateReleaseDirectory=str(candidate_directory),
+        )
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repository", type=Path, required=True)
+    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--release-id", required=True)
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--workspace-parent", type=Path, required=True)
+    parser.add_argument("--seed-cache", type=Path, required=True)
+    parser.add_argument("--seed-kyiv-cache", type=Path, required=True)
+    parser.add_argument("--mvo-env", type=Path, required=True)
+    parser.add_argument("--window-days", type=int, default=21)
+    parser.add_argument("--provider-ids", required=True)
+    parser.add_argument("--runtime-provider-ids", required=True)
+    parser.add_argument("--normalized-cache-root", type=Path, required=True)
+    parser.add_argument("--static-artifact-root", type=Path, required=True)
+    parser.add_argument("--minimum-free-gib", type=int, default=25)
+    parser.add_argument("--external-geometry-contract", type=Path)
+    parser.add_argument("--result", type=Path, required=True)
+    parser.add_argument("--incremental-releases-root", type=Path)
+    return parser.parse_args(argv)
+
+
+def main() -> int:
+    args = parse_args()
+    if args.window_days < 1:
+        raise SystemExit("window days must be positive")
+    if args.minimum_free_gib < 25:
+        raise SystemExit("incremental mode requires at least 25 GiB free space")
+    if not args.seed_kyiv_cache.is_dir():
+        args.seed_kyiv_cache = None
+    args.incremental_releases_root = (
+        args.incremental_releases_root or args.data_root / "releases" / "incremental"
+    ).resolve()
+    try:
+        report = run(args)
+    except Exception as error:
+        report = result("FAIL", f"{type(error).__name__};see-pipeline-diagnostics")
+        write_json_atomic(args.result, report)
+        print("[EarlyIncremental] " + json.dumps(report, sort_keys=True), file=sys.stderr, flush=True)
+        return 1
+    write_json_atomic(args.result, report)
+    print("[EarlyIncremental] " + json.dumps(report, sort_keys=True), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

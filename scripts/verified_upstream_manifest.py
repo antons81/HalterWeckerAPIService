@@ -78,14 +78,28 @@ def adapter_source_ids(repository: Path, adapter_ids: set[str]) -> dict[str, str
     }
 
 
-def cache_seed(source: Path, destination: Path) -> None:
+def cache_seed(source: Path, destination: Path, source_ids: set[str] | None = None) -> None:
     """Copy only cache heads and validators. Never share a writable inode."""
+    configured_ids = source_ids or set()
     for parent in (Path("."), Path("austria")):
         folder = source / parent
         if not folder.is_dir():
             continue
         for entry in folder.iterdir():
             if entry.is_symlink() or not entry.is_dir() or entry.name == "austria":
+                continue
+            annual_component = any(
+                entry.name.startswith(f"{source_id}-")
+                and len(entry.name) == len(source_id) + 5
+                and entry.name[-4:].isdigit()
+                for source_id in configured_ids
+            )
+            if (
+                source_ids is not None
+                and entry.name not in configured_ids
+                and not annual_component
+                and entry.name != "bkg"
+            ):
                 continue
             archive, state = entry / "current.zip", entry / "state.json"
             if not archive.is_file() or not state.is_file():
@@ -140,7 +154,16 @@ def collect_online(args, workspace: Path) -> dict:
     inputs.mkdir()
     cache = workspace / "cache"
     if args.seed_cache:
-        cache_seed(args.seed_cache, cache)
+        configured = configured_inputs(REPO)
+        cache_ids = set(configured)
+        for source_id, config in configured.items():
+            if isinstance(config.get("components"), list):
+                cache_ids.update(
+                    f"{source_id}-{component}"
+                    for component in config["components"]
+                    if isinstance(component, str)
+                )
+        cache_seed(args.seed_cache, cache, cache_ids)
     kyiv_cache = workspace / "kyiv-cache"
     if args.seed_kyiv_cache:
         kyiv_cache.mkdir()
@@ -662,7 +685,7 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
     }
 
 
-def build_manifest(args, workspace: Path) -> dict:
+def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dict:
     release_id, _, previous = load_baseline(args.baseline)
     if previous is None:
         raise ValueError("a planner-compatible baseline is required")
@@ -671,7 +694,9 @@ def build_manifest(args, workspace: Path) -> dict:
         raise ValueError("verification window is limited to 31 days")
     configs = configured_inputs(REPO)
     root = args.offline_inputs or workspace / "inputs"
-    if args.offline_inputs:
+    if records is not None:
+        records = dict(records)
+    elif args.offline_inputs:
         records = collect_local(root)
     else:
         require_online_configuration(args)
