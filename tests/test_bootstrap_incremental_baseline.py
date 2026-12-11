@@ -105,6 +105,17 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(bootstrap.source_role("provider", {"kind": "external", "sqlEnabled": False}),
                          ("external-package-gtfs", False))
 
+    def test_artifact_progress_preserves_deterministic_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "b.txt").write_bytes(b"bravo")
+            (root / "a.txt").write_bytes(b"alpha")
+            progress = []
+            ordinary = directory_artifact_provenance(root)
+            measured = directory_artifact_provenance(root, progress=lambda *values: progress.append(values))
+            self.assertEqual(measured, ordinary)
+            self.assertEqual(progress[-1], (10, 10, 2, 2))
+
     def test_published_calendar_covers_nonservice_days_without_bridging_unknown_gaps(self):
         f = fixtures.UnifiedSQLiteTests("test_noop_and_preserved_stale")
         self.addCleanup(f.doCleanups)

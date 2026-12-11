@@ -8,6 +8,9 @@ import subprocess
 import os
 import sys
 import unittest
+import contextlib
+import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -31,8 +34,49 @@ class DiskBudgetTests(unittest.TestCase):
     def test_success_has_its_own_process_group(self):
         result, _process, start, kill = self.run_fixture([40 * GIB, 39 * GIB])
         self.assertEqual(result, 0)
-        start.assert_called_once_with(background_command(["build"]), start_new_session=True)
+        arguments = start.call_args.args
+        options = start.call_args.kwargs
+        self.assertEqual(arguments[0], background_command(["build"]))
+        self.assertTrue(options["start_new_session"])
+        self.assertEqual(options["env"]["PYTHONUNBUFFERED"], "1")
         kill.assert_not_called()
+
+    def test_guarded_operation_emits_structured_start_and_pass(self):
+        process = Mock(pid=12345)
+        process.poll.return_value = 0
+        output = io.StringIO()
+        with patch("scripts.disk_budget.free_bytes", return_value=40 * GIB), \
+             patch("scripts.disk_budget.subprocess.Popen", return_value=process), \
+             patch.dict("os.environ", {
+                 "HALTEWECKER_PIPELINE_OPERATION": "bootstrap",
+                 "HALTEWECKER_PIPELINE_STAGE": "baseline-bootstrap",
+                 "HALTEWECKER_PIPELINE_RELEASE_ID": "release-fixture",
+             }), contextlib.redirect_stderr(output):
+            result = run_guarded(["python3", "release_state.py"], Path("/tmp"), interval=0)
+        self.assertEqual(result, 0)
+        events = [json.loads(line.removeprefix("[Pipeline] "))
+                  for line in output.getvalue().splitlines() if line.startswith("[Pipeline] ")]
+        self.assertEqual([event["event"] for event in events], ["START", "PASS"])
+        self.assertEqual(events[0]["operation"], "bootstrap")
+        self.assertEqual(events[0]["releaseID"], "release-fixture")
+        self.assertEqual(events[0]["stage"], "baseline-bootstrap")
+        self.assertEqual(events[-1]["exitCode"], 0)
+
+    def test_guarded_operation_emits_heartbeat_for_long_child(self):
+        process = Mock(pid=12345)
+        process.poll.side_effect = [None, 0, 0]
+        output = io.StringIO()
+        with patch("scripts.disk_budget.free_bytes", return_value=40 * GIB), \
+             patch("scripts.disk_budget.subprocess.Popen", return_value=process), \
+             patch("scripts.disk_budget.time.monotonic", side_effect=[0.0, 46.0, 47.0]), \
+             patch("scripts.disk_budget.time.sleep"), contextlib.redirect_stderr(output):
+            result = run_guarded(["python3", "importer.py"], Path("/tmp"), interval=0)
+        self.assertEqual(result, 0)
+        events = [json.loads(line.removeprefix("[Pipeline] "))
+                  for line in output.getvalue().splitlines() if line.startswith("[Pipeline] ")]
+        self.assertEqual([event["event"] for event in events], ["START", "HEARTBEAT", "PASS"])
+        self.assertEqual(events[1]["operation"], "importer.py")
+        self.assertEqual(events[1]["freeBytes"], 40 * GIB)
 
     def test_build_failure_is_propagated(self):
         result, *_ = self.run_fixture([30 * GIB, 30 * GIB], status=7)

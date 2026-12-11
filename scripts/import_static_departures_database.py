@@ -66,6 +66,7 @@ if __package__:
         register_city_mode,
         register_city_stops,
     )
+    from .pipeline_observability import OperationMonitor
 else:
     from build_german_departure_index import (
         DEFAULT_TIMEZONE, connect, load_city_aliases,
@@ -104,6 +105,7 @@ else:
         register_city_mode,
         register_city_stops,
     )
+    from pipeline_observability import OperationMonitor
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -231,12 +233,20 @@ class CityScopedStopIDPrefixes:
 
 def timed_stage(source: str, stage: str, callback):
     started = time.monotonic()
+    provider_id = source.split(":", 1)[1] if source.startswith("austria:") else (
+        source if source not in {"all", "external", "austria", "germany"} else None
+    )
     print(
         f"[StaticDepartures] source={source} stage={stage} status=started",
         flush=True,
     )
     try:
-        result = callback()
+        with OperationMonitor(
+            f"static-departures:{stage}",
+            stage="static-departures-import",
+            provider_id=provider_id,
+        ):
+            result = callback()
     except Exception:
         print(
             f"[StaticDepartures] source={source} stage={stage} status=failed "

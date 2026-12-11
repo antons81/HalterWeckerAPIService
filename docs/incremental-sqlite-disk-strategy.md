@@ -132,6 +132,31 @@ The peak from `f_bavail` is reported as observed net filesystem consumption;
 it can include unrelated writers and is not labeled as per-process allocated
 bytes. Input artifacts use `st_blocks` and deduplicated `(device, inode)` pairs.
 
+## Runtime reserve and progress events
+
+The regular full SQLite path keeps its 20 GiB minimum reserve and 5 GiB
+runtime stop buffer. Bootstrap evidence hashing uses at least a 25 GiB reserve
+and stops at 30 GiB free. Incremental production, migration and
+no-activation proof paths now use at least 25 GiB even when the legacy
+`HALTEWECKER_INCREMENTAL_MIN_FREE_GB=20` setting is present. The configured
+value is retained for full-SQLite compatibility; incremental preflight logs
+both the configured value and its effective 25 GiB floor. A writing plan still
+uses the shared 70 GiB additional-write cap.
+
+Commands supervised by `disk_budget.py` emit compact `[Pipeline]` JSON events
+for `START`, 45-second `HEARTBEAT`, and terminal `PASS` or `FAIL`. Events carry
+the release, current pipeline stage and operation, elapsed time, free bytes,
+reserve and runtime stop threshold. Python child processes run unbuffered.
+Bootstrap artifact hashing also emits measured byte and file progress with a
+percentage only when the total byte count is known; provider evidence reports
+the current provider and elapsed time without inventing a completion value.
+MVO refresh, stop-data generation, SQLite import stages and isolated consumer
+preflight use the same event format and report the active stage/provider where
+known. Scheduled cleanup emits the same START/HEARTBEAT/PASS/FAIL events and
+keeps its existing before/after filesystem balance report. Monitor processes
+are stopped on normal completion, and operation monitor threads are joined on
+both success and failure.
+
 Owned workspaces use a regular-file lease protected by `flock`, inode and
 filesystem identity checks, symlink/mount checks and release-pointer
 protection. After SIGKILL, recovery removes only a recognized workspace whose

@@ -190,7 +190,6 @@ class AustrianRolloverTests(unittest.TestCase):
         with zipfile.ZipFile(old, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name, payload in old_tables.items():
                 archive.writestr(name, payload)
-
         output = self.root / "unreferenced-stop-conflict.zip"
         build_window_scoped_archive([old, new], output, date(2026, 12, 12), date(2026, 12, 14))
 
@@ -215,6 +214,7 @@ class AustrianRolloverTests(unittest.TestCase):
         with zipfile.ZipFile(old, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name, payload in old_tables.items():
                 archive.writestr(name, payload)
+        self.rewrite_table(new, "stops.txt", lambda row: row | {"location_type": "1"})
 
         output = self.root / "referenced-stop-conflict.zip"
         with self.assertRaisesRegex(ValueError, "conflict in stops"):
@@ -590,6 +590,33 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertEqual(platform["parentStations"], ["test:parent"])
         self.assertEqual(platform["sourceStopIDs"], ["test:platform"])
 
+    def test_full_stop_package_uses_newer_coordinate_for_stable_public_stop_id(self):
+        from scripts.build_stop_packages import build_austrian_stop_packages_from_sources
+
+        old = self.archive("2026", "20261101", "20261211", stop_id="stable-stop")
+        new = self.archive("2027", "20261212", "20271231", stop_id="stable-stop")
+        self.rewrite_table(old, "stops.txt", lambda row: row | {"stop_name": "Stable Stop"})
+        self.rewrite_table(new, "stops.txt", lambda row: row | {
+            "stop_name": "Stable Stop", "stop_lat": "48.0007", "stop_lon": "16.0007",
+        })
+        city = {
+            "id": "test-city", "name": "City", "packageMode": "austrian",
+            "latitude": 48, "longitude": 16, "radiusMeters": 500,
+        }
+        config = {"id": "test", "identifierPrefix": "test:", "cities": ["test-city"]}
+        output = self.root / "stable-stopdata"
+
+        with zipfile.ZipFile(old) as old_archive, zipfile.ZipFile(new) as new_archive:
+            build_austrian_stop_packages_from_sources(
+                {"test": [old_archive, new_archive]}, [city], output, [config],
+            )
+
+        rows = json.loads((output / "stops/test-city.json").read_text())
+        matching = [row for row in rows if row["id"] == "test:stable-stop"]
+        self.assertEqual(len(matching), 1)
+        self.assertAlmostEqual(matching[0]["latitude"], 48.0007)
+        self.assertAlmostEqual(matching[0]["longitude"], 16.0007)
+
     def test_synthetic_trip_service_identifier_cannot_collide_with_upstream_id(self):
         trip_id = "shared-trip"
         generated_service_id = "__hw_trip_" + hashlib.sha256(trip_id.encode("utf-8")).hexdigest()
@@ -621,16 +648,65 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertEqual(self.rows(output, "routes.txt")[0]["route_long_name"], "Updated display name")
         self.assertEqual(evidence["identityResolution"]["byTable"]["routes.txt"]["count"], 1)
 
-    def test_referenced_stop_coordinate_change_remains_fail_closed(self):
+    def test_referenced_stop_location_update_preserves_public_identity_and_services(self):
         old = self.archive("2026", "20261101", "20261211", stop_id="stable-stop")
         new = self.archive("2027", "20261212", "20271231", stop_id="stable-stop")
-        self.rewrite_table(new, "stops.txt", lambda row: row | {"stop_lat": "47.9"})
-        output = self.root / "stop-coordinate-conflict.zip"
+        self.rewrite_table(old, "stops.txt", lambda row: row | {"stop_name": "Stable Stop"})
+        self.rewrite_table(new, "stops.txt", lambda row: row | {
+            "stop_name": "Stable Stop", "stop_lat": "48.0007", "stop_lon": "16.0007",
+        })
+        output = self.root / "stop-location-update.zip"
+
+        evidence = build_window_scoped_archive(
+            [old, new], output, date(2026, 12, 11), date(2026, 12, 12),
+        )
+
+        stops = self.rows(output, "stops.txt")
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0]["stop_id"], "stable-stop")
+        self.assertEqual((stops[0]["stop_lat"], stops[0]["stop_lon"]), ("48.0007", "16.0007"))
+        self.assertEqual({row["trip_id"] for row in self.rows(output, "stop_times.txt")},
+                         {"trip-2026", "trip-2027"})
+        self.assertEqual(
+            evidence["identityResolution"]["byTable"]["stops.txt"]["byResolution"],
+            {"stop-location-update": 1},
+        )
+
+    def test_stop_location_update_still_rejects_identity_change(self):
+        old = self.archive("2026", "20261101", "20261211", stop_id="stable-stop")
+        new = self.archive("2027", "20261212", "20271231", stop_id="stable-stop")
+        self.rewrite_table(new, "stops.txt", lambda row: row | {
+            "stop_lat": "48.0007", "location_type": "1",
+        })
+        output = self.root / "stop-location-identity-conflict.zip"
 
         with self.assertRaisesRegex(ValueError, "conflict in stops"):
-            build_window_scoped_archive([old, new], output, date(2026, 12, 11), date(2026, 12, 12))
+            build_window_scoped_archive(
+                [old, new], output, date(2026, 12, 11), date(2026, 12, 12),
+            )
 
         self.assertFalse(output.exists())
+
+    def test_platform_code_can_be_enriched_without_changing_stop_id(self):
+        old = self.archive("2026", "20261101", "20261211", stop_id="stable-platform")
+        new = self.archive("2027", "20261212", "20271231", stop_id="stable-platform")
+        self.rewrite_table(old, "stops.txt", lambda row: row | {"stop_name": "Stable Platform"})
+        self.rewrite_table(new, "stops.txt", lambda row: row | {"platform_code": "A"})
+        self.rewrite_table(new, "stops.txt", lambda row: row | {"stop_name": "Stable Platform"})
+        output = self.root / "stop-platform-enrichment.zip"
+
+        evidence = build_window_scoped_archive(
+            [old, new], output, date(2026, 12, 11), date(2026, 12, 12),
+        )
+
+        stops = self.rows(output, "stops.txt")
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0]["stop_id"], "stable-platform")
+        self.assertEqual(stops[0]["platform_code"], "A")
+        self.assertEqual(
+            evidence["identityResolution"]["byTable"]["stops.txt"]["byResolution"],
+            {"stop-platform-enrichment": 1},
+        )
 
     def test_sanitized_real_conflict_profiles_match_identity_rules(self):
         profiles_path = Path(__file__).parent / "fixtures" / "austrian-rollover-real-conflict-profiles.json"

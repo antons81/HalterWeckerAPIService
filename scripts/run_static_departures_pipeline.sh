@@ -347,7 +347,10 @@ fi
 # environment setup cannot replace the credential inherited by the child.
 export WMATA_API_KEY="$WMATA_OPERATOR_API_KEY"
 : "${WMATA_API_KEY:?WMATA_API_KEY is required before static departures importer}"
-python3 "$REPO/scripts/disk_budget.py" --root "$DATA_ROOT" \
+HALTEWECKER_PIPELINE_OPERATION=static-departures-sqlite-import \
+  HALTEWECKER_PIPELINE_STAGE=static-departures-import \
+  HALTEWECKER_PIPELINE_RELEASE_ID="${RELEASE_ID:-legacy}" \
+  python3 "$REPO/scripts/disk_budget.py" --root "$DATA_ROOT" \
   --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" -- \
   python3 -u "$REPO/scripts/import_static_departures_database.py" "${IMPORT_ARGS[@]}"
 echo "$LOG_PREFIX release=${RELEASE_ID:-legacy} stage=import duration=$((SECONDS - stage_started))s"

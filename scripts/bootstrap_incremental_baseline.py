@@ -28,6 +28,7 @@ from scripts.gtfs_source_cache import validate_gtfs_archive
 from scripts.disk_budget import free_bytes, guard_threshold_bytes
 from scripts.incremental_workspace import workspace
 from scripts.validate_release_consistency import validate_release
+from scripts.pipeline_observability import OperationMonitor, ProgressReporter
 from scripts.artifact_only_operations import (
     adapter_for_source,
     configured_artifact_sources,
@@ -381,8 +382,12 @@ def make_evidence(release, repository, metadata):
                  "austrian-artifacts.json", "external-artifacts", "source-bundles"):
         path = release / name
         if path.is_file() or (path.is_dir() and any(item.is_file() for item in path.rglob("*"))):
-            checksum, size = (stop_data_artifact_provenance(path) if name == "stop-data"
-                              else artifact_provenance(path))
+            if name == "stop-data":
+                progress = ProgressReporter("bootstrap-artifact-hash", stage="baseline-bootstrap",
+                                            release_id=release.name, artifact=name)
+                checksum, size = stop_data_artifact_provenance(path, progress=progress)
+            else:
+                checksum, size = artifact_provenance(path)
             assets[name] = {"sha256": checksum, "size": size}
     if not {"stop-data", "gtfs-artifacts.json"} <= assets.keys():
         raise ValueError("missing mandatory release artifacts")
@@ -390,7 +395,9 @@ def make_evidence(release, repository, metadata):
     group_ownership_results = {}
     database = release / "departures.sqlite"
     assert_sealed(database)
-    database_checksum, database_size = artifact_provenance(database)
+    database_progress = ProgressReporter("bootstrap-artifact-hash", stage="baseline-bootstrap",
+                                          release_id=release.name, artifact="departures.sqlite")
+    database_checksum, database_size = artifact_provenance(database, progress=database_progress)
     assets["departures.sqlite"] = {"sha256": database_checksum, "size": database_size}
     with closing(open_readonly(database)) as connection:
         schema_hash = digest(schema(connection), "sqlite-schema")
@@ -500,10 +507,16 @@ def make_evidence(release, repository, metadata):
             if expects_sql_trips and not calendar_output_verified:
                 limitations.append("calendar-only-output-dependency-unverified")
             raw_input = entry | observed
-            semantic_evidence = source_semantic_evidence(
-                key, {"sha256": entry["sha256"]} | observed,
-                raw_input, config, dependencies, release,
-            )
+            with OperationMonitor(
+                "bootstrap-provider-evidence",
+                stage="baseline-bootstrap",
+                release_id=release.name,
+                provider_id=key,
+            ):
+                semantic_evidence = source_semantic_evidence(
+                    key, {"sha256": entry["sha256"]} | observed,
+                    raw_input, config, dependencies, release,
+                )
             sources[key] = archive_fields(observed | {"sha256": entry["sha256"]}) | {
                 "components": components,
                 "semanticFingerprints": semantic_evidence,

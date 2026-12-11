@@ -37,6 +37,11 @@ class HalteWeckerCleanupTests(unittest.TestCase):
             self.assertIsNotNone(match)
             before, after, delta = map(int, match.groups())
             self.assertEqual(after - before, delta)
+            events = [json.loads(line.removeprefix("[Pipeline] "))
+                      for line in result.stderr.splitlines() if line.startswith("[Pipeline] ")]
+            self.assertEqual([event["event"] for event in events], ["START", "PASS"])
+            self.assertEqual(events[0]["operation"], "cleanup")
+            self.assertEqual(events[-1]["availableDeltaBytes"], delta)
 
     def run_cleaner(
         self, root: Path, data_root: Path, dry_run: bool = True,

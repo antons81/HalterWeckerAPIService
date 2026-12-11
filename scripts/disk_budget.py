@@ -23,6 +23,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+if __package__:
+    from .pipeline_observability import emit_event
+else:
+    from pipeline_observability import emit_event
+
 GIB = 1024 ** 3
 MINIMUM_FREE_GIB = 25
 MINIMUM_GUARD_GIB = 20
@@ -358,7 +363,8 @@ def supervised_worker(supervisor_pid: int):
 
 def run_guarded(
     command: list[str], root: Path, minimum_gib: int = MINIMUM_FREE_GIB, *, interval: float = 0.25,
-    minimum_available_bytes: int = 0, observe_free: Callable[[int], object] | None = None, pass_fds: tuple[int, ...] = (),
+    minimum_available_bytes: int = 0, observe_free: Callable[[int], object] | None = None,
+    pass_fds: tuple[int, ...] = (), heartbeat_seconds: float = 45.0,
 ) -> int:
     threshold = max(guard_threshold_bytes(minimum_gib), minimum_available_bytes)
     budget = current_operation()
@@ -375,74 +381,143 @@ def run_guarded(
             observe_free(available)
         return available
 
-    try:
-        minimum_observed = sample()
-    except DiskBudgetExceeded as error:
-        diagnostic = budget.snapshot() if budget else {}
-        print("[DiskBudget] " + json.dumps({
-            "status": "FAIL", "reason": str(error), **diagnostic,
-        }, sort_keys=True), flush=True)
-        return 75
-    if minimum_observed < threshold:
-        print("[DiskBudget] FAIL: insufficient free space before build", flush=True)
-        return 75
-    try:
-        from scripts.incremental_workspace import current_workspace_fds
-
-        workspace_fds = current_workspace_fds()
-    except ImportError:
-        workspace_fds = ()
-    inherited_fds = tuple(dict.fromkeys((
-        *pass_fds,
-        *(budget.lock_fds if budget else ()),
-        *workspace_fds,
-    )))
-    process_options = {"start_new_session": True}
-    if inherited_fds:
-        process_options["pass_fds"] = inherited_fds
-    if budget is not None:
-        child_env = os.environ.copy()
-        child_env["HALTEWECKER_INCREMENTAL_SUPERVISED"] = "1"
-        process_options["env"] = child_env
-    process = subprocess.Popen(background_command(command), **process_options)
+    started_at = time.monotonic()
+    last_available = 0
+    minimum_observed = 0
+    process = None
     previous_handlers = {}
-
-    def interrupted(signum, _frame):
-        raise InterruptedError(f"build interrupted by signal {signum}")
+    final_status = "FAIL"
+    failure_reason = "operation-did-not-complete"
+    exit_code = None
+    operation = os.environ.get("HALTEWECKER_PIPELINE_OPERATION")
+    if not operation:
+        candidate = next((value for value in command if value.endswith(".py")), command[0])
+        operation = Path(candidate).name
+    stage = os.environ.get("HALTEWECKER_PIPELINE_STAGE")
+    release_id = os.environ.get("HALTEWECKER_PIPELINE_RELEASE_ID")
+    provider_id = os.environ.get("HALTEWECKER_PIPELINE_PROVIDER_ID")
+    heartbeat_seconds = max(1.0, heartbeat_seconds)
+    next_heartbeat = started_at + heartbeat_seconds
+    emit_event("START", operation=operation, stage=stage, release_id=release_id,
+               provider_id=provider_id, elapsed_seconds=0,
+               details={"state": "starting", "minimumFreeBytes": minimum_gib * GIB,
+                        "runtimeStopThresholdBytes": threshold})
 
     try:
+        try:
+            minimum_observed = sample()
+            last_available = minimum_observed
+        except DiskBudgetExceeded as error:
+            diagnostic = budget.snapshot() if budget else {}
+            print("[DiskBudget] " + json.dumps({
+                "status": "FAIL", "reason": str(error), **diagnostic,
+            }, sort_keys=True), flush=True)
+            failure_reason = str(error)
+            last_available = budget.minimum_observed_available_bytes if budget else 0
+            return 75
+        if minimum_observed < threshold:
+            print("[DiskBudget] FAIL: insufficient free space before build", flush=True)
+            failure_reason = "insufficient-free-space-before-start"
+            return 75
+        try:
+            from scripts.incremental_workspace import current_workspace_fds
+
+            workspace_fds = current_workspace_fds()
+        except ImportError:
+            workspace_fds = ()
+        inherited_fds = tuple(dict.fromkeys((
+            *pass_fds,
+            *(budget.lock_fds if budget else ()),
+            *workspace_fds,
+        )))
+        process_options = {"start_new_session": True}
+        if inherited_fds:
+            process_options["pass_fds"] = inherited_fds
+        child_env = os.environ.copy()
+        child_env["PYTHONUNBUFFERED"] = "1"
+        if budget is not None:
+            child_env["HALTEWECKER_INCREMENTAL_SUPERVISED"] = "1"
+        process_options["env"] = child_env
+        process = subprocess.Popen(background_command(command), **process_options)
+
+        def interrupted(signum, _frame):
+            raise InterruptedError(f"build interrupted by signal {signum}")
+
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[signum] = signal.signal(signum, interrupted)
         while True:
             try:
-                minimum_observed = min(minimum_observed, sample())
+                available = sample()
+                last_available = available
+                minimum_observed = min(minimum_observed, available)
             except DiskBudgetExceeded as error:
                 diagnostic = budget.snapshot() if budget else {}
+                if budget is not None and budget.minimum_observed_available_bytes is not None:
+                    last_available = budget.minimum_observed_available_bytes
                 print("[DiskBudget] " + json.dumps({
                     "status": "FAIL", "reason": str(error), "action": "terminate-owned-worker",
                     **diagnostic,
                 }, sort_keys=True), flush=True)
                 terminate_build(process)
+                failure_reason = str(error)
                 return 75
             if minimum_observed < threshold:
                 print("[DiskBudget] FAIL: disk reserve reached; stopping candidate build", flush=True)
                 terminate_build(process)
+                failure_reason = "runtime-disk-reserve-reached"
                 return 75
             status = process.poll()
             if status is not None:
-                return status if status >= 0 else 128 - status
+                exit_code = status if status >= 0 else 128 - status
+                final_status = "PASS" if status == 0 else "FAIL"
+                failure_reason = "child-exit-nonzero" if status != 0 else ""
+                return exit_code
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                details = {"state": "running", "freeBytes": available,
+                           "minimumFreeBytes": minimum_gib * GIB,
+                           "runtimeStopThresholdBytes": threshold}
+                if budget is not None:
+                    details.update({
+                        "peakAdditionalBytes": budget.peak_additional_bytes,
+                        "effectiveAdditionalBudgetBytes": budget.effective_budget,
+                    })
+                emit_event("HEARTBEAT", operation=operation, stage=stage,
+                           release_id=release_id, provider_id=provider_id,
+                           elapsed_seconds=now - started_at, details=details)
+                next_heartbeat = now + heartbeat_seconds
             time.sleep(interval)
+    except BaseException as error:
+        failure_reason = type(error).__name__
+        raise
     finally:
         # Repeated termination signals must not interrupt child-group cleanup.
         for signum in previous_handlers:
             signal.signal(signum, signal.SIG_IGN)
         try:
-            if process.poll() is None:
+            if process is not None and process.poll() is None:
                 terminate_build(process)
         finally:
             for signum, handler in previous_handlers.items():
                 signal.signal(signum, handler)
             print(f"[DiskBudget] minimum_free_bytes={minimum_observed} reserve_gib={minimum_gib}", flush=True)
+            details = {"state": "completed" if final_status == "PASS" else "failed",
+                       "minimumFreeBytes": minimum_gib * GIB,
+                       "runtimeStopThresholdBytes": threshold}
+            if last_available > 0:
+                details["freeBytes"] = last_available
+            if exit_code is not None:
+                details["exitCode"] = exit_code
+            if failure_reason:
+                details["reason"] = failure_reason
+            if budget is not None:
+                details.update({
+                    "peakAdditionalBytes": budget.peak_additional_bytes,
+                    "effectiveAdditionalBudgetBytes": budget.effective_budget,
+                })
+            emit_event(final_status, operation=operation, stage=stage,
+                       release_id=release_id, provider_id=provider_id,
+                       elapsed_seconds=time.monotonic() - started_at, details=details)
 
 
 def main() -> None:

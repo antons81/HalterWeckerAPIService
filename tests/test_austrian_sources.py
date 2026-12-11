@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import ssl
@@ -133,6 +134,29 @@ class AustrianOutageFallbackTests(unittest.TestCase):
 
     def refresh(self):
         return downloader.refresh_sources(self.sources, self.environment, self.output, self.cache)
+
+    def test_upstream_refresh_events_include_provider_and_redact_credentials(self) -> None:
+        source = self.sources[0]
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        result = {
+            "source": source["id"], "status": "downloaded", "reason": "changed",
+        }
+        with mock.patch.object(downloader, "request_json", return_value=[]), \
+                mock.patch.object(downloader, "token", return_value="fixture-secret-token"), \
+                mock.patch.object(downloader, "download_source", return_value=result), \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            entries = downloader.refresh_sources(
+                [source], self.environment, self.output, self.cache,
+                date(2026, 12, 1), date(2026, 12, 5),
+            )
+
+        events = [json.loads(line.removeprefix("[Pipeline] "))
+                  for line in stderr.getvalue().splitlines() if line.startswith("[Pipeline] ")]
+        self.assertEqual([event["event"] for event in events], ["START", "PASS"])
+        self.assertEqual(events[0]["providerID"], source["id"])
+        self.assertEqual(entries, [result])
+        self.assertNotIn("fixture-secret-token", stderr.getvalue() + stdout.getvalue())
 
     def test_catalog_502_preserves_all_eight_feeds_with_valid_provenance(self) -> None:
         self.seed()

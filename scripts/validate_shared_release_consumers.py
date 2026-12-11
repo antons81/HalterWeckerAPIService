@@ -25,6 +25,7 @@ from services.release_activation_requirements import validate_provider_contract,
 from scripts.gtfs_failure_report import RELEASE_ID, atomic_json
 from scripts.static_departures_coverage import validate_city_coverage
 from scripts.external_geometry_compatibility import pin_mounted_indexes, probe_consumer
+from scripts.pipeline_observability import OperationMonitor
 
 
 PRODUCTION_CONTROL_CITIES = frozenset({
@@ -408,10 +409,15 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
         if expected_geometry_indexes is not None and initial_gtfs != expected_geometry_indexes:
             raise ValueError("the active RouteRecall mounts do not match the verified geometry inputs")
     runtime_contract = image_runtime_contract(static_image, Path(__file__).resolve().parents[1])
-    coverage = validate_city_coverage(
-        release, runtime, Path(__file__).resolve().parents[1], reference=reference,
-        require_current_schedules=require_current_schedules,
-    )
+    with OperationMonitor(
+        "consumer-city-coverage",
+        stage="consumer-preflight",
+        release_id=manifest.get("releaseID"),
+    ):
+        coverage = validate_city_coverage(
+            release, runtime, Path(__file__).resolve().parents[1], reference=reference,
+            require_current_schedules=require_current_schedules,
+        )
     coverage["controlCities"] = candidate_control_cities(coverage)
     data_root = release.parents[2] if release.parent.name == "incremental" else release.parents[1]
     pointer = data_root / "current-release"
@@ -551,6 +557,23 @@ def preflight(release: Path, build: tuple[str, ...], runtime: tuple[str, ...],
             raise RuntimeError("production pointers changed during preflight")
 
 
+def monitored_preflight(release: Path, *args, **kwargs) -> dict[str, object]:
+    """Report progress for one isolated consumer candidate probe."""
+    manifest_path = release / ("release.json" if (release / "release.json").is_file()
+                              else "release-metadata.json")
+    release_id = release.name
+    try:
+        release_id = json.loads(manifest_path.read_text(encoding="utf-8")).get("releaseID") or release_id
+    except (OSError, ValueError, AttributeError):
+        pass
+    with OperationMonitor(
+        "consumer-preflight",
+        stage="consumer-preflight",
+        release_id=release_id,
+    ):
+        return preflight(release, *args, **kwargs)
+
+
 def validate_release_pair(candidate_root: Path, rollback_root: Path, build: tuple[str, ...],
                           runtime: tuple[str, ...], static_container: str, route_container: str,
                           *, static_image: str | None = None,
@@ -561,7 +584,7 @@ def validate_release_pair(candidate_root: Path, rollback_root: Path, build: tupl
     if full_database_candidate:
         static_image = static_image or docker_json("inspect", static_container)[0]["Image"]
         route_image = docker_json("inspect", route_container)[0]["Image"]
-        candidate = preflight(
+        candidate = monitored_preflight(
             candidate_root, build, runtime, static_container, route_container,
             reference=rollback, static_image=static_image,
             require_current_schedules=False,
@@ -584,10 +607,10 @@ def validate_release_pair(candidate_root: Path, rollback_root: Path, build: tupl
         }
 
     rollback_build = tuple(json.loads((rollback / "release.json").read_text())["providers"])
-    verified_rollback = preflight(rollback, rollback_build, runtime, static_container,
+    verified_rollback = monitored_preflight(rollback, rollback_build, runtime, static_container,
                                  route_container, static_image=static_image,
                                  require_current_schedules=False)
-    candidate = preflight(candidate_root, build, runtime, static_container, route_container,
+    candidate = monitored_preflight(candidate_root, build, runtime, static_container, route_container,
                           reference=rollback, static_image=verified_rollback["staticImage"],
                           require_current_schedules=False,
                           **({"geometry_probes": geometry_probes, "expected_geometry_indexes": expected_geometry_indexes}
@@ -614,7 +637,7 @@ def main() -> None:
     arguments = parser.parse_args()
     probes = json.loads(arguments.geometry_probes.read_text()) if arguments.geometry_probes else None
     if arguments.reference_only:
-        report = preflight(arguments.rollback_release, provider_ids(arguments.build_providers),
+        report = monitored_preflight(arguments.rollback_release, provider_ids(arguments.build_providers),
                            provider_ids(arguments.runtime_providers), arguments.static_container,
                            arguments.route_container, static_image=arguments.static_image,
                            require_current_schedules=False, geometry_probes=probes)

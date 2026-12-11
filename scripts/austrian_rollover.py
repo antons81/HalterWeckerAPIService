@@ -288,16 +288,22 @@ def _merge_annual_identity_row(
     if table == "stops.txt":
         display_fields = {"stop_name", "stop_desc", "tts_stop_name", "stop_url"}
         tariff_fields = {"zone_id"}
+        coordinate_fields = {"stop_lat", "stop_lon"}
         stable_fields = {
-            "stop_code", "location_type", "parent_station", "platform_code", "level_id",
+            "stop_code", "location_type", "parent_station", "level_id",
             "wheelchair_boarding", "vehicle_type",
         }
         coordinates = (previous.get("stop_lat", ""), previous.get("stop_lon", ""))
+        incoming_coordinates = (incoming.get("stop_lat", ""), incoming.get("stop_lon", ""))
         try:
             latitude, longitude = float(coordinates[0]), float(coordinates[1])
+            incoming_latitude, incoming_longitude = map(float, incoming_coordinates)
         except (TypeError, ValueError):
             return None, "", changed
-        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        if not (
+            -90 <= latitude <= 90 and -180 <= longitude <= 180
+            and -90 <= incoming_latitude <= 90 and -180 <= incoming_longitude <= 180
+        ):
             return None, "", changed
         parent_enrichment = (
             "parent_station" in changed
@@ -306,7 +312,17 @@ def _merge_annual_identity_row(
             and incoming.get("location_type", "") in {"0", ""}
             and incoming.get("parent_station") != incoming.get("stop_id")
         )
-        stable_changes = set(changed) - ({"parent_station"} if parent_enrichment else set())
+        platform_enrichment = (
+            "platform_code" in changed
+            and not previous.get("platform_code", "")
+            and bool(incoming.get("platform_code", ""))
+        )
+        allowed_enrichments = set()
+        if parent_enrichment:
+            allowed_enrichments.add("parent_station")
+        if platform_enrichment:
+            allowed_enrichments.add("platform_code")
+        stable_changes = set(changed) - allowed_enrichments - coordinate_fields
         if any(field in stable_fields for field in stable_changes):
             return None, "", changed
         if stable_changes <= display_fields | tariff_fields:
@@ -319,7 +335,29 @@ def _merge_annual_identity_row(
                 resolved["zone_id"] = ""
             else:
                 resolved["zone_id"] = previous_zone or incoming_zone
-            if parent_enrichment:
+            if coordinate_fields & set(changed):
+                # The stop ID remains the public identity; use the newer component's valid location.
+                # Annual callers provide components in chronological order.
+                parts = ["location-update"]
+                if parent_enrichment:
+                    parts.append("parent-enrichment")
+                if platform_enrichment:
+                    parts.append("platform-enrichment")
+                if stable_changes & display_fields:
+                    parts.append("display-metadata")
+                if stable_changes & tariff_fields:
+                    parts.append("tariff-metadata")
+                resolution = "stop-" + "-and-".join(parts)
+            elif platform_enrichment:
+                parts = ["platform-enrichment"]
+                if parent_enrichment:
+                    parts.append("parent-enrichment")
+                if stable_changes & display_fields:
+                    parts.append("display-metadata")
+                if stable_changes & tariff_fields:
+                    parts.append("tariff-metadata")
+                resolution = "stop-" + "-and-".join(parts)
+            elif parent_enrichment:
                 if stable_changes <= display_fields:
                     resolution = "stop-parent-enrichment-and-display-metadata"
                 elif stable_changes <= tariff_fields:
@@ -433,7 +471,11 @@ def build_window_scoped_archive(
     *, catalog_stop_ids: set[str] | None = None,
     catalog_evidence: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Create a deterministic GTFS archive for active trips in a bounded window."""
+    """Create a deterministic GTFS archive for active trips in a bounded window.
+
+    Annual components must be supplied in chronological order so updated stop
+    location metadata comes from the newest verified component.
+    """
     components = [Path(path) for path in paths]
     if not components:
         raise ValueError("Austrian component set is empty")
@@ -868,12 +910,16 @@ def build_window_scoped_archive(
     for table in sorted({str(item["table"]) for item in identity_resolutions}):
         entries = [item for item in identity_resolutions if item["table"] == table]
         field_counts: dict[str, int] = {}
+        resolution_counts: dict[str, int] = {}
         for item in entries:
+            resolution = str(item["resolution"])
+            resolution_counts[resolution] = resolution_counts.get(resolution, 0) + 1
             for field in item["changedFields"]:
                 field_counts[field] = field_counts.get(field, 0) + 1
         resolution_summary[table] = {
             "count": len(entries),
             "fieldChanges": dict(sorted(field_counts.items())),
+            "byResolution": dict(sorted(resolution_counts.items())),
             "samples": entries[:5],
         }
     identity_resolution = {

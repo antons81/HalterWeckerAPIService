@@ -20,10 +20,12 @@ if __package__:
     from .artifact_provenance import artifact_provenance, stop_data_artifact_provenance
     from .gtfs_failure_report import verify_preflight_checkpoint
     from .ireland_artifact_snapshot import validate_ireland_release_snapshot
+    from .pipeline_observability import OperationMonitor, ProgressReporter
 else:
     from artifact_provenance import artifact_provenance, stop_data_artifact_provenance
     from gtfs_failure_report import verify_preflight_checkpoint
     from ireland_artifact_snapshot import validate_ireland_release_snapshot
+    from pipeline_observability import OperationMonitor, ProgressReporter
 
 
 STATE_FILE_NAME = "release-state.json"
@@ -212,10 +214,16 @@ def _candidate_integrity_evidence(
         if not valid:
             raise ResumeError(f"integrity artifact is missing: {path}")
         try:
+            progress = ProgressReporter(
+                "candidate-integrity-hash",
+                stage=f"checkpoint-{completed_stage}",
+                release_id=release_dir.name,
+                artifact=relative,
+            )
             if relative == "stop-data":
-                digest, size = stop_data_artifact_provenance(path)
+                digest, size = stop_data_artifact_provenance(path, progress=progress)
             else:
-                digest, size = artifact_provenance(path)
+                digest, size = artifact_provenance(path, progress=progress)
         except (OSError, ValueError) as error:
             raise ResumeError(f"cannot fingerprint integrity artifact {path}") from error
         files[relative] = {"sha256": digest, "size": size}
@@ -373,7 +381,12 @@ def write_state(
         if (completed_stage != "static-departures" or previous is None
                 or previous["completedStage"] != "candidate-validation"):
             raise ResumeError("bootstrap requires the candidate-validation to static-departures transition")
-        candidate_integrity = _bootstrap_transition(release_dir, bootstrap_repository, previous)
+        with OperationMonitor(
+            "bootstrap-baseline-transition",
+            stage="baseline-bootstrap",
+            release_id=release_id,
+        ):
+            candidate_integrity = _bootstrap_transition(release_dir, bootstrap_repository, previous)
     elif STAGE_ORDER[completed_stage] >= STAGE_ORDER["candidate-validation"]:
         candidate_integrity = _candidate_integrity_evidence(release_dir, completed_stage)
         if previous is not None:

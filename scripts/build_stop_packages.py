@@ -36,8 +36,10 @@ import resource
 
 try:
     from .artifact_provenance import artifact_provenance, provenance_record, update_input_provenance
+    from .pipeline_observability import OperationMonitor
 except ImportError:
     from artifact_provenance import artifact_provenance, provenance_record, update_input_provenance
+    from pipeline_observability import OperationMonitor
 
 try:
     from .artifact_only_operations import rnv_dependency_evidence
@@ -347,7 +349,13 @@ def load_gtfs_archive(
 
 def timed_stage(source: str, stage: str, callback):
     started = monotonic_clock.monotonic()
-    result = callback()
+    provider_id = source if source not in {"all", "external"} else None
+    with OperationMonitor(
+        f"stop-data:{stage}",
+        stage="stop-data-generation",
+        provider_id=provider_id,
+    ):
+        result = callback()
     print(
         f"[StopData] source={source} stage={stage} "
         f"duration={monotonic_clock.monotonic() - started:.2f}s "
@@ -2606,10 +2614,10 @@ def _austrian_package_stops(archives: list[zipfile.ZipFile], source_id: str) -> 
         for stop_id, row in component.items():
             previous = merged.get(stop_id)
             if previous is not None and previous != row:
-                resolved, reason, _fields = _merge_annual_identity_row("stops.txt", previous, row)
+                resolved, _reason, changed_fields = _merge_annual_identity_row("stops.txt", previous, row)
                 if resolved is None:
                     raise ValueError(f"Austrian annual components conflict for stop_id {stop_id!r} in {source_id}")
-                if reason == "stop-parent-enrichment":
+                if "parent_station" in changed_fields and row.get("parent_station"):
                     parent = component.get(row["parent_station"])
                     if parent is None or parent.get("location_type") != "1" or parent.get("parent_station"):
                         raise ValueError(f"Austrian annual stop {stop_id!r} has no verified parent station in {source_id}")
@@ -2652,8 +2660,10 @@ def build_austrian_stop_packages_from_sources(
     """Build Austrian radius packages from all configured regional feeds.
 
     Verified Linz station and non-platform identities are shared across feeds.
-    Platforms require matching platform codes and parent-station identity before
-    they can share a package entry; otherwise they retain separate IDs.
+    Annual archives for each provider must be chronological; the newest archive
+    supplies updated coordinates for unchanged public stop IDs. Platforms require
+    matching platform codes and parent-station identity before they can share a
+    package entry; otherwise they retain separate IDs.
     """
     registry = registry or load_austrian_sources()
     source_by_id = {str(source["id"]): source for source in registry}

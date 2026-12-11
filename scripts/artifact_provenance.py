@@ -8,39 +8,63 @@ import os
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
-def file_artifact_provenance(path: Path) -> tuple[str, int]:
+ProgressCallback = Callable[[int, int, int, int], None]
+
+
+def file_artifact_provenance(
+    path: Path, *, progress: ProgressCallback | None = None,
+) -> tuple[str, int]:
     digest_builder = hashlib.sha256()
     total_size = path.stat().st_size
+    processed_size = 0
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest_builder.update(chunk)
+            processed_size += len(chunk)
+            if progress is not None:
+                progress(processed_size, total_size, 0, 1)
+    if progress is not None:
+        progress(processed_size, total_size, 1, 1)
     return digest_builder.hexdigest(), total_size
 
 
-def directory_artifact_provenance(path: Path, *, excluded: frozenset[str] = frozenset()) -> tuple[str, int]:
+def directory_artifact_provenance(
+    path: Path, *, excluded: frozenset[str] = frozenset(),
+    progress: ProgressCallback | None = None,
+) -> tuple[str, int]:
     digest_builder = hashlib.sha256()
-    total_size = 0
-    files = sorted(item for item in path.rglob("*")
-                   if item.is_file() and item.relative_to(path).as_posix() not in excluded)
+    files = sorted((item for item in path.rglob("*")
+                    if item.is_file() and item.relative_to(path).as_posix() not in excluded),
+                   key=lambda item: item.relative_to(path).as_posix())
     if not files:
         raise ValueError(f"Artifact directory is empty: {path}")
-    for file_path in files:
+    file_sizes = [file_path.stat().st_size for file_path in files]
+    total_size = sum(file_sizes)
+    processed_size = 0
+    for file_index, (file_path, file_size) in enumerate(zip(files, file_sizes), start=1):
+        if file_path.stat().st_size != file_size:
+            raise ValueError(f"Artifact changed while hashing: {file_path.name}")
         relative_path = file_path.relative_to(path).as_posix().encode("utf-8")
         digest_builder.update(len(relative_path).to_bytes(8, "big"))
         digest_builder.update(relative_path)
-        file_size = file_path.stat().st_size
-        total_size += file_size
         digest_builder.update(file_size.to_bytes(8, "big"))
         with file_path.open("rb") as source:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 digest_builder.update(chunk)
+                processed_size += len(chunk)
+                if progress is not None:
+                    progress(processed_size, total_size, file_index - 1, len(files))
+        if progress is not None:
+            progress(processed_size, total_size, file_index, len(files))
     return digest_builder.hexdigest(), total_size
 
 
-def stop_data_artifact_provenance(path: Path) -> tuple[str, int]:
+def stop_data_artifact_provenance(
+    path: Path, *, progress: ProgressCallback | None = None,
+) -> tuple[str, int]:
     """Hash the build tree while checking the separately refreshed radar manifest."""
     relative = "manifest/transit-radar-cities.json"
     runtime = path / relative
@@ -53,14 +77,14 @@ def stop_data_artifact_provenance(path: Path) -> tuple[str, int]:
             raise ValueError("runtime transit radar manifest is invalid") from error
         if not isinstance(payload, dict) or not isinstance(payload.get("cities"), list):
             raise ValueError("runtime transit radar manifest is invalid")
-    return directory_artifact_provenance(path, excluded=frozenset({relative}))
+    return directory_artifact_provenance(path, excluded=frozenset({relative}), progress=progress)
 
 
-def artifact_provenance(path: Path) -> tuple[str, int]:
+def artifact_provenance(path: Path, *, progress: ProgressCallback | None = None) -> tuple[str, int]:
     if path.is_dir():
-        return directory_artifact_provenance(path)
+        return directory_artifact_provenance(path, progress=progress)
     if path.is_file():
-        return file_artifact_provenance(path)
+        return file_artifact_provenance(path, progress=progress)
     raise ValueError(f"Artifact path does not exist: {path}")
 
 

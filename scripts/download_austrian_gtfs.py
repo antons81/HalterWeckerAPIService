@@ -25,6 +25,10 @@ from gtfs_early_validation import UnusableGTFS, make_validator, validation_enabl
 from gtfs_source_cache import DEFAULT_CACHE_ROOT, ArtifactResult, GTFSArchiveError, GTFSArtifactCache, validate_gtfs_archive
 from artifact_provenance import artifact_provenance, immutable_file_path
 try:
+    from .pipeline_observability import OperationMonitor
+except ImportError:
+    from pipeline_observability import OperationMonitor
+try:
     from .austrian_rollover import (
         AustrianCalendarCoverageError, calendar_window_evidence, component_calendar_validity, component_overlaps_window,
         max_stop_time_day_offset, validate_austrian_component,
@@ -646,30 +650,35 @@ def refresh_sources(
     datasets = [item for item in catalog if isinstance(item, dict)]
     for source in sources:
         started = time.monotonic()
-        try:
+        with OperationMonitor(
+            "austrian-source-refresh",
+            stage="upstream-download",
+            provider_id=str(source["id"]),
+        ):
             try:
-                result = download_source(
-                    source, datasets, access_token, target_dir, env, cache,
-                    window_start, window_through,
-                )
-            except urllib.error.HTTPError as error:
-                if error.code != 401:
+                try:
+                    result = download_source(
+                        source, datasets, access_token, target_dir, env, cache,
+                        window_start, window_through,
+                    )
+                except urllib.error.HTTPError as error:
+                    if error.code != 401:
+                        raise
+                    print(f"[GTFSCache] source=austria:{source['id']} stage=authorization status=retry", flush=True)
+                    access_token = token(env)
+                    result = download_source(
+                        source, datasets, access_token, target_dir, env, cache,
+                        window_start, window_through,
+                    )
+            except (urllib.error.URLError, TimeoutError, ConnectionError, UnusableGTFS,
+                    AustrianCalendarCoverageError) as error:
+                unauthorized = isinstance(error, urllib.error.HTTPError) and error.code == 401
+                if not (unauthorized or isinstance(error, (UnusableGTFS, AustrianCalendarCoverageError))
+                        or mvo_source_unavailable(error)):
                     raise
-                print(f"[GTFSCache] source=austria:{source['id']} stage=authorization status=retry", flush=True)
-                access_token = token(env)
-                result = download_source(
-                    source, datasets, access_token, target_dir, env, cache,
-                    window_start, window_through,
-                )
-        except (urllib.error.URLError, TimeoutError, ConnectionError, UnusableGTFS,
-                AustrianCalendarCoverageError) as error:
-            unauthorized = isinstance(error, urllib.error.HTTPError) and error.code == 401
-            if not (unauthorized or isinstance(error, (UnusableGTFS, AustrianCalendarCoverageError))
-                    or mvo_source_unavailable(error)):
-                raise
-            result = preserve_cached_sources(
-                [source], cache, target_dir, error, window_start, window_through,
-            )[0]
+                result = preserve_cached_sources(
+                    [source], cache, target_dir, error, window_start, window_through,
+                )[0]
         results.append(result)
         status = "WARN" if result["status"] == "preserved-stale" else result["status"]
         print(f"[GTFSCache] source=austria:{source['id']} stage=artifact status={status} "

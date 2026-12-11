@@ -1324,6 +1324,10 @@ activation_disk_preflight() {
     echo "[Nightly] ERROR: HALTEWECKER_INCREMENTAL_MIN_FREE_GB must be an integer of at least 20" >&2
     return 1
   fi
+  if [[ "${INCREMENTAL_PRODUCTION:-0}" == "1" || "${INCREMENTAL_NO_ACTIVATE:-0}" == "1" ]] && (( minimum_free_gb < 25 )); then
+    echo "[Nightly] disk guard mode=incremental configured_minimum_free_gb=$minimum_free_gb effective_minimum_free_gb=25 runtime_safety_gb=5"
+    minimum_free_gb=25
+  fi
   free_kb="$(df -Pk "$DATA_ROOT" | awk 'NR == 2 { print $4; exit }')"
   if ! [[ "$free_kb" =~ ^[0-9]+$ ]] || (( free_kb < (minimum_free_gb + 5) * 1024 * 1024 )); then
     echo "[Nightly] ERROR: insufficient disk reserve before activation" >&2
@@ -1694,37 +1698,45 @@ proof_disk_preflight() {
   if [[ "$INCREMENTAL_NO_ACTIVATE" == "1" ]]; then
     if [[ "$INCREMENTAL_PROOF_OVERRIDE" == "1" ]]; then
       manual_min_free_gb="${HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB:-35}"
-      if ! [[ "$manual_min_free_gb" =~ ^[0-9]+$ ]] || (( manual_min_free_gb < 20 || manual_min_free_gb > 45 )); then
-        echo "[Nightly] ERROR: HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB must be an integer between 20 and 45" >&2
+      if ! [[ "$manual_min_free_gb" =~ ^[0-9]+$ ]] || (( manual_min_free_gb < 25 || manual_min_free_gb > 45 )); then
+        echo "[Nightly] ERROR: HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB must be an integer between 25 and 45" >&2
         return 1
       fi
       minimum_free_kb=$((manual_min_free_gb * 1024 * 1024))
       warning_free_kb=$(((manual_min_free_gb + 5) * 1024 * 1024))
       disk_mode="manual-production-shaped-proof"
     else
-      minimum_free_kb=$((20 * 1024 * 1024))
-      warning_free_kb=$((25 * 1024 * 1024))
+      minimum_free_kb=$((25 * 1024 * 1024))
+      warning_free_kb=$((30 * 1024 * 1024))
       disk_mode="production-shaped-no-activate"
     fi
-  elif [[ "$INCREMENTAL_PRODUCTION" == "1" || "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
-    production_min_free_gb="${HALTEWECKER_INCREMENTAL_MIN_FREE_GB:-20}"
+  elif [[ "$INCREMENTAL_MIGRATION" == "1" ||
+          ( "$INCREMENTAL_PRODUCTION" == "1" && "$UNIFIED_SQLITE_PIPELINE" != "1" ) ]]; then
+    production_min_free_gb="${HALTEWECKER_INCREMENTAL_MIN_FREE_GB:-25}"
     if ! [[ "$production_min_free_gb" =~ ^[0-9]+$ ]] || (( production_min_free_gb < 20 )); then
       echo "[Nightly] ERROR: HALTEWECKER_INCREMENTAL_MIN_FREE_GB must be an integer of at least 20" >&2
       return 1
     fi
+    if (( production_min_free_gb < 25 )); then
+      echo "[Nightly] disk guard mode=incremental-production configured_minimum_free_gb=$production_min_free_gb effective_minimum_free_gb=25 runtime_safety_gb=5"
+      production_min_free_gb=25
+    fi
+    minimum_free_kb=$((production_min_free_gb * 1024 * 1024))
+    warning_free_kb=$minimum_free_kb
     if [[ "$INCREMENTAL_MIGRATION" == "1" ]]; then
-      minimum_free_kb=$((production_min_free_gb * 1024 * 1024))
-      warning_free_kb=$minimum_free_kb
       disk_mode="incremental-migration"
-    elif [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
-      minimum_free_kb=$((production_min_free_gb * 1024 * 1024))
-      warning_free_kb=$minimum_free_kb
-      disk_mode="full-sqlite-production"
     else
-      minimum_free_kb=$((production_min_free_gb * 1024 * 1024))
-      warning_free_kb=$minimum_free_kb
       disk_mode="incremental-production"
     fi
+  elif [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
+    production_min_free_gb="${HALTEWECKER_FULL_SQLITE_MIN_FREE_GB:-${HALTEWECKER_INCREMENTAL_MIN_FREE_GB:-20}}"
+    if ! [[ "$production_min_free_gb" =~ ^[0-9]+$ ]] || (( production_min_free_gb < 20 )); then
+      echo "[Nightly] ERROR: HALTEWECKER_FULL_SQLITE_MIN_FREE_GB must be an integer of at least 20" >&2
+      return 1
+    fi
+    minimum_free_kb=$((production_min_free_gb * 1024 * 1024))
+    warning_free_kb=$minimum_free_kb
+    disk_mode="full-sqlite-production"
   else
     minimum_free_kb=$(( ${HALTEWECKER_MIN_FREE_GB:-20} * 1024 * 1024 ))
     warning_free_kb="$minimum_free_kb"
@@ -1754,7 +1766,29 @@ if [[ "$RUN_MODE" == "normal" && ( "$NO_ACTIVATE" == "1" || "$INCREMENTAL_PRODUC
 fi
 
 run_disk_guarded() {
-  python3 "$REPO/scripts/disk_budget.py" --root "$DATA_ROOT" \
+  local operation=""
+  local argument
+  local module_next=0
+  for argument in "$@"; do
+    if (( module_next )); then
+      operation="${argument##*.}"
+      break
+    fi
+    if [[ "$argument" == "-m" ]]; then
+      module_next=1
+    elif [[ "$argument" == *.py ]]; then
+      operation="${argument##*/}"
+      operation="${operation%.py}"
+      break
+    fi
+  done
+  if [[ -z "$operation" ]]; then
+    operation="${1##*/}"
+  fi
+  HALTEWECKER_PIPELINE_OPERATION="$operation" \
+    HALTEWECKER_PIPELINE_STAGE="$DIAGNOSTICS_CURRENT_STAGE" \
+    HALTEWECKER_PIPELINE_RELEASE_ID="$RELEASE_ID" \
+    python3 "$REPO/scripts/disk_budget.py" --root "$DATA_ROOT" \
     --minimum-free-gib "${HALTEWECKER_BUILD_MIN_FREE_GIB:-20}" -- "$@"
 }
 

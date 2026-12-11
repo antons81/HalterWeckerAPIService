@@ -39,23 +39,55 @@ GTFS_CACHE_ROOT="${GTFS_CACHE_ROOT:-$DATA/cache/gtfs}"
 GTFS_ORPHAN_TEMP_MAX_AGE_HOURS="${HALTEWECKER_GTFS_ORPHAN_TEMP_MAX_AGE_HOURS:-24}"
 PARTITION_MAX_AGE_HOURS="${HALTEWECKER_PARTITION_MAX_AGE_HOURS:-12}"
 RECLAIMABLE_BYTES=0
+CLEANUP_HEARTBEAT_PID=""
+CLEANUP_STARTED_AT="$(date +%s)"
 
 available_bytes() {
     python3 -c 'import os, sys; v = os.statvfs(sys.argv[1]); print(v.f_bavail * v.f_frsize)' "$DATA"
 }
 
+pipeline_event() {
+    local event="$1" elapsed="$2" details="$3"
+    python3 -B "$PIPELINE_REPO/scripts/pipeline_observability.py" \
+        --event "$event" --operation cleanup --stage scheduled-cleanup \
+        --elapsed-seconds "$elapsed" --details-json "$details"
+}
+
 report_disk_balance() {
+    local exit_status=$?
+    trap - EXIT
+    if [[ -n "$CLEANUP_HEARTBEAT_PID" ]]; then
+        kill "$CLEANUP_HEARTBEAT_PID" 2>/dev/null || true
+        wait "$CLEANUP_HEARTBEAT_PID" 2>/dev/null || true
+        CLEANUP_HEARTBEAT_PID=""
+    fi
     local after
     [[ -z "${ordered_candidates:-}" ]] || rm -f -- "$ordered_candidates"
     if after="$(available_bytes)" && [[ "$available_before" =~ ^[0-9]+$ ]]; then
         echo "[CleanupDisk] mode=$DRY_RUN available_before_bytes=$available_before available_after_bytes=$after available_delta_bytes=$((after - available_before)) scope=data-filesystem includes_concurrent_io=true"
+        local delta=$((after - available_before))
     else
         echo "[CleanupDisk] status=unavailable scope=data-filesystem"
+        after="null"
+        local delta="null"
     fi
+    local outcome="completed"
+    (( exit_status == 0 )) || outcome="failed"
+    local elapsed=$(( $(date +%s) - CLEANUP_STARTED_AT ))
+    pipeline_event "$(if (( exit_status == 0 )); then echo PASS; else echo FAIL; fi)" "$elapsed" \
+        "{\"state\":\"$outcome\",\"mode\":\"$DRY_RUN\",\"availableBeforeBytes\":${available_before:-null},\"availableAfterBytes\":$after,\"availableDeltaBytes\":$delta,\"includesConcurrentIO\":true}" \
+        || true
+    exit "$exit_status"
 }
 
 available_before="$(available_bytes || true)"
 trap report_disk_balance EXIT
+pipeline_event START 0 "{\"state\":\"starting\",\"mode\":\"$DRY_RUN\",\"freeBytes\":${available_before:-null}}" || true
+python3 -B "$PIPELINE_REPO/scripts/pipeline_observability.py" \
+    --event HEARTBEAT --operation cleanup --stage scheduled-cleanup \
+    --heartbeat-interval 45 --free-path "$DATA" \
+    --details-json "{\"state\":\"running\",\"mode\":\"$DRY_RUN\"}" &
+CLEANUP_HEARTBEAT_PID=$!
 
 ttl_seconds_from_hours() {
     local value="$1"

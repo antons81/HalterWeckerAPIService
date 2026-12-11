@@ -1281,7 +1281,7 @@ assert callable(validate_validation_receipt)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("mode=production-shaped-no-activate", result.stdout)
-        self.assertIn("minimum_free_gb=20", result.stdout)
+        self.assertIn("minimum_free_gb=25", result.stdout)
         self.assertIn("stage=legacy-import status=PASS", result.stdout)
         self.assertIn("activation=NOT_RUN", result.stdout)
         self.assertIn("stage=incremental-candidate-validation status=PASS", result.stdout)
@@ -1407,26 +1407,26 @@ assert callable(validate_validation_receipt)
         self.assertIn("minimum_free_gb=30", result.stdout)
         self.assertIn("stage=legacy-import status=PASS", result.stdout)
 
-    def test_manual_incremental_proof_floor_can_be_lowered_to_20_explicitly(self) -> None:
+    def test_manual_incremental_proof_floor_can_be_set_to_twenty_five(self) -> None:
         result = self.run_pipeline(
             "--incremental-no-activate",
             HALTEWECKER_INCREMENTAL_PROOF_OVERRIDE="1",
-            HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB="20",
+            HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB="25",
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("warning_free_gb=25", result.stdout)
-        self.assertIn("minimum_free_gb=20", result.stdout)
+        self.assertIn("warning_free_gb=30", result.stdout)
+        self.assertIn("minimum_free_gb=25", result.stdout)
         self.assertIn("stage=legacy-import status=PASS", result.stdout)
 
-    def test_manual_incremental_proof_floor_cannot_be_lowered_below_20(self) -> None:
+    def test_manual_incremental_proof_floor_cannot_be_lowered_below_twenty_five(self) -> None:
         result = self.run_pipeline(
             "--incremental-no-activate",
             HALTEWECKER_INCREMENTAL_PROOF_OVERRIDE="1",
-            HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB="19",
+            HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB="24",
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("between 20 and 45", result.stderr)
+        self.assertIn("between 25 and 45", result.stderr)
         self.assertFalse((self.root / "build-calls.log").exists())
 
     def test_manual_floor_does_not_lower_production_shaped_guard_without_override(self) -> None:
@@ -1438,7 +1438,7 @@ assert callable(validate_validation_receipt)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("mode=production-shaped-no-activate", result.stdout)
-        self.assertIn("minimum_free_gb=20", result.stdout)
+        self.assertIn("minimum_free_gb=25", result.stdout)
         self.assertNotIn("minimum_free_gb=15", result.stdout)
 
     def test_frozen_contract_is_forwarded_through_real_wrapper_without_provider_build(self) -> None:
@@ -1476,7 +1476,7 @@ assert callable(validate_validation_receipt)
             "--trusted-common-stop-data",
             str(trusted_common_stop_data),
             HALTEWECKER_INCREMENTAL_PROOF_OVERRIDE="1",
-            HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB="20",
+            HALTEWECKER_MANUAL_PROOF_MIN_FREE_GB="25",
             HALTEWECKER_PROOF_ESTIMATE_MARGIN_GB="0",
             DF_FREE_KB=str(80 * 1024 * 1024),
             GTFS_CACHE_ROOT=str(cache_root),
@@ -1484,7 +1484,7 @@ assert callable(validate_validation_receipt)
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("minimum_free_gb=20", result.stdout)
+        self.assertIn("minimum_free_gb=25", result.stdout)
         self.assertIn("stage=stop-data-build status=SKIPPED", result.stdout)
         self.assertIn("reason=trusted-common-stop-data", result.stdout)
         self.assertIn("stage=trusted-common-stop-data status=PASS", result.stdout)
@@ -1574,6 +1574,7 @@ assert callable(validate_validation_receipt)
             'INCREMENTAL_MIGRATION=0',
             f'HALTEWECKER_FALLBACK_DATABASE_ESTIMATE_GB={estimate_gib}',
             f'HALTEWECKER_EXPECTED_ARTIFACT_MISS_KB={artifact_miss_gib * 1024 * 1024}',
+            'HALTEWECKER_INCREMENTAL_MIN_FREE_GB=20',
         ))
         return subprocess.run(['bash', '-c', setup + '\n' + function +
                                f'\nproof_disk_preflight {stage}'],
@@ -1584,11 +1585,13 @@ assert callable(validate_validation_receipt)
         function = text[text.index('activation_disk_preflight() {'):text.index(
             '\nactivate_incremental_production() {')]
         with tempfile.TemporaryDirectory() as directory:
-            for minimum_gib, free_gib, expected in (
-                (20, 24, 1), (20, 25, 0), (19, 100, 1),
+            for minimum_gib, free_gib, incremental, expected in (
+                (20, 24, 0, 1), (20, 25, 0, 0), (19, 100, 0, 1),
+                (20, 29, 1, 1), (20, 30, 1, 0),
             ):
                 script = ('DATA_ROOT="' + directory + '"\n' +
                           'HALTEWECKER_INCREMENTAL_MIN_FREE_GB="' + str(minimum_gib) + '"\n' +
+                          'INCREMENTAL_PRODUCTION="' + str(incremental) + '"\n' +
                           'df() { printf "header\\nmock 0 0 ' + str(free_gib * 1024 * 1024) +
                           ' 0%% /\\n"; }\n' + function + '\nactivation_disk_preflight')
                 result = subprocess.run(['bash', '-c', script], text=True, capture_output=True)
@@ -1603,11 +1606,20 @@ assert callable(validate_validation_receipt)
         rejected = self.run_disk_stage('stop-data', 80)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn('fallback_database_kb=38797312', rejected.stdout)
-        accepted = self.run_disk_stage('stop-data', 82)
+        accepted = self.run_disk_stage('stop-data', 86)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         later = self.run_disk_stage('fallback', 48)
         self.assertNotEqual(later.returncode, 0)
         self.assertIn('unavoidable_stop_data_kb=0', later.stdout)
+
+    def test_incremental_reserve_clamps_legacy_twenty_gib_setting_to_twenty_five(self) -> None:
+        rejected = self.run_disk_stage('stop-data', 82)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('effective_minimum_free_gb=25', rejected.stdout)
+        self.assertIn('minimum_free_gb=25', rejected.stdout)
+        accepted = self.run_disk_stage('stop-data', 86)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn('minimum_free_gb=25', accepted.stdout)
 
     def test_disk_preflight_fails_closed_without_fallback_size_evidence(self) -> None:
         result = self.run_disk_stage(
@@ -1618,7 +1630,7 @@ assert callable(validate_validation_receipt)
 
     def test_initial_budget_uses_active_release_sqlite_when_legacy_pointer_is_missing(self) -> None:
         result = self.run_disk_stage(
-            'stop-data', 81, estimate_gib=0, has_fallback=False,
+            'stop-data', 86, estimate_gib=0, has_fallback=False,
             active_release_fallback_gib=37,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1672,7 +1684,7 @@ assert callable(validate_validation_receipt)
         )
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("minimum_free_gb=20", result.stdout)
+        self.assertIn("minimum_free_gb=25", result.stdout)
         self.assertIn("insufficient disk for production-shaped-no-activate", result.stderr)
         self.assertIn("stage=stop-data", result.stdout)
         self.assertNotIn("stage=fallback", result.stdout)
