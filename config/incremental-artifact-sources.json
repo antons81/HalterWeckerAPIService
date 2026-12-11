@@ -13,6 +13,7 @@
       "artifactAdapter": "rnv-network-overlay",
       "role": "rnv-network-overlay",
       "urlEnvironment": "RNV_GTFS_URL",
+      "defaultURL": "https://gtfs-sandbox-dds.rnv-online.de/latest/gtfs.zip",
       "timezone": "Europe/Berlin"
     },
     {
@@ -27,6 +28,7 @@
       "artifactAdapter": "vbb-network-index",
       "role": "vbb-network-overlay",
       "urlEnvironment": "VBB_GTFS_URL",
+      "defaultURL": "https://unternehmen.vbb.de/fileadmin/user_upload/VBB/Dokumente/API-Datensaetze/gtfs-mastscharf/GTFS.zip",
       "timezone": "Europe/Berlin"
     }
   ]

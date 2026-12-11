@@ -89,6 +89,35 @@ class VerifiedUpstreamTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SWEDEN_GTFS_URL"):
                 builder.require_online_configuration(SimpleNamespace(mvo_env=None))
 
+    def test_online_configuration_uses_rnv_and_vbb_registry_defaults(self):
+        env_file = self.root / "mvo.env"
+        env_file.write_text("", encoding="utf-8")
+        values = {
+            "GTFS_URL": "https://example.test/germany.zip",
+            "SWEDEN_GTFS_URL": "https://example.test/sweden.zip",
+            "NL_GTFS_URL": "https://example.test/netherlands.zip",
+            "SWISS_GTFS_URL": "https://example.test/switzerland.zip",
+        }
+        with patch.dict(os.environ, values, clear=True):
+            builder.require_online_configuration(SimpleNamespace(mvo_env=env_file))
+            registry = builder.load_artifact_source_registry(builder.REPO)
+            self.assertEqual(
+                builder.artifact_source_url(registry["rnv"]),
+                "https://gtfs-sandbox-dds.rnv-online.de/latest/gtfs.zip",
+            )
+            self.assertEqual(
+                builder.artifact_source_url(registry["vbb"]),
+                "https://unternehmen.vbb.de/fileadmin/user_upload/VBB/Dokumente/API-Datensaetze/gtfs-mastscharf/GTFS.zip",
+            )
+
+    def test_artifact_source_environment_override_takes_precedence(self):
+        registry = builder.load_artifact_source_registry(builder.REPO)
+        with patch.dict(os.environ, {"RNV_GTFS_URL": "https://override.test/rnv.zip"}, clear=True):
+            self.assertEqual(
+                builder.artifact_source_url(registry["rnv"]),
+                "https://override.test/rnv.zip",
+            )
+
     def test_http_and_checksum_and_planner_roundtrip(self):
         entry = self.receipt()
         first = self.verify(entry)

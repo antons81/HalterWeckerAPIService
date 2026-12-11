@@ -109,14 +109,25 @@ def cache_seed(source: Path, destination: Path) -> None:
 
 def require_online_configuration(args) -> None:
     artifact_sources = load_artifact_source_registry(REPO)
-    required = ("GTFS_URL", "SWEDEN_GTFS_URL", *(
-        row["urlEnvironment"] for row in artifact_sources.values()
-    ))
+    required = ("GTFS_URL", "SWEDEN_GTFS_URL")
     missing = [key for key in required if not os.environ.get(key)]
+    for row in artifact_sources.values():
+        try:
+            artifact_source_url(row)
+        except ValueError:
+            missing.append(row["urlEnvironment"])
     if missing:
         raise ValueError(f"online verification requires environment variables: {', '.join(missing)}")
     if not args.mvo_env or not args.mvo_env.is_file():
         raise ValueError("online verification requires a readable --mvo-env for Austrian feeds")
+
+
+def artifact_source_url(config: dict) -> str:
+    environment_name = config["urlEnvironment"]
+    value = os.environ.get(environment_name) or config.get("defaultURL")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{environment_name} is not configured")
+    return value.strip()
 
 
 def collect_online(args, workspace: Path) -> dict:
@@ -164,7 +175,7 @@ def collect_online(args, workspace: Path) -> dict:
         sys.argv = previous_argv
     artifact_registry = load_artifact_source_registry(REPO)
     custom = {
-        key: resolve_source(GTFSArtifactCache(cache), key, os.environ[config["urlEnvironment"]])
+        key: resolve_source(GTFSArtifactCache(cache), key, artifact_source_url(config))
         for key, config in artifact_registry.items()
         if config["artifactAdapter"] in {"rnv-network-overlay", "vbb-network-index"}
     }
