@@ -1,3 +1,4 @@
+import contextlib
 import csv
 import hashlib
 import io
@@ -23,6 +24,7 @@ from austrian_rollover import (
     validate_austrian_component,
 )
 from gtfs_source_cache import GTFSArtifactCache
+import download_austrian_gtfs as downloader
 from download_austrian_gtfs import download_calendar_valid_source, preserve_cached_sources
 from build_german_departure_index import connect, populate_active_services
 from normalized_provider_artifact import classify_semantic_change, combine_semantic_fingerprints, fingerprint_gtfs_archive
@@ -1021,6 +1023,80 @@ class AustrianRolloverTests(unittest.TestCase):
             self.assertTrue(component["calendarValidity"])
         self.assertEqual(receipt["serviceCalendarEvidence"]["requiredWindow"]["validFrom"], "2026-12-12")
         self.assertEqual(requested_years, [2025, 2026, 2027])
+
+    def test_expired_token_refreshes_only_the_failed_annual_component_and_logs_safely(self):
+        old = self.archive("2026-auth", "20261101", "20261212")
+        new = self.archive("2027-auth", "20261213", "20271231")
+        payload_by_year = {2026: old.read_bytes(), 2027: new.read_bytes()}
+        requests = []
+
+        def version(year, path):
+            return {
+                "year": str(year),
+                "dataSetVersion": {
+                    "id": f"version-{year}",
+                    "created": f"2026-12-0{year - 2020}T00:00:00Z",
+                    "file": {"originalName": f"mvo-{year}.zip", "size": path.stat().st_size},
+                },
+            }
+
+        dataset = {
+            "id": 55,
+            "activeVersions": [version(2026, old), version(2027, new)],
+        }
+        source = {"id": "fixture", "datasetId": 55}
+        cache = GTFSArtifactCache(self.root / "auth-refresh-cache")
+        output = self.root / "auth-refresh-published"
+        environment = {
+            "MVO_API_BASE": "https://mvo.example.test/api",
+            "MVO_TOKEN_URL": "https://auth.example.test/token",
+            "MVO_USERNAME": "fixture-user",
+            "MVO_PASSWORD": "fixture-password",
+        }
+
+        def response(request, **_kwargs):
+            year = int(request.full_url.split("/")[-2])
+            authorization = request.get_header("Authorization")
+            requests.append((year, authorization))
+            if year == 2025:
+                raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, io.BytesIO())
+            if year == 2027 and authorization == "Bearer expired-token":
+                raise urllib.error.HTTPError(request.full_url, 401, "expired", {}, io.BytesIO())
+            result = io.BytesIO(payload_by_year[year])
+            result.status = 200
+            result.headers = {
+                "Content-Disposition": f"attachment; filename=mvo-{year}.zip",
+            }
+            return result
+
+        logs = io.StringIO()
+        token_state = {"value": "expired-token"}
+        with mock.patch.object(urllib.request, "urlopen", side_effect=response), \
+                mock.patch.object(downloader, "token", return_value="fresh-token") as refresh, \
+                contextlib.redirect_stdout(logs):
+            receipt = download_calendar_valid_source(
+                source, dataset, "expired-token", output, environment, cache,
+                date(2026, 12, 12), date(2026, 12, 14), token_state,
+            )
+
+        self.assertEqual([item["componentID"] for item in receipt["componentSources"]], ["2026", "2027"])
+        self.assertEqual(requests, [
+            (2025, "Bearer expired-token"),
+            (2026, "Bearer expired-token"),
+            (2027, "Bearer expired-token"),
+            (2027, "Bearer fresh-token"),
+        ])
+        refresh.assert_called_once_with(environment)
+        self.assertEqual(token_state["value"], "fresh-token")
+        output_text = logs.getvalue()
+        self.assertIn("dataset_id=55 year=2027 version_id=version-2027", output_text)
+        self.assertIn("stage=download http_status=401", output_text)
+        self.assertIn("stage=authorization http_status=401 status=refresh-and-retry", output_text)
+        self.assertIn("archive_version=mvo-2027.zip stage=download http_status=200", output_text)
+        self.assertNotIn("expired-token", output_text)
+        self.assertNotIn("fresh-token", output_text)
+        self.assertNotIn("fixture-password", output_text)
+        self.assertNotIn("auth.example.test", output_text)
 
     def test_missing_next_year_archive_fails_before_publishing_calendar_aliases(self):
         old = self.archive("2026", "20261101", "20261212")

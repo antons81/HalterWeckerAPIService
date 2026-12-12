@@ -137,6 +137,46 @@ class GTFSCacheRootTests(unittest.TestCase):
 
 
 class GTFSArtifactCacheTests(unittest.TestCase):
+    def test_http_response_observer_reports_download_status_and_redacted_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.zip"
+            write_gtfs(source)
+            observed = []
+            response_headers = {
+                "Content-Disposition": "attachment; filename=provider-2027.zip",
+                "Content-Length": str(source.stat().st_size),
+            }
+            response = FakeResponse(source.read_bytes(), headers=response_headers)
+            observer = lambda stage, status, headers: observed.append((stage, status, headers))
+
+            with patch("gtfs_source_cache.urllib.request.urlopen", return_value=response):
+                result = GTFSArtifactCache(root / "cache").resolve(
+                    "provider-2027", "https://example.test/data-sets/44/2027/file",
+                    force_download=True, http_response_observer=observer,
+                )
+
+            self.assertEqual(result.status, "updated")
+            self.assertEqual(len(observed), 1)
+            self.assertEqual(observed[0][0:2], ("download", 200))
+            self.assertEqual(observed[0][2], response_headers["Content-Disposition"])
+
+    def test_http_response_observer_reports_unauthorized_download(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            observed = []
+            error = urllib.error.HTTPError(
+                "https://example.test/data-sets/44/2027/file", 401, "Unauthorized",
+                {"WWW-Authenticate": "Bearer"}, io.BytesIO(),
+            )
+            observer = lambda stage, status, headers: observed.append((stage, status, headers))
+            with patch("gtfs_source_cache.urllib.request.urlopen", side_effect=error):
+                with self.assertRaises(urllib.error.HTTPError):
+                    GTFSArtifactCache(Path(temp) / "cache").resolve(
+                        "provider-2027", "https://example.test/data-sets/44/2027/file",
+                        force_download=True, http_response_observer=observer,
+                    )
+            self.assertEqual(observed, [("download", 401, None)])
+
     def test_semantic_fingerprints_are_bound_to_cached_archive_and_reused(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

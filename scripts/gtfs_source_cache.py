@@ -741,6 +741,7 @@ class GTFSArtifactCache:
         force_download: bool = False,
         retry_attempts: int = 1,
         validator: Callable[[Path], None] | None = None,
+        http_response_observer: Callable[[str, int, str | None], None] | None = None,
     ) -> ArtifactResult:
         if not isinstance(retry_attempts, int) or not 1 <= retry_attempts <= 5:
             raise ValueError("retry_attempts must be an integer between 1 and 5")
@@ -752,6 +753,16 @@ class GTFSArtifactCache:
         )
         parsed = urlsplit(url)
         started = time.monotonic()
+
+        def observe_http_response(stage: str, response: object) -> None:
+            if http_response_observer is None:
+                return
+            status = getattr(response, "status", None)
+            if status is None:
+                status = getattr(response, "code", 200)
+            http_response_observer(
+                stage, int(status), _headers(response).get("content-disposition"),
+            )
 
         with lock_path.open("a+") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -888,12 +899,14 @@ class GTFSArtifactCache:
                 try:
                     metadata_request = urllib.request.Request(url, headers=request_headers, method="HEAD")
                     with urllib.request.urlopen(metadata_request, timeout=30) as response:
+                        observe_http_response("metadata", response)
                         metadata = _headers(response)
                     if valid_cache and (state or {}).get("url") == _state_url(url, state_url):
                         if _fingerprint_matches(state or {}, metadata):
                             state = self._mark_source_checked(state_path, state or {}, metadata)
                             return self._checked_result(source_id, artifact, "unchanged", "remote metadata", state)
                 except urllib.error.HTTPError as error:
+                    observe_http_response("metadata", error)
                     with error:
                         if error.code == 304 and valid_cache:
                             state = self._mark_source_checked(state_path, state or {}, _headers(error))
@@ -929,11 +942,14 @@ class GTFSArtifactCache:
                             try:
                                 response = urllib.request.urlopen(request, timeout=180)
                             except urllib.error.HTTPError as error:
+                                observe_http_response("download", error)
                                 if error.code != 304 or not valid_cache or force_download:
                                     raise
                                 response = error
                             with response:
                                 status = int(getattr(response, "status", 200))
+                                if not isinstance(response, urllib.error.HTTPError):
+                                    observe_http_response("download", response)
                                 if status in TRANSIENT_HTTP_STATUS_CODES:
                                     raise urllib.error.HTTPError(
                                         url,

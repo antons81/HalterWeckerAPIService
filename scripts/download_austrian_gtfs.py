@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+from email.message import Message
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import ssl
 import time
@@ -217,10 +219,115 @@ def version_metadata(source: dict[str, object], year: int, version: dict[str, ob
     }
 
 
+def _content_disposition_filename(headers: dict[str, str]) -> str | None:
+    value = headers.get("content-disposition")
+    if not value:
+        return None
+    message = Message()
+    message["Content-Disposition"] = value
+    filename = message.get_filename()
+    if not filename:
+        return None
+    name = Path(str(filename).replace("\\", "/")).name
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)[:128] or None
+
+
+def _log_mvo_component(
+    source: dict[str, object], metadata: dict[str, object], *, stage: str,
+    archive_version: str, http_status: int | None = None, status: str | None = None,
+    detail: str | None = None,
+) -> None:
+    archive_version = Path(str(archive_version).replace("\\", "/")).name
+    archive_version = re.sub(r"[^A-Za-z0-9._-]", "_", archive_version)[:128] or "unlisted"
+    version_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(metadata.get("versionId") or "unlisted"))[:64]
+    fields = [
+        f"provider=austria:{source['id']}",
+        f"dataset_id={source['datasetId']}",
+        f"year={metadata['year']}",
+        f"version_id={version_id}",
+        f"archive_version={archive_version}",
+        f"stage={stage}",
+        f"http_status={http_status if http_status is not None else 'none'}",
+    ]
+    if status:
+        fields.append(f"status={status}")
+    if detail:
+        fields.append(f"detail={detail}")
+    print("[MVO] " + " ".join(fields), flush=True)
+
+
+def _resolve_mvo_component(
+    source: dict[str, object], metadata: dict[str, object], url: str,
+    env: dict[str, str], cache: GTFSArtifactCache, *, token_value: str,
+    token_state: dict[str, str] | None, archive_version: str, force_download: bool,
+    seed_path: Path | None = None, seed_state: dict[str, object] | None = None,
+) -> ArtifactResult:
+    current_archive_version = archive_version
+
+    def observe_response(stage: str, http_status: int, content_disposition: str | None) -> None:
+        nonlocal current_archive_version
+        filename = _content_disposition_filename(
+            {"content-disposition": content_disposition} if content_disposition else {},
+        )
+        if filename:
+            current_archive_version = filename
+        _log_mvo_component(
+            source, metadata, stage=stage, archive_version=current_archive_version,
+            http_status=http_status,
+        )
+
+    for attempt in range(2 if token_state is not None else 1):
+        active_token = token_state["value"] if token_state is not None else token_value
+        _log_mvo_component(
+            source, metadata, stage="download-start", archive_version=current_archive_version,
+            status=f"attempt-{attempt + 1}",
+        )
+        try:
+            result = cache.resolve(
+                f"{source['id']}-{metadata['year']}", url,
+                headers={"Authorization": f"Bearer {active_token}", "Accept": "application/zip"},
+                source_version=metadata, allow_stale=True,
+                force_download=force_download,
+                seed_path=seed_path,
+                seed_state=seed_state,
+                minimum_size=int(metadata["size"]) if metadata.get("size") is not None else None,
+                validator=validate_austrian_component,
+                http_response_observer=observe_response,
+            )
+        except urllib.error.HTTPError as error:
+            if error.code == 401 and token_state is not None and attempt == 0:
+                _log_mvo_component(
+                    source, metadata, stage="authorization", archive_version=current_archive_version,
+                    http_status=401, status="refresh-and-retry",
+                )
+                token_state["value"] = token(env)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            _log_mvo_component(
+                source, metadata, stage="download", archive_version=current_archive_version,
+                status="FAIL", detail=mvo_error_reason(error),
+            )
+            raise
+        except (GTFSArchiveError, UnusableGTFS, zipfile.BadZipFile, ValueError) as error:
+            _log_mvo_component(
+                source, metadata, stage="validation", archive_version=current_archive_version,
+                status="FAIL", detail=type(error).__name__,
+            )
+            raise
+        _log_mvo_component(
+            source, metadata, stage="validation", archive_version=current_archive_version,
+            status="PASS",
+        )
+        return result
+    raise AssertionError("MVO annual component retry exhausted")
+
+
 def download_calendar_valid_source(
     source: dict[str, object], dataset: dict[str, object], token_value: str,
     target_dir: Path, env: dict[str, str], cache: GTFSArtifactCache,
     window_start: date | None = None, window_through: date | None = None,
+    token_state: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Resolve every annual feed component needed for the requested database window."""
     if window_start is None and window_through is None:
@@ -253,6 +360,8 @@ def download_calendar_valid_source(
     unavailable = None
     for year in years:
         metadata = version_metadata(source, year, versions.get(year, {}))
+        catalog_listed = year in versions
+        archive_version = str(metadata.get("originalName") or "unlisted") if catalog_listed else "unlisted"
         cache_id = f"{source['id']}-{year}"
         state = cache.state(cache_id)
         legacy_state = cache.state(str(source["id"]))
@@ -269,13 +378,14 @@ def download_calendar_valid_source(
         force_download = not metadata["created"] or previous != metadata
         url = f"{env['MVO_API_BASE'].rstrip('/')}/data-sets/{source['datasetId']}/{year}/file"
         try:
-            result = cache.resolve(
-                cache_id, url,
-                headers={"Authorization": f"Bearer {token_value}", "Accept": "application/zip"},
-                source_version=metadata, allow_stale=True, force_download=force_download,
-                seed_path=seed_path, seed_state=seed_state,
-                minimum_size=int(metadata["size"]) if metadata["size"] is not None else None,
-                validator=validate_austrian_component,
+            result = _resolve_mvo_component(
+                source, metadata, url, env, cache,
+                token_value=token_value,
+                token_state=token_state,
+                archive_version=archive_version,
+                force_download=force_download,
+                seed_path=seed_path,
+                seed_state=seed_state,
             )
         except (UnusableGTFS, GTFSArchiveError, zipfile.BadZipFile, ValueError):
             continue
@@ -412,14 +522,18 @@ def download_source(
     cache: GTFSArtifactCache,
     window_start: date | None = None,
     window_through: date | None = None,
+    token_state: dict[str, str] | None = None,
 ) -> dict[str, object]:
     dataset = next((item for item in catalog if int(item.get("id", -1)) == int(source["datasetId"])), None)
     if window_start is not None or window_through is not None:
         return download_calendar_valid_source(
             source, dataset or {}, token_value, target_dir, env, cache, window_start, window_through,
+            token_state,
         )
     if validation_enabled() or source["id"] == "vor":
-        return download_single_calendar_valid_source(source, dataset or {}, token_value, target_dir, env, cache)
+        return download_single_calendar_valid_source(
+            source, dataset or {}, token_value, target_dir, env, cache,
+        )
     if dataset is None:
         raise RuntimeError(f"MVO dataset {source['datasetId']} is absent from catalog")
     year, version = active_version(dataset)
@@ -641,7 +755,7 @@ def refresh_sources(
         catalog = catalog_payload.get("dataSets", catalog_payload) if isinstance(catalog_payload, dict) else catalog_payload
         if not isinstance(catalog, list):
             raise RuntimeError("MVO catalog has no dataset list")
-        access_token = token(env)
+        token_state = {"value": token(env)}
     except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
         if not mvo_source_unavailable(error):
             raise
@@ -658,17 +772,17 @@ def refresh_sources(
             try:
                 try:
                     result = download_source(
-                        source, datasets, access_token, target_dir, env, cache,
-                        window_start, window_through,
+                        source, datasets, token_state["value"], target_dir, env, cache,
+                        window_start, window_through, token_state,
                     )
                 except urllib.error.HTTPError as error:
-                    if error.code != 401:
+                    if error.code != 401 or window_start is not None or window_through is not None:
                         raise
                     print(f"[GTFSCache] source=austria:{source['id']} stage=authorization status=retry", flush=True)
-                    access_token = token(env)
+                    token_state["value"] = token(env)
                     result = download_source(
-                        source, datasets, access_token, target_dir, env, cache,
-                        window_start, window_through,
+                        source, datasets, token_state["value"], target_dir, env, cache,
+                        window_start, window_through, token_state,
                     )
             except (urllib.error.URLError, TimeoutError, ConnectionError, UnusableGTFS,
                     AustrianCalendarCoverageError) as error:
