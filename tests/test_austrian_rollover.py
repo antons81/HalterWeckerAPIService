@@ -1019,11 +1019,17 @@ class AustrianRolloverTests(unittest.TestCase):
             file.write_text(json.dumps(dict(sources=rows)))
         self.assertEqual(expired_annual_inputs(self.root, cache), {"annual:austria:vor-2020"})
         from scripts.published_artifact_retention import Retention, Processes
-        def preview():
+        def preview(processes=None):
             return Retention(self.root, cache / "external-departure-partitions",
-                             processes=Processes(), ttl_hours=0, retirement_mounts=lambda: (),
+                             processes=processes or Processes(), ttl_hours=12, retirement_mounts=lambda: (),
                              retired_providers=expired_annual_inputs(self.root, cache)).run(dry_run=True)
         self.assertEqual(preview()["entries"][0]["decision"], "DELETE")
+        opened = Processes(inodes={(archive.stat().st_dev, archive.stat().st_ino)})
+        self.assertEqual(preview(opened)["entries"][0]["reason"], "open-fd-or-mmap")
+        ordinary = Retention(self.root, cache / "external-departure-partitions",
+                             processes=Processes(), ttl_hours=12, retirement_mounts=lambda: (),
+                             retired_providers=frozenset({folder.name})).run(dry_run=True)
+        self.assertEqual(ordinary["entries"][0]["reason"], "retirement-unvalidated-or-too-new")
         self.assertTrue(archive.exists())
         link = self.root / "austria/alias.zip"
         link.symlink_to(archive)

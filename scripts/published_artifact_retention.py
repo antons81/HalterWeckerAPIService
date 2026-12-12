@@ -891,7 +891,10 @@ class Retention:
                     entry.reason = "retirement-filesystem-boundary"
                 elif any(item.links > local_links[item.key] for item in entry.files):
                     entry.reason = "retirement-external-hardlink"
-                elif not entry.complete or self.now - entry.published < self.ttl:
+                elif not entry.complete or (
+                    self.now - entry.published < self.ttl
+                    and not (entry.kind == "raw" and entry.provider.startswith("annual:"))
+                ):
                     entry.reason = "retirement-unvalidated-or-too-new"
                 else:
                     entry.reason = entry.candidate_reason = "retired-provider-unreferenced"
