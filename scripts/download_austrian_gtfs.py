@@ -24,7 +24,7 @@ from pathlib import Path
 
 from austrian_sources import DEFAULT_REGISTRY, load_austrian_sources
 from gtfs_early_validation import UnusableGTFS, make_validator, validation_enabled
-from gtfs_source_cache import DEFAULT_CACHE_ROOT, ArtifactResult, GTFSArchiveError, GTFSArtifactCache, validate_gtfs_archive
+from gtfs_source_cache import DEFAULT_CACHE_ROOT, OutsideRequestedWindow, ArtifactResult, GTFSArchiveError, GTFSArtifactCache, validate_gtfs_archive
 from artifact_provenance import artifact_provenance, immutable_file_path
 try:
     from .pipeline_observability import OperationMonitor
@@ -261,7 +261,17 @@ def _resolve_mvo_component(
     env: dict[str, str], cache: GTFSArtifactCache, *, token_value: str,
     token_state: dict[str, str] | None, archive_version: str, force_download: bool,
     seed_path: Path | None = None, seed_state: dict[str, object] | None = None,
+    requested_window: tuple[date, date] | None = None,
 ) -> ArtifactResult:
+    def admit(path: Path) -> bool:
+        if requested_window is None:
+            return True
+        start, end = requested_window
+        if component_overlaps_window(path, start, end):
+            return True
+        offset = max_stop_time_day_offset([path])
+        return component_overlaps_window(path, start - timedelta(days=offset), end)
+
     current_archive_version = archive_version
 
     def observe_response(stage: str, http_status: int, content_disposition: str | None) -> None:
@@ -293,6 +303,7 @@ def _resolve_mvo_component(
                 minimum_size=int(metadata["size"]) if metadata.get("size") is not None else None,
                 validator=validate_austrian_component,
                 http_response_observer=observe_response,
+                admit_download=admit,
             )
         except urllib.error.HTTPError as error:
             if error.code == 401 and token_state is not None and attempt == 0:
@@ -383,10 +394,15 @@ def download_calendar_valid_source(
                 token_value=token_value,
                 token_state=token_state,
                 archive_version=archive_version,
+                requested_window=(window_start, window_through),
                 force_download=force_download,
                 seed_path=seed_path,
                 seed_state=seed_state,
             )
+        except OutsideRequestedWindow:
+            _log_mvo_component(source, metadata, stage="calendar", archive_version=archive_version,
+                               status="outside-window")
+            continue
         except (UnusableGTFS, GTFSArchiveError, zipfile.BadZipFile, ValueError):
             continue
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:

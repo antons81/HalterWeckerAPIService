@@ -1366,6 +1366,12 @@ cleanup_published_artifacts() {
         --cache-root "$GTFS_CACHE_ROOT/external-departure-partitions"
         --cache-ttl-hours "$PARTITION_MAX_AGE_HOURS"
     )
+    if (( ${#LOCK_FDS[@]} == 3 )) && [[ -d "$GTFS_CACHE_ROOT" && -z "${HALTEWECKER_CLEANUP_RETIRED_PROVIDERS:-}" ]]; then
+        command+=(--expired-schedules --docker-bin "$DOCKER_BIN")
+        for index in "${LOCK_FDS[@]}"; do
+            command+=(--pipeline-lock-fd "$index")
+        done
+    fi
     if [[ -n "${HALTEWECKER_CLEANUP_RETIRED_PROVIDERS:-}" ]]; then
         local -a retired_providers=()
         local scoped_environment
@@ -1734,6 +1740,55 @@ finally:
 }
 
 cleanup_pipeline_rollback_containers
+
+cleanup_archived_journals() {
+    local machine_id directory before after
+    [[ "$DATA" == /srv/haltewecker/data && ${#LOCK_FDS[@]} -eq 3 ]] || return 0
+    if ! read -r machine_id < /etc/machine-id || [[ ! "$machine_id" =~ ^[0-9a-f]{32}$ ]]; then
+        echo "[CleanupJournal] SKIP invalid-machine-id"
+        return 0
+    fi
+    directory="/var/log/journal/$machine_id"
+    if [[ ! -d "$directory" || "$(readlink -f -- "$directory")" != "$directory" ]]; then
+        echo "[CleanupJournal] SKIP persistent-journal-unavailable"
+        return 0
+    fi
+    if [[ "$DRY_RUN" == "1" ]]; then
+        python3 -B - "$directory" <<'PYJOURNAL'
+import os
+import stat
+import sys
+import time
+
+cutoff = time.time() - 72 * 3600
+count = allocated = 0
+with os.scandir(sys.argv[1]) as entries:
+    for entry in entries:
+        if "@" not in entry.name or not entry.name.endswith((".journal", ".journal~")):
+            continue
+        info = entry.stat(follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_mtime < cutoff:
+            count += 1
+            allocated += info.st_blocks * 512
+print(f"[CleanupJournal] dry-run retention=72h archived_files={count} "
+      f"estimated_allocated_bytes={allocated} basis=mtime")
+PYJOURNAL
+        return
+    fi
+    if [[ "$EUID" != 0 || ! -x /usr/bin/journalctl ]]; then
+        echo "[CleanupJournal] SKIP root-or-journalctl-unavailable"
+        return 0
+    fi
+    before="$(available_bytes)"
+    if ! /usr/bin/journalctl --directory="$directory" --vacuum-time=3d; then
+        echo "[CleanupJournal] WARN journal-vacuum-failed" >&2
+        return 0
+    fi
+    after="$(available_bytes)"
+    echo "[CleanupJournal] retention=72h data_filesystem_delta_bytes=$((after - before)) includes_concurrent_io=true"
+}
+
+cleanup_archived_journals
 
 echo "Cleanup reported reclaimable estimate (legacy mixed counters; not inode-union total): $(format_size "$RECLAIMABLE_BYTES") ($RECLAIMABLE_BYTES bytes)"
 

@@ -969,6 +969,78 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertEqual(list(self.root.glob(".austrian-window-*")), [])
 
+    def test_annual_cache_admission_respects_midnight_and_expiry(self):
+        cache = GTFSArtifactCache(self.root / "cache")
+        for year, end, keep in [(2024, "20241201", False), (2025, "20261212", True)]:
+            payload = self.archive(str(year), f"{year}0101", end, departure="25:30:00")
+            response = io.BytesIO(payload.read_bytes())
+            response.headers = {}
+            response.status = 200
+            with mock.patch.object(urllib.request, "urlopen", return_value=response):
+                with contextlib.nullcontext() if keep else self.assertRaises(downloader.OutsideRequestedWindow):
+                    downloader._resolve_mvo_component(
+                        {"id": "fixture", "datasetId": 55}, {"year": year},
+                        "https://example.test/file", {}, cache, token_value="mock",
+                        token_state=None, archive_version="fixture.zip", force_download=True,
+                        requested_window=(date(2026, 12, 13), date(2026, 12, 14)),
+                    )
+            folder = cache.root / f"fixture-{year}"
+            self.assertEqual((folder / "current.zip").exists(), keep)
+            self.assertFalse(list(folder.glob(".download-*")))
+
+    def test_automatic_schedule_year_boundary(self):
+        from scripts.published_artifact_retention import expired_schedule
+        normal = self.archive("normal", "20250101", "20251231", departure="23:30:00")
+        overnight = self.archive("overnight", "20250101", "20251231", departure="25:10:00")
+        self.assertFalse(expired_schedule(normal, date(2025, 1, 1)))
+        self.assertTrue(expired_schedule(normal, date(2026, 1, 1)))
+        self.assertFalse(expired_schedule(overnight, date(2026, 1, 1)))
+        self.assertTrue(expired_schedule(overnight, date(2027, 1, 1)))
+
+    def test_expired_input_requires_release_and_alias_clearance(self):
+        import json
+        from scripts.published_artifact_retention import expired_annual_inputs
+        cache = self.root / "cache/gtfs"
+        folder = cache / "austria/vor-2020"
+        folder.mkdir(parents=True)
+        (folder / ".lock").touch()
+        archive = folder / "current.zip"
+        archive.write_bytes(self.archive("expired", "20200101", "20201212").read_bytes())
+        state = dict(sourceID=folder.name, artifact="current.zip", size=archive.stat().st_size,
+                     sourceVersion=dict(year=2020, datasetId=52),
+                     validated=True, sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+        (folder / "state.json").write_text(json.dumps(state))
+        release = self.root / "releases/active"
+        release.mkdir(parents=True)
+        (self.root / "current-release").symlink_to(release)
+        (self.root / "austria").mkdir()
+        rows = [dict(source=item["id"], datasetId=item["datasetId"], year=2026) for item in downloader.load_austrian_sources()]
+        for file in (self.root / "austria/artifacts.json", release / "austrian-artifacts.json"):
+            file.write_text(json.dumps(dict(sources=rows)))
+        self.assertEqual(expired_annual_inputs(self.root, cache), {"annual:austria:vor-2020"})
+        from scripts.published_artifact_retention import Retention, Processes
+        def preview():
+            return Retention(self.root, cache / "external-departure-partitions",
+                             processes=Processes(), ttl_hours=0, retirement_mounts=lambda: (),
+                             retired_providers=expired_annual_inputs(self.root, cache)).run(dry_run=True)
+        self.assertEqual(preview()["entries"][0]["decision"], "DELETE")
+        self.assertTrue(archive.exists())
+        link = self.root / "austria/alias.zip"
+        link.symlink_to(archive)
+        self.assertFalse(expired_annual_inputs(self.root, cache))
+        link.unlink()
+        rows[0]["sha256"] = state["sha256"]
+        file.write_text(json.dumps(dict(sources=rows)))
+        self.assertFalse(expired_annual_inputs(self.root, cache))
+        rows[0].pop("sha256")
+        file.write_text(json.dumps(dict(sources=rows)))
+        (cache / "austria").rename(cache / "other")
+        (self.root / "austria").rename(self.root / "other")
+        file = file.rename(release / "other-artifacts.json")
+        self.assertEqual(expired_annual_inputs(self.root, cache), {"annual:other:vor-2020"})
+        file.write_text("invalid")
+        self.assertFalse(expired_annual_inputs(self.root, cache))
+
     def test_downloader_publishes_year_components_with_independent_provenance(self):
         old = self.archive("2026", "20261101", "20261212", departure="25:30:00")
         new = self.archive("2027", "20261213", "20271231", departure="25:30:00")

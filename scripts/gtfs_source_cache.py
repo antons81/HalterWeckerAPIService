@@ -236,6 +236,10 @@ def validate_gtfs_archive(
     return digest, path.stat().st_size
 
 
+class OutsideRequestedWindow(Exception):
+    """A valid download excluded by the caller before cache publication."""
+
+
 class GTFSArtifactCache:
     def __init__(self, root: Path | str = DEFAULT_CACHE_ROOT) -> None:
         self.root = Path(root)
@@ -741,6 +745,7 @@ class GTFSArtifactCache:
         force_download: bool = False,
         retry_attempts: int = 1,
         validator: Callable[[Path], None] | None = None,
+        admit_download: Callable[[Path], bool] | None = None,
         http_response_observer: Callable[[str, int, str | None], None] | None = None,
     ) -> ArtifactResult:
         if not isinstance(retry_attempts, int) or not 1 <= retry_attempts <= 5:
@@ -980,6 +985,8 @@ class GTFSArtifactCache:
                         digest, size = validate_gtfs_archive(candidate, validator=check_input)
                         if minimum_size is not None and size < max(1024, minimum_size // 2):
                             raise ValueError(f"GTFS artifact is smaller than expected for {source_id}")
+                        if admit_download is not None and not admit_download(candidate):
+                            raise OutsideRequestedWindow(source_id)
                         if valid_cache and digest == state.get("sha256") and size == int(state.get("size", -1)):
                             state = self._mark_source_checked(
                                 state_path,
@@ -1010,6 +1017,8 @@ class GTFSArtifactCache:
                             state_path,
                         )
                         return self._checked_result(source_id, artifact, "updated", "downloaded", new_state, http_status=status)
+                    except OutsideRequestedWindow:
+                        raise
                     except Exception as error:
                         last_error = error
                         if not _is_transient_error(error) or attempt == retry_attempts:

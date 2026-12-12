@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import csv
+import io
 import fcntl
+import hashlib
+import zipfile
 import json
 import math
 import os
@@ -20,11 +24,184 @@ import stat
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 Inode = tuple[int, int]
+
+
+def expired_schedule(path: Path, cutoff: date) -> bool:
+    """Prove that even the latest service plus overnight offsets predates January 1."""
+    with zipfile.ZipFile(path) as archive:
+        members = {}
+        for name in archive.namelist():
+            if name.endswith("/"):
+                continue
+            key = Path(name).name.lower()
+            if key in members:
+                return False
+            members[key] = name
+
+        def rows(table):
+            with archive.open(members[table]) as stream, io.TextIOWrapper(
+                stream, encoding="utf-8-sig", newline=""
+            ) as text:
+                reader = csv.reader(text, strict=True)
+                header = next(reader, [])
+                if not header or len(set(header)) != len(header):
+                    raise ValueError("invalid GTFS header")
+                for row in reader:
+                    if not row:
+                        continue
+                    if len(row) != len(header):
+                        raise ValueError("invalid GTFS row")
+                    yield dict(zip(header, row))
+
+        latest = None
+        for table, field in (("calendar.txt", "end_date"), ("calendar_dates.txt", "date"),
+                             ("feed_info.txt", "feed_end_date")):
+            if table not in members:
+                continue
+            for row in rows(table):
+                if table == "feed_info.txt" and not row.get(field):
+                    continue
+                value = row[field].strip()
+                if not re.fullmatch(r"[0-9]{8}", value):
+                    return False
+                day = date.fromisoformat(value[:4] + "-" + value[4:6] + "-" + value[6:])
+                if day >= cutoff:
+                    return False
+                if latest is not None or table != "feed_info.txt":
+                    latest = max(latest or day, day)
+        if latest is None or "frequencies.txt" in members or "stop_times.txt" not in members:
+            return False
+        limit = (cutoff - latest).days * 24
+        found = False
+        with archive.open(members["stop_times.txt"]) as stream, io.TextIOWrapper(
+            stream, encoding="utf-8-sig", newline=""
+        ) as text:
+            reader = csv.reader(text, strict=True)
+            header = next(reader, [])
+            if len(set(header)) != len(header):
+                return False
+            columns = [header.index(field) for field in ("arrival_time", "departure_time")]
+            for row in reader:
+                if not row:
+                    continue
+                if len(row) != len(header):
+                    return False
+                for index in columns:
+                    value = row[index].strip()
+                    if not value:
+                        continue
+                    hour, minute, second = value.split(":")
+                    if not (hour.isdecimal() and minute.isdecimal() and second.isdecimal()
+                            and int(hour) < limit and int(minute) < 60 and int(second) < 60):
+                        return False
+                    found = True
+        return found
+
+
+def schedule_inventory(cache: Path, cutoff: date) -> dict[Path, str]:
+    inventory = {}
+    for archive in sorted(cache.rglob("current.zip")):
+        path = archive.parent
+        try:
+            if archive.resolve(strict=True) != archive or not archive.is_file():
+                raise ValueError("unsafe archive")
+            state = read_object(path / "state.json")
+            if (state["validated"] is not True or archive.stat().st_size != state["size"]
+                    or not re.fullmatch(r"[a-f0-9]{64}", state["sha256"])):
+                raise ValueError("unverified cache")
+            inventory[path] = "protected"
+            if expired_schedule(archive, cutoff):
+                with archive.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != state["sha256"]:
+                        raise ValueError("checksum mismatch")
+                inventory[path] = "expired"
+        except (OSError, KeyError, ValueError, TypeError, csv.Error, RuntimeError, zipfile.BadZipFile):
+            inventory[path] = "unverified"
+    return inventory
+
+def expired_annual_inputs(data: Path, cache: Path, *, inventory=None) -> frozenset[str]:
+    """Retire only superseded annual components with complete release evidence."""
+    data, cache = data.resolve(), cache.resolve()
+    cutoff = date(datetime.now(ZoneInfo("Europe/Berlin")).year, 1, 1)
+    if inventory is None:
+        inventory = schedule_inventory(cache, cutoff)
+    result = set()
+    try:
+        active = (data / "current-release").resolve(strict=True)
+        releases = data / "releases"
+        if active.parent != releases or cache != data / "cache/gtfs":
+            return frozenset()
+        roots = {active}
+        for pointer in ("rollback", "pilot-current"):
+            link = data / pointer
+            if link.exists() or link.is_symlink():
+                roots.add(link.resolve(strict=True))
+        for release in releases.iterdir():
+            if release.name == "incremental" and release.is_dir() and not any(release.iterdir()):
+                continue
+            if not release.is_dir() or release.is_symlink():
+                return frozenset()
+            roots.add(release)
+        references = []
+        for root in roots:
+            for manifest in root.glob("*.json"):
+                references.append(json.dumps(json.loads(manifest.read_text())))
+        for path, status in inventory.items():
+            if status != "expired":
+                continue
+            # A standalone provider's current.zip is its last fallback.
+            state = read_object(path / "state.json")
+            version = state.get("sourceVersion")
+            if not isinstance(version, dict) or not version.get("datasetId"):
+                continue
+            year = int(version["year"])
+            suffix = f"-{year}"
+            if year >= cutoff.year or not path.name.endswith(suffix):
+                continue
+            source = path.name.removesuffix(suffix)
+            if path.parent.parent != cache or not re.fullmatch(r"[a-z0-9_-]+", path.parent.name):
+                continue
+            family = path.parent.name
+            if not re.fullmatch(r"[a-z0-9_-]+", source) or state["sourceID"] != path.name:
+                continue
+            if {item.name for item in path.iterdir()} != {".lock", "state.json", "current.zip"}:
+                continue
+            if (path / "current.zip").stat().st_nlink != 1 or path.resolve() != path:
+                continue
+            manifest_name = "austrian" if family == "austria" else family
+            manifests = [data / family / "artifacts.json",
+                         *(root / f"{manifest_name}-artifacts.json" for root in roots)]
+            protected = False
+            for manifest in manifests:
+                rows = read_object(manifest)["sources"]
+                matching = [row for row in rows if row["source"] == source]
+                if len(matching) != 1 or int(matching[0]["year"]) <= year:
+                    protected = True
+                    break
+                row = matching[0]
+                if row.get("datasetId") != version["datasetId"]:
+                    protected = True
+                    break
+                if any(int(part["year"]) == year for part in row.get("componentSources", [])):
+                    protected = True
+                    break
+                if path.name in json.dumps(rows) or state["sha256"] in json.dumps(rows):
+                    protected = True
+                    break
+            if protected or any(path.name in ref or state["sha256"] in ref for ref in references):
+                continue
+            if any(link.is_symlink() and link.resolve().is_relative_to(path)
+                   for link in (data / family).iterdir()):
+                continue
+            result.add(f"annual:{family}:{path.name}")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, OverflowError):
+        return frozenset()
+    return frozenset(result)
 
 
 def retirement_configuration(repository: Path, requested: frozenset[str]) -> frozenset[str]:
@@ -656,8 +833,15 @@ class Retention:
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
                 self.retirement_scan_error = True
             for provider in sorted(self.retired_providers):
-                for root in (self.raw_cache, self.raw_cache / "austria"):
-                    path = root / provider
+                annual = provider.startswith("annual:")
+                if annual:
+                    _, family, name = provider.split(":")
+                    roots = (self.raw_cache / family,)
+                else:
+                    name = provider
+                    roots = (self.raw_cache, self.raw_cache / "austria")
+                for root in roots:
+                    path = root / name
                     if path.is_dir() and not path.is_symlink():
                         if not (path / ".lock").is_file() or (path / ".lock").is_symlink():
                             self.locked_entries.add(path)
@@ -1065,6 +1249,7 @@ def main() -> None:
                         help="Additional candidate tree included in inode-union accounting")
     parser.add_argument("--filesystem-prefix", default="", help="Read-only host filesystem mount prefix")
     parser.add_argument("--cache-ttl-hours", type=float, default=12)
+    parser.add_argument("--expired-schedules", action="store_true")
     parser.add_argument("--retired-provider", action="append", default=[])
     parser.add_argument("--docker-bin", default="docker")
     parser.add_argument("--pipeline-lock-fd", type=int, action="append", default=[])
@@ -1080,7 +1265,7 @@ def main() -> None:
     requested = frozenset(args.retired_provider)
     if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", source) for source in requested):
         parser.error("invalid retired provider ID")
-    if requested and args.apply:
+    if (requested or args.expired_schedules) and args.apply:
         try:
             locks = [os.fstat(fd) for fd in args.pipeline_lock_fd]
             if len(locks) != 3 or len({(lock.st_dev, lock.st_ino) for lock in locks
@@ -1093,9 +1278,22 @@ def main() -> None:
     repository = Path(__file__).resolve().parents[1]
 
     def recheck_retirement(providers: frozenset[str]) -> frozenset[str]:
-        return retirement_configuration(repository, providers)
+        ordinary = providers & requested
+        confirmed = retirement_configuration(repository, ordinary) if ordinary else frozenset()
+        if args.expired_schedules:
+            confirmed |= providers & expired_annual_inputs(args.data_root.resolve(), cache.parent.resolve())
+        return confirmed
 
     retired = recheck_retirement(requested) if requested else requested
+    inventory = {}
+    if args.expired_schedules:
+        cutoff = date(datetime.now(ZoneInfo("Europe/Berlin")).year, 1, 1)
+        inventory = schedule_inventory(cache.parent.resolve(), cutoff)
+        retired |= expired_annual_inputs(args.data_root, cache.parent, inventory=inventory)
+        print("[ScheduleRetention] " + json.dumps(dict(
+            cutoff=cutoff.isoformat(), counts=dict(collections.Counter(inventory.values())),
+            expired=[str(path) for path, status in inventory.items() if status == "expired"],
+        )))
     for provider in sorted(requested - retired):
         print(f"[ArtifactRetention] retirement-blocked provider={provider} reason=source-still-configured")
     report = Retention(args.data_root, cache, proc_root=args.proc_root,
@@ -1104,7 +1302,21 @@ def main() -> None:
         retirement_mounts=lambda: docker_mounts(args.docker_bin, args.data_root.resolve() / "releases"),
         recheck_retirement=recheck_retirement).run(dry_run=args.dry_run,
             physical_roots=tuple(args.physical_root))
+    raw_status = {}
+    for path, status in inventory.items():
+        try:
+            if status != "unverified":
+                raw_status[read_object(path / "state.json")["sha256"]] = status
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
     for entry in report["entries"]:
+        if inventory and entry["kind"] in {"normalized", "transformed"}:
+            try:
+                metadata = read_object(Path(entry["path"]) / "manifest.json")
+                digest = metadata.get("rawArtifactSHA256") or metadata.get("rawGTFSsha256")
+                entry["schedule"] = raw_status.get(digest, "unverified")
+            except (OSError, ValueError, TypeError):
+                entry["schedule"] = "unverified"
         print("[ArtifactRetention] " + json.dumps(entry, separators=(",", ":")))
     summary = report["summary"] | {"dry_run": args.dry_run}
     if "applied" in report:
