@@ -222,6 +222,41 @@ def max_stop_time_day_offset(paths: Iterable[Path]) -> int:
     return maximum
 
 
+def select_effective_austrian_components(
+    paths: Iterable[Path], window_start: date, window_through: date,
+) -> tuple[list[Path], int]:
+    """Keep only components that supply effective calendar coverage for the window."""
+    components = [Path(path) for path in paths]
+    if not components or window_through < window_start:
+        raise ValueError("Austrian component window or component set is invalid")
+
+    component_offsets = [max_stop_time_day_offset([component]) for component in components]
+    maximum_offset = max(component_offsets)
+    while True:
+        service_start = window_start - timedelta(days=maximum_offset)
+        evidence = calendar_window_evidence(components, service_start, window_through)
+        selected_by_component = evidence["activeServicesByComponent"]
+        selected_indices = {
+            int(index)
+            for index, selected_dates in selected_by_component.items()
+            if selected_dates
+        }
+        if not selected_indices:
+            raise AustrianCalendarCoverageError(
+                "Austrian calendar window has no component supplying its dates"
+            )
+
+        selected = [component for index, component in enumerate(components) if index in selected_indices]
+        selected_offsets = [offset for index, offset in enumerate(component_offsets) if index in selected_indices]
+        selected_offset = max(selected_offsets)
+        if len(selected) == len(components) and selected_offset == maximum_offset:
+            return selected, maximum_offset
+
+        components = selected
+        component_offsets = selected_offsets
+        maximum_offset = selected_offset
+
+
 def component_overlaps_window(path: Path, start: date, end: date) -> bool:
     if end < start:
         raise ValueError("Austrian calendar window ends before it begins")

@@ -187,6 +187,23 @@ class AustrianArtifactSelectionTests(unittest.TestCase):
                                               "--austrian-artifacts", str(self.manifest)])
         self.assertEqual(args.austrian_artifacts, str(self.manifest))
 
+    def test_stop_builder_component_years_follow_validated_manifest_components(self):
+        first = self.archive(2026)
+        second = self.archive(2027)
+        components = [
+            {**self.entry(first, 2026), "componentID": "2026"},
+            {**self.entry(second, 2027), "componentID": "2027"},
+        ]
+        self.publish({
+            **components[-1], "componentSources": components, "componentSchemaVersion": 1,
+        })
+
+        inputs = {"kaernten": [first, second]}
+
+        self.assertEqual(builder._austrian_component_years(inputs, self.manifest), {"kaernten": [2026, 2027]})
+        with self.assertRaisesRegex(ValueError, "count does not match"):
+            builder._austrian_component_years({"kaernten": [first]}, self.manifest)
+
     def test_downloader_publishes_atomic_standalone_and_release_manifests(self):
         path = self.archive(2027)
         entry = self.entry(path, 2027)

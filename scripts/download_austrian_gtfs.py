@@ -33,12 +33,14 @@ except ImportError:
 try:
     from .austrian_rollover import (
         AustrianCalendarCoverageError, calendar_window_evidence, component_calendar_validity, component_overlaps_window,
-        max_stop_time_day_offset, validate_austrian_component,
+        max_stop_time_day_offset, select_effective_austrian_components,
+        validate_austrian_component,
     )
 except ImportError:
     from austrian_rollover import (
         AustrianCalendarCoverageError, calendar_window_evidence, component_calendar_validity, component_overlaps_window,
-        max_stop_time_day_offset, validate_austrian_component,
+        max_stop_time_day_offset, select_effective_austrian_components,
+        validate_austrian_component,
     )
 from prepare_gtfs_artifacts import gtfs_calendar_horizon, source_calendar_local_date
 
@@ -422,18 +424,31 @@ def download_calendar_valid_source(
             raise unavailable
         raise UnusableGTFS(f"No usable MVO annual component overlaps {window_start}..{window_through} for {source['id']}")
     components.sort(key=lambda item: item[1])
+    all_components = list(components)
     # Include a preceding annual archive when a selected timetable has a trip
     # whose service date falls before the first published departure date.
-    maximum_offset = max_stop_time_day_offset(item[0].path for item in components)
-    service_window_start = window_start - timedelta(days=maximum_offset)
-    components = [
-        item for item in components
-        if component_overlaps_window(item[0].path, service_window_start, window_through)
-    ]
-    if not components:
-        raise UnusableGTFS(
-            f"No usable MVO annual component overlaps {service_window_start}..{window_through} for {source['id']}"
+    try:
+        selected_paths, maximum_offset = select_effective_austrian_components(
+            [item[0].path for item in components], window_start, window_through,
         )
+    except AustrianCalendarCoverageError as error:
+        raise UnusableGTFS(
+            f"No usable MVO annual component overlaps {window_start}..{window_through} "
+            f"for {source['id']}: {error}"
+        ) from error
+    selected_path_set = {path.resolve() for path in selected_paths}
+    components = [
+        item for item in components if item[0].path.resolve() in selected_path_set
+    ]
+    service_window_start = window_start - timedelta(days=maximum_offset)
+    selected_years = {item[1] for item in components}
+    for _result, year, _version, _source_url in all_components:
+        if year not in selected_years:
+            print(
+                f"[AustrianRollover] source={source['id']} stage=component-selection "
+                f"year={year} status=SUPERSEDED reason=no-effective-calendar-days-in-window",
+                flush=True,
+            )
     paths = [item[0].path for item in components]
     evidence = calendar_window_evidence(paths, window_start, window_through)
     service_evidence = calendar_window_evidence(paths, service_window_start, window_through)
@@ -662,24 +677,34 @@ def preserve_cached_sources(
                     digest, size = validate_gtfs_archive(path, validator=validate_austrian_component)
                     if digest != state.get("sha256") or size != state.get("size"):
                         raise ValueError("cached archive SHA-256 or size mismatch")
-                    component_offset = max_stop_time_day_offset([path])
-                    if not component_overlaps_window(
-                        path, window_start - timedelta(days=component_offset), window_through,
-                    ):
-                        continue
                     result = ArtifactResult(cache_id, path, "preserved-stale", reason, state)
-                    component_entries.append((result, year, source_version, component_offset))
+                    component_entries.append((result, year, source_version, 0))
                 except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile) as error:
                     errors.append(f"{source_id}: {error}")
             if not component_entries:
                 errors.append(f"{source_id}: no valid annual cache covers the requested window")
                 continue
             component_entries.sort(key=lambda item: int(item[1]))
-            paths = [item[0].path for item in component_entries]
+            available_component_entries = list(component_entries)
             try:
-                calendar = calendar_window_evidence(paths, window_start, window_through)
-                max_offset = max_stop_time_day_offset(paths)
+                selected_paths, max_offset = select_effective_austrian_components(
+                    [item[0].path for item in component_entries], window_start, window_through,
+                )
+                selected_path_set = {path.resolve() for path in selected_paths}
+                component_entries = [
+                    item for item in component_entries if item[0].path.resolve() in selected_path_set
+                ]
+                selected_years = {int(item[1]) for item in component_entries}
+                for _result, year, _version, _offset in available_component_entries:
+                    if int(year) not in selected_years:
+                        print(
+                            f"[AustrianRollover] source={source_id} stage=component-selection "
+                            f"year={year} status=SUPERSEDED reason=no-effective-calendar-days-in-window",
+                            flush=True,
+                        )
                 service_start = window_start - timedelta(days=max_offset)
+                paths = [item[0].path for item in component_entries]
+                calendar = calendar_window_evidence(paths, window_start, window_through)
                 service_calendar = calendar_window_evidence(paths, service_start, window_through)
             except ValueError as error:
                 errors.append(f"{source_id}: {error}")

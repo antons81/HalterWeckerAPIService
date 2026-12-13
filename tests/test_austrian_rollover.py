@@ -21,6 +21,7 @@ from austrian_rollover import (
     build_window_scoped_archive,
     calendar_window_evidence,
     max_stop_time_day_offset,
+    select_effective_austrian_components,
     validate_austrian_component,
 )
 from gtfs_source_cache import GTFSArtifactCache
@@ -139,6 +140,44 @@ class AustrianRolloverTests(unittest.TestCase):
 
         with self.assertRaisesRegex(AustrianCalendarCoverageError, "2026-12-13"):
             calendar_window_evidence([old, new], date(2026, 12, 12), date(2026, 12, 14))
+
+    def test_effective_component_selection_excludes_superseded_linz_2025(self):
+        superseded = self.archive("linz-2025", "20250101", "20261231", service_id="old")
+        previous = self.archive("linz-2026", "20260101", "20261212", service_id="previous")
+        current = self.archive("linz-2027", "20261213", "20271231", service_id="current")
+
+        selected, offset = select_effective_austrian_components(
+            [superseded, previous, current], date(2026, 12, 12), date(2026, 12, 27),
+        )
+
+        self.assertEqual(selected, [previous, current])
+        self.assertEqual(offset, 0)
+
+    def test_effective_component_selection_keeps_prior_year_for_overnight_service_date(self):
+        previous = self.archive(
+            "previous-overnight", "20260101", "20261212", service_id="previous",
+            departure="25:30:00",
+        )
+        current = self.archive("current-overnight", "20261213", "20271231", service_id="current")
+
+        selected, offset = select_effective_austrian_components(
+            [previous, current], date(2026, 12, 13), date(2026, 12, 27),
+        )
+
+        self.assertEqual(selected, [previous, current])
+        self.assertEqual(offset, 1)
+
+    def test_effective_component_selection_keeps_calendar_coverage_with_no_active_departures(self):
+        no_service = self.archive(
+            "covered-no-service", "20261212", "20261212", service_id="inactive",
+            weekdays="0,0,0,0,0,0,0",
+        )
+
+        selected, _offset = select_effective_austrian_components(
+            [no_service], date(2026, 12, 12), date(2026, 12, 12),
+        )
+
+        self.assertEqual(selected, [no_service])
 
     def test_later_component_wins_overlapping_calendar_days_without_duplicate_trips(self):
         old = self.archive(
@@ -1048,9 +1087,12 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertFalse(expired_annual_inputs(self.root, cache))
 
     def test_downloader_publishes_year_components_with_independent_provenance(self):
+        superseded = self.archive("2025", "20250101", "20261231", departure="25:30:00")
         old = self.archive("2026", "20261101", "20261212", departure="25:30:00")
         new = self.archive("2027", "20261213", "20271231", departure="25:30:00")
-        payload_by_year = {2026: old.read_bytes(), 2027: new.read_bytes()}
+        payload_by_year = {
+            2025: superseded.read_bytes(), 2026: old.read_bytes(), 2027: new.read_bytes(),
+        }
         requested_years = []
 
         def response(request, **_kwargs):
@@ -1076,6 +1118,7 @@ class AustrianRolloverTests(unittest.TestCase):
         dataset = {
             "id": "55",
             "activeVersions": [
+                version(2025, "version-2025", superseded.stat().st_size),
                 version(2026, "version-2026", old.stat().st_size),
                 version(2027, "version-2027", new.stat().st_size),
             ],
@@ -1101,6 +1144,7 @@ class AustrianRolloverTests(unittest.TestCase):
             self.assertTrue(component["calendarValidity"])
         self.assertEqual(receipt["serviceCalendarEvidence"]["requiredWindow"]["validFrom"], "2026-12-12")
         self.assertEqual(requested_years, [2025, 2026, 2027])
+        self.assertTrue(cache.state("fixture-2025")["validated"])
 
     def test_expired_token_refreshes_only_the_failed_annual_component_and_logs_safely(self):
         old = self.archive("2026-auth", "20261101", "20261212")
@@ -1211,11 +1255,12 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertFalse(output.exists())
 
     def test_preserved_stale_uses_only_yearly_cache_that_proves_requested_window(self):
+        superseded = self.archive("2025", "20250101", "20261231")
         old = self.archive("2026", "20261101", "20261212", departure="25:30:00")
         new = self.archive("2027", "20261213", "20271231")
         cache = GTFSArtifactCache(self.root / "cache")
         source = {"id": "fixture", "datasetId": 44}
-        for year, path in ((2026, old), (2027, new)):
+        for year, path in ((2025, superseded), (2026, old), (2027, new)):
             cache.resolve(
                 f"fixture-{year}", str(path),
                 source_version={"datasetId": 44, "year": year, "originalName": f"fixture-{year}.zip"},
@@ -1232,6 +1277,7 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertEqual(entry["status"], "preserved-stale")
         self.assertEqual([item["componentID"] for item in entry["componentSources"]], ["2026", "2027"])
         self.assertEqual(entry["calendarEvidence"]["coverageStatus"], "confirmed-full")
+        self.assertTrue(cache.state("fixture-2025")["validated"])
         old_cache = GTFSArtifactCache(self.root / "old-cache")
         old_cache.resolve(
             "fixture-2026", str(old),

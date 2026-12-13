@@ -643,6 +643,70 @@ class AustrianSourceRegistryTests(unittest.TestCase):
             for archive in archives.values():
                 archive.close()
 
+    def test_stop_package_diagnostics_collect_every_identity_conflict_with_years_and_values(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="austrian-stop-conflicts-") as temporary:
+            root = Path(temporary)
+            cities = [{
+                "id": "linz", "name": "Linz", "latitude": 48.306, "longitude": 14.286,
+                "radiusMeters": 100_000, "packageMode": "austrian",
+            }]
+            registry = load_austrian_sources(Path(__file__).resolve().parents[1] / "config" / "austrian-sources.json")
+
+            def write_stops(source_id, year, rows):
+                path = root / f"{source_id}-{year}.zip"
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr(
+                        "stops.txt",
+                        "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,stop_code\n"
+                        + "".join(
+                            f"{stop_id},{name},48.306,14.286,{location_type},{parent},{stop_code}\n"
+                            for stop_id, name, location_type, parent, stop_code in rows
+                        ),
+                    )
+                return zipfile.ZipFile(path)
+
+            archives = {
+                "linz-ag": [
+                    write_stops("linz-ag", 2025, [
+                        ("shared-linz", "Linz Old", "0", "", ""),
+                        ("parent-linz", "Parent Old", "0", "", ""),
+                    ]),
+                    write_stops("linz-ag", 2026, [
+                        ("shared-linz", "Linz New", "1", "", ""),
+                        ("parent-linz", "Parent New", "0", "missing-parent", ""),
+                    ]),
+                ],
+                "ooevv": [
+                    write_stops("ooevv", 2026, [("shared-ooe", "OÖ Old", "0", "", "A")]),
+                    write_stops("ooevv", 2027, [("shared-ooe", "OÖ Old", "0", "", "B")]),
+                ],
+            }
+            self.addCleanup(lambda: [archive.close() for components in archives.values() for archive in components])
+            output = root / "output"
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log), self.assertRaisesRegex(ValueError, "linz-ag.*ooevv|ooevv.*linz-ag"):
+                build_austrian_stop_packages_from_sources(
+                    archives, cities, output, registry,
+                    {"linz-ag": [2025, 2026], "ooevv": [2026, 2027]},
+                )
+
+            records = [json.loads(line) for line in log.getvalue().splitlines()]
+            conflicts = [record for record in records if record.get("event") == "austrian-stop-conflict"]
+            self.assertEqual(len(conflicts), 3)
+            self.assertEqual({record["provider"] for record in conflicts}, {"linz-ag", "ooevv"})
+            self.assertIn("2025", conflicts[0]["componentYears"])
+            self.assertIn("location_type", conflicts[0]["changedFields"])
+            self.assertEqual(conflicts[0]["values"]["stop_name"][0]["value"], "Linz Old")
+            self.assertEqual(conflicts[0]["values"]["stop_name"][1]["value"], "Linz New")
+            classifications = {
+                (record["provider"], record["stop_id"]): record["classification"]
+                for record in conflicts
+            }
+            self.assertEqual(classifications[("linz-ag", "shared-linz")], "physical-identity-conflict")
+            self.assertEqual(classifications[("linz-ag", "parent-linz")], "stop-reference-integrity-conflict")
+            self.assertEqual(classifications[("ooevv", "shared-ooe")], "stop-metadata-conflict")
+            self.assertFalse(output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

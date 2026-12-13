@@ -2599,9 +2599,82 @@ def build_austrian_stop_packages(
     return build_austrian_stop_packages_from_sources({"vor": archive}, cities, output, [source])
 
 
-def _austrian_package_stops(archives: list[zipfile.ZipFile], source_id: str) -> Iterable[dict[str, object]]:
+def _austrian_component_label(
+    archive: zipfile.ZipFile, index: int, component_years: list[int | None],
+) -> str:
+    if index < len(component_years) and component_years[index] is not None:
+        return str(component_years[index])
+    archive_name = Path(str(getattr(archive, "filename", ""))).name
+    match = re.search(r"(?:^|-)(\d{4})(?:\.zip)?$", archive_name)
+    return match.group(1) if match else f"component-{index + 1}"
+
+
+def _austrian_stop_conflict_classification(
+    previous: dict[str, str], incoming: dict[str, str], changed_fields: list[str], reason: str,
+) -> str:
+    if "parent_station enrichment" in reason and "verified station" in reason:
+        return "stop-reference-integrity-conflict"
+    try:
+        for record in (previous, incoming):
+            latitude = float(record.get("stop_lat", ""))
+            longitude = float(record.get("stop_lon", ""))
+            if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+                return "stop-location-integrity-conflict"
+    except (TypeError, ValueError):
+        return "stop-location-integrity-conflict"
+    physical_fields = {"stop_lat", "stop_lon", "location_type", "parent_station"}
+    if physical_fields.intersection(changed_fields):
+        return "physical-identity-conflict"
+    return "stop-metadata-conflict"
+
+
+def _stop_conflict_record(
+    source_id: str,
+    stop_id: str,
+    previous: dict[str, str],
+    incoming: dict[str, str],
+    previous_component: str,
+    incoming_component: str,
+    reason: str,
+) -> dict[str, object]:
+    fields = sorted(
+        field for field in set(previous) | set(incoming)
+        if previous.get(field, "") != incoming.get(field, "")
+    )
+    return {
+        "provider": source_id,
+        "table": "stops.txt",
+        "stop_id": stop_id,
+        "componentYears": [previous_component, incoming_component],
+        "changedFields": fields,
+        "values": {
+            field: [
+                {"componentYear": previous_component, "record": "previous", "value": previous.get(field, "")},
+                {"componentYear": incoming_component, "record": "incoming", "value": incoming.get(field, "")},
+            ]
+            for field in fields
+        },
+        "classification": _austrian_stop_conflict_classification(previous, incoming, fields, reason),
+        "reason": reason,
+    }
+
+
+def _austrian_package_stops(
+    archives: list[zipfile.ZipFile], source_id: str,
+    component_years: list[int | None] | None = None,
+    conflicts: list[dict[str, object]] | None = None,
+    resolution_counts: dict[str, int] | None = None,
+    changed_field_counts: dict[str, int] | None = None,
+) -> Iterable[dict[str, object]]:
     merged = {}
-    for archive in archives:
+    raw_rows_by_stop: dict[str, dict[str, str]] = {}
+    component_by_stop: dict[str, str] = {}
+    component_years = component_years or [None] * len(archives)
+    conflict_rows = conflicts if conflicts is not None else []
+    resolved_counts = resolution_counts if resolution_counts is not None else {}
+    field_counts = changed_field_counts if changed_field_counts is not None else {}
+    for index, archive in enumerate(archives):
+        component_label = _austrian_component_label(archive, index, component_years)
         component = {}
         for raw in iter_table(archive, "stops.txt"):
             row = {key: str(value or "").strip() for key, value in raw.items() if key is not None}
@@ -2609,20 +2682,45 @@ def _austrian_package_stops(archives: list[zipfile.ZipFile], source_id: str) -> 
             if not stop_id:
                 continue
             if stop_id in component and component[stop_id] != row:
-                raise ValueError(f"Austrian component has conflicting stop_id {stop_id!r} in {source_id}")
-            component[stop_id] = row
+                conflict_rows.append(_stop_conflict_record(
+                    source_id, stop_id, component[stop_id], row,
+                    component_label, component_label, "duplicate stop_id has different records within one component",
+                ))
+                continue
+            component.setdefault(stop_id, row)
         for stop_id, row in component.items():
             previous = merged.get(stop_id)
             if previous is not None and previous != row:
-                resolved, _reason, changed_fields = _merge_annual_identity_row("stops.txt", previous, row)
+                previous_raw = raw_rows_by_stop.get(stop_id, previous)
+                previous_component = component_by_stop.get(stop_id, "unknown")
+                resolved, resolution, changed_fields = _merge_annual_identity_row("stops.txt", previous, row)
                 if resolved is None:
-                    raise ValueError(f"Austrian annual components conflict for stop_id {stop_id!r} in {source_id}")
+                    conflict_rows.append(_stop_conflict_record(
+                        source_id, stop_id, previous_raw, row,
+                        previous_component, component_label,
+                        "annual values cannot be reconciled by the verified stop identity rules",
+                    ))
+                    continue
                 if "parent_station" in changed_fields and row.get("parent_station"):
                     parent = component.get(row["parent_station"])
                     if parent is None or parent.get("location_type") != "1" or parent.get("parent_station"):
-                        raise ValueError(f"Austrian annual stop {stop_id!r} has no verified parent station in {source_id}")
+                        conflict_rows.append(_stop_conflict_record(
+                            source_id, stop_id, previous_raw, row,
+                            previous_component, component_label,
+                            "parent_station enrichment does not reference a verified station in the same component",
+                        ))
+                        continue
+                resolved_counts[resolution] = resolved_counts.get(resolution, 0) + 1
+                for field in changed_fields:
+                    field_counts[field] = field_counts.get(field, 0) + 1
                 row = resolved
             merged[stop_id] = row
+            if previous is None or row is not previous:
+                raw_rows_by_stop[stop_id] = dict(component[stop_id])
+                component_by_stop[stop_id] = component_label
+
+    if any(item.get("provider") == source_id for item in conflict_rows):
+        return
 
     stops = {str(stop["id"]): stop for stop in swiss_stops(merged.values())}
     for stop_id, stop in stops.items():
@@ -2656,6 +2754,7 @@ def build_austrian_stop_packages_from_sources(
     cities: list[dict[str, object]],
     output: Path,
     registry: list[dict[str, object]] | None = None,
+    component_years_by_source: dict[str, list[int | None]] | None = None,
 ) -> list[dict[str, object]]:
     """Build Austrian radius packages from all configured regional feeds.
 
@@ -2671,11 +2770,36 @@ def build_austrian_stop_packages_from_sources(
     stops_by_city_id: dict[str, dict[tuple[object, ...], dict[str, object]]] = {
         str(city["id"]): {} for city in austria_cities
     }
+    conflicts: list[dict[str, object]] = []
+    resolution_counts_by_source: dict[str, dict[str, int]] = {}
+    changed_field_counts_by_source: dict[str, dict[str, int]] = {}
     for source_id, raw_archives in archives_by_source.items():
         source = source_by_id[source_id]
         priority = int(source.get("linzPriority", 0))
         archives = raw_archives if isinstance(raw_archives, list) else [raw_archives]
-        for stop in _austrian_package_stops(archives, source_id):
+        years = (component_years_by_source or {}).get(source_id, [None] * len(archives))
+        if len(years) != len(archives):
+            raise ValueError(
+                f"Austrian component year provenance does not match archive count for {source_id}"
+            )
+        resolution_counts_by_source[source_id] = {}
+        changed_field_counts_by_source[source_id] = {}
+        source_conflict_start = len(conflicts)
+        stops = _austrian_package_stops(
+            archives, source_id, years, conflicts,
+            resolution_counts_by_source[source_id], changed_field_counts_by_source[source_id],
+        )
+        if len(conflicts) != source_conflict_start:
+            continue
+        if resolution_counts_by_source[source_id]:
+            print(json.dumps({
+                "event": "austrian-stop-component-merge-summary",
+                "provider": source_id,
+                "componentYears": years,
+                "resolutionCounts": resolution_counts_by_source[source_id],
+                "changedFieldCounts": changed_field_counts_by_source[source_id],
+            }, ensure_ascii=False, sort_keys=True), flush=True)
+        for stop in stops:
             raw_stop_id = str(stop["id"])
             source_ids = [
                 public_stop_id(source, str(stop_id))
@@ -2743,6 +2867,19 @@ def build_austrian_stop_packages_from_sources(
                     existing["sourceStopIDs"] = aliases
                     existing["parentStations"] = parent_aliases
                     existing["parentStation"] = parent_aliases[0] if parent_aliases else None
+
+    if conflicts:
+        for conflict in conflicts:
+            print(json.dumps({"event": "austrian-stop-conflict", **conflict}, ensure_ascii=False,
+                             sort_keys=True), flush=True)
+        summary = {
+            source_id: sum(1 for conflict in conflicts if conflict.get("provider") == source_id)
+            for source_id in sorted({str(conflict.get("provider")) for conflict in conflicts})
+        }
+        raise ValueError(
+            "Austrian stop identity validation found conflicts across annual components: "
+            + json.dumps(summary, sort_keys=True)
+        )
 
     packages_directory = output / "stops"
     packages_directory.mkdir(parents=True, exist_ok=True)
@@ -3328,6 +3465,48 @@ def parse_build_stop_packages_args(argv: list[str] | None = None) -> argparse.Na
     return args
 
 
+def _austrian_component_years(
+    inputs: dict[str, list[Path]], manifest_path: Path | None,
+) -> dict[str, list[int | None]]:
+    if manifest_path is None:
+        return {
+            source_id: [
+                int(match.group(1)) if (match := re.search(r"(?:^|-)(\d{4})(?:\.zip)?$", path.name)) else None
+                for path in paths
+            ]
+            for source_id, paths in inputs.items()
+        }
+
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Cannot read Austrian component year provenance: {manifest_path}") from error
+    entries = payload.get("sources") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"Invalid Austrian component year provenance: {manifest_path}")
+    by_source = {
+        str(entry.get("source")): entry
+        for entry in entries if isinstance(entry, dict) and entry.get("source")
+    }
+    result: dict[str, list[int | None]] = {}
+    for source_id, paths in inputs.items():
+        entry = by_source.get(source_id)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Missing Austrian component year provenance for {source_id}")
+        components = entry.get("componentSources")
+        raw_components = components if isinstance(components, list) and components else [entry]
+        years = [component.get("year") if isinstance(component, dict) else None for component in raw_components]
+        if any(isinstance(year, bool) or not isinstance(year, int) or year <= 0 for year in years):
+            raise ValueError(f"Invalid Austrian component year provenance for {source_id}")
+        years = sorted(years)
+        if len(years) != len(paths):
+            raise ValueError(
+                f"Austrian component year provenance count does not match resolved archives for {source_id}"
+            )
+        result[source_id] = years
+    return result
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_build_stop_packages_args(argv)
 
@@ -3413,10 +3592,16 @@ def main(argv: list[str] | None = None) -> None:
         austrian_registry = load_austrian_sources(Path(args.austrian_sources))
         if args.austrian_gtfs_dir.strip():
             archives: dict[str, list[zipfile.ZipFile]] = {}
+            explicit_manifest = Path(args.austrian_artifacts) if args.austrian_artifacts else None
+            automatic_manifest = Path(args.austrian_gtfs_dir) / "artifacts.json"
+            selected_manifest = explicit_manifest or (
+                automatic_manifest if automatic_manifest.exists() or automatic_manifest.is_symlink() else None
+            )
             inputs = resolve_austrian_artifact_components(
                 austrian_registry, Path(args.austrian_gtfs_dir),
-                Path(args.austrian_artifacts) if args.austrian_artifacts else None,
+                explicit_manifest,
             )
+            component_years = _austrian_component_years(inputs, selected_manifest)
             with ExitStack() as stack:
                 for source_id, paths in inputs.items():
                     opened = [stack.enter_context(load_gtfs_archive(str(path))) for path in paths]
@@ -3424,7 +3609,7 @@ def main(argv: list[str] | None = None) -> None:
                 package_entries = timed_stage(
                     "austria", "packages",
                     lambda: build_austrian_stop_packages_from_sources(
-                        archives, cities, output, austrian_registry
+                        archives, cities, output, austrian_registry, component_years
                     ),
                 )
         else:
