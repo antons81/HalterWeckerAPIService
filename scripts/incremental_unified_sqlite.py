@@ -6,6 +6,9 @@ Created by Anton on 2026-11-30.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -50,12 +53,15 @@ from scripts.scoped_provider_operations import (
 )
 
 from scripts.incremental_workspace import workspace
+from scripts.pipeline_observability import ProgressReporter, emit_event
 
 REPO = Path(__file__).resolve().parents[1]
 DATABASE = "departures.sqlite"
 RECEIPT = "phase3-sqlite.json"
 REQUIRED_INDEXES = {"trips_by_route", "trips_by_service", "stop_times_by_trip", "stop_times_by_stop_departure",
                     "raw_stops_by_canonical", "provider_entities_by_provider"}
+LINUX_FICLONE = 0x40049409
+CLONE_UNAVAILABLE = frozenset({errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTTY, errno.EINVAL})
 
 
 def identity(path: Path) -> tuple:
@@ -92,9 +98,55 @@ def schema(connection: sqlite3.Connection) -> list[tuple]:
     ).fetchall()
 
 
+def try_copy_on_write_clone(source: Path, target: Path) -> bool:
+    """Clone a sealed file only when the filesystem offers independent COW inodes."""
+    if source.stat().st_dev != target.parent.stat().st_dev:
+        return False
+    if sys.platform == "darwin":
+        clonefile = getattr(ctypes.CDLL(None, use_errno=True), "clonefile", None)
+        if clonefile is None:
+            return False
+        clonefile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+        clonefile.restype = ctypes.c_int
+        if clonefile(os.fsencode(source), os.fsencode(target), 0) == 0:
+            return True
+        error_number = ctypes.get_errno()
+        if error_number in CLONE_UNAVAILABLE:
+            return False
+        raise OSError(error_number, os.strerror(error_number), target)
+    if sys.platform != "linux":
+        return False
+    with source.open("rb") as input_file:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, source.stat().st_mode & 0o777)
+        try:
+            try:
+                fcntl.ioctl(fd, LINUX_FICLONE, input_file.fileno())
+            except BaseException:
+                target.unlink()
+                raise
+        except OSError as error:
+            if error.errno in CLONE_UNAVAILABLE:
+                return False
+            raise
+        finally:
+            os.close(fd)
+    return True
+
+
 def clone_database(source: Path, target: Path) -> sqlite3.Connection:
     if target.exists() or target.is_symlink():
         raise BuildBlocked("staging SQLite destination must be new")
+    assert_sealed(source)
+    original = identity(source)
+    started = time.monotonic()
+    emit_event("START", operation="sqlite-staging-clone", stage="incremental-sqlite",
+               details={"databaseBytes": original[2]})
+    cloned = try_copy_on_write_clone(source, target)
+    if cloned:
+        assert_sealed(target)
+        if (target.stat().st_size != original[2] or target.stat().st_nlink != 1
+                or os.path.samefile(source, target) or identity(source) != original):
+            raise BuildBlocked("filesystem clone is not an independent copy of the sealed baseline")
     connection = sqlite3.connect(target)
     try:
         if connection.execute("PRAGMA journal_mode=OFF").fetchone()[0] != "off":
@@ -102,10 +154,23 @@ def clone_database(source: Path, target: Path) -> sqlite3.Connection:
         connection.execute("PRAGMA synchronous=FULL")
         connection.execute("PRAGMA temp_store=FILE")
         connection.execute("PRAGMA cache_size=-65536")
-        with closing(open_readonly(source)) as baseline:
-            baseline.backup(connection, pages=2048)
-        if target.stat().st_nlink != 1 or os.path.samefile(source, target):
+        if not cloned:
+            with closing(open_readonly(source)) as baseline:
+                page_size = baseline.execute("PRAGMA page_size").fetchone()[0]
+                progress = ProgressReporter("sqlite-staging-clone", stage="incremental-sqlite")
+
+                def report_backup(_status, remaining, total):
+                    progress((total - remaining) * page_size, total * page_size, int(remaining == 0), 1)
+
+                baseline.backup(connection, pages=2048, progress=report_backup)
+        if target.stat().st_nlink != 1 or os.path.samefile(source, target) or identity(source) != original:
             raise BuildBlocked("staging SQLite must have an independent inode")
+        emit_event(
+            "PASS", operation="sqlite-staging-clone", stage="incremental-sqlite",
+            elapsed_seconds=time.monotonic() - started,
+            details={"cloneMethod": "copy-on-write" if cloned else "sqlite-backup",
+                     "databaseBytes": target.stat().st_size},
+        )
         return connection
     except BaseException:
         connection.close()
@@ -815,6 +880,175 @@ def connection_path(connection: sqlite3.Connection) -> Path:
     return Path(row[2])
 
 
+def _apply_provider_changes(connection, source, destination, job, metrics, expected):
+    work = job["work"]
+    removed = [key for key, value in work.items() if value in (Operation.SCOPED_UPDATE, Operation.REMOVE_SOURCE)]
+    imported = list(job["adapters"])
+    if any(name == "trip_operator_assignments" and kind == "table" for kind, name, _, _ in expected):
+        for provider, operation in work.items():
+            if operation not in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
+                continue
+            if connection.execute("""
+                SELECT 1 FROM provider_entities p JOIN trip_operator_assignments o ON o.trip_id=p.key_1
+                 WHERE p.provider_id=? AND p.entity_type='trips' LIMIT 1
+            """, (provider,)).fetchone():
+                raise BuildBlocked(f"{provider}: scoped writes require verified temporal operator preparation")
+    registry = source_registry(REPO)
+    changed_groups = {
+        configured_group_members(registry, provider)
+        for provider in set(removed) | set(imported)
+        if len(configured_group_members(registry, provider)) > 1
+    }
+    for configured_members in changed_groups:
+        active_members = tuple(
+            member for member in configured_members
+            if connection.execute(
+                "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
+            ).fetchone()
+        )
+        if active_members:
+            ownership = group_ownership_evidence(connection, active_members)
+            if not ownership["verified"]:
+                raise BuildBlocked(
+                    "published merge-group ownership is not closed: " + ", ".join(ownership["reasons"])
+                )
+    metrics["before"] = database_stats(connection)
+    metrics["baseline_bytes"] = source.stat().st_size
+    total = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0] if removed else 0
+    original_touched = owned_count(connection, removed)
+    if "germany" in job["adapters"]:
+        job["adapters"]["germany"]["explicitModeCities"] = [
+            city for (city,) in connection.execute(
+                "SELECT city_id FROM provider_city_modes WHERE provider_id='germany'"
+            )
+        ]
+    cities = touched_ids(connection, removed)
+    if any(not connection.execute("SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (key,)).fetchone()
+           for key in removed):
+        raise BuildBlocked("structural scope lacks verified provider ownership")
+    connection.execute("CREATE TEMP TABLE phase3_stops(stop_id TEXT PRIMARY KEY) WITHOUT ROWID")
+    connection.execute("CREATE TEMP TABLE phase3_agencies(agency_id TEXT PRIMARY KEY) WITHOUT ROWID")
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    for provider in removed:
+        track_keys(connection, provider)
+    with timed(metrics, "delete"):
+        for provider in removed:
+            delete_provider_data(connection, [provider], bounded_foreign=True)
+            for (table,) in connection.execute(
+                "SELECT name FROM sqlite_temp_schema WHERE type='table' AND name GLOB 'scoped_*'"
+            ).fetchall():
+                connection.execute(f'DROP TABLE temp."{table}"')
+    remaining = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0] if removed else 0
+    if total - remaining > original_touched:
+        raise BuildBlocked("scoped removal exceeded its stop-time ownership")
+    connection.execute("""CREATE TEMP TRIGGER phase3_agency_collision BEFORE INSERT ON main.agencies
+        WHEN EXISTS (SELECT 1 FROM agencies a WHERE a.agency_id=NEW.agency_id AND a.agency_name<>NEW.agency_name)
+         AND EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=NEW.agency_id)
+        BEGIN SELECT RAISE(ABORT, 'agency ID collision with retained routes'); END""")
+    with timed(metrics, "import"):
+        for key, adapter in job["adapters"].items():
+            import_provider(connection, key, adapter, destination.parent)
+            track_keys(connection, key, agencies=False)
+    with timed(metrics, "derived"):
+        for provider in imported:
+            duplicates = connection.execute(
+                """SELECT 1 FROM stop_times WHERE trip_id IN (
+                    SELECT key_1 FROM provider_entities WHERE entity_type='trips' AND provider_id=?)
+                    GROUP BY trip_id, stop_sequence HAVING count(*)>1 LIMIT 1""", (provider,),
+            ).fetchone()
+            if duplicates:
+                raise BuildBlocked(f"{provider}: duplicate stop sequence in imported trip")
+        if removed or imported:
+            connection.execute("""UPDATE raw_stops SET canonical_stop_id=COALESCE(
+                (SELECT p.stop_id FROM raw_stops p WHERE p.stop_id=raw_stops.parent_station), stop_id)
+                WHERE stop_id IN (SELECT stop_id FROM phase3_stops)
+                   OR parent_station IN (SELECT stop_id FROM phase3_stops)""")
+            update_terminal_stops(connection, imported, commit=False)
+            cities.update(touched_ids(connection, imported))
+            for city in cities:
+                modes = connection.execute(
+                    "SELECT DISTINCT mode, timezone FROM provider_city_modes WHERE city_id=? LIMIT 2", (city,),
+                ).fetchall()
+                if len(modes) > 1:
+                    raise BuildBlocked(f"{city}: incompatible shared-city modes or timezones")
+            rebuild_city_stops(connection, cities)
+            rebuild_city_departure_modes(connection, cities)
+            connection.execute("""DELETE FROM agencies WHERE agency_id IN (SELECT agency_id FROM phase3_agencies)
+                AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=agencies.agency_id)""")
+            for configured_members in changed_groups:
+                ownership = group_ownership_evidence(connection, configured_members)
+                if not ownership["verified"]:
+                    raise BuildBlocked(
+                        "candidate merge-group ownership is not closed: " + ", ".join(ownership["reasons"])
+                    )
+    with timed(metrics, "calendar"):
+        for provider, adapter in job.get("calendarAdapters", {}).items():
+            import_provider_calendar(connection, provider, adapter)
+        for provider, window in job["windows"].items():
+            update_window(connection, provider, window, job.get("calendarEvidence", {}).get(provider),
+                          commit=False)
+    connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+         (("releaseID", job["releaseID"]), ("databaseVersion", job["databaseVersion"]),
+          ("generatedAt", datetime.now(timezone.utc).isoformat())))
+    if job.get("releaseManifest"):
+        connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (("stopDataReleaseID", job["releaseID"]),
+             ("stopDataManifestVersion", job["releaseManifest"]["version"])))
+        if job.get("germanyWindow"):
+            window = job["germanyWindow"]
+            connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (("validFrom", window["validFrom"]), ("validThrough", window["validThrough"])))
+    metrics["after"] = database_stats(connection)
+    metrics["rows"] = {"reused_stop_times": remaining, "deleted_stop_times": total - remaining,
+                       "inserted_stop_times": owned_count(connection, imported)}
+
+
+
+def execute_native_candidate(root, candidate, job, operation_id, replacements=()):
+    """Apply a prepared job only to a fenced unpublished release."""
+    from scripts.native_incremental_transaction import apply_candidate_update
+
+    work = job["work"]
+    changes = {key for key, op in work.items() if op == Operation.SCOPED_UPDATE}
+    calendar = {key for key, op in work.items() if op == Operation.CALENDAR_ONLY}
+    if set(work.values()) - {Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}:
+        raise BuildBlocked("unsupported native operation")
+    if set(job["adapters"]) != changes or set(job["windows"]) != changes | calendar:
+        raise BuildBlocked("incomplete native adapter or calendar closure")
+    if not set(job.get("calendarAdapters", {})) <= calendar:
+        raise BuildBlocked("unexpected calendar adapter")
+    if not changes and not calendar:
+        if replacements:
+            raise BuildBlocked("NOOP cannot publish replacements")
+        return {"status": "NOOP"}
+    if job["releaseID"] != candidate.name:
+        raise BuildBlocked("native candidate release identity mismatch")
+    validate_group_operation_closure(work, source_registry(REPO))
+    metrics = {"seconds": {}}
+    database = candidate / DATABASE
+
+    def apply(connection):
+        expected = schema(connection)
+        if not has_ownership_schema(connection) or not REQUIRED_INDEXES <= {
+            name for kind, name, _, _ in expected if kind == "index"
+        } or connection.execute(
+            "SELECT value FROM ownership_metadata WHERE key='schemaVersion'"
+        ).fetchone() != (OWNERSHIP_SCHEMA_VERSION,):
+            raise BuildBlocked("native candidate ownership unavailable")
+        _apply_provider_changes(connection, database, database, job, metrics, expected)
+        validate_candidate(connection, expected)
+
+    journal = apply_candidate_update(
+        root, candidate, operation_id, [], replacements,
+        estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply, metrics=metrics,
+    )
+    return {"status": "CANDIDATE_UPDATED", "journal": str(journal), "metrics": metrics}
+
+
 def build_database(source: Path, destination: Path, job: dict) -> dict:
     metrics = {"seconds": {}}
     with timed(metrics, "copy"):
@@ -838,130 +1072,8 @@ def build_database(source: Path, destination: Path, job: dict) -> dict:
                 with closing(open_readonly(destination)) as reopened:
                     validate_candidate(reopened, expected)
             return metrics
-        work = job["work"]
-        removed = [key for key, value in work.items() if value in (Operation.SCOPED_UPDATE, Operation.REMOVE_SOURCE)]
-        imported = list(job["adapters"])
-        if any(name == "trip_operator_assignments" and kind == "table" for kind, name, _, _ in expected):
-            for provider, operation in work.items():
-                if operation not in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
-                    continue
-                if connection.execute("""
-                    SELECT 1 FROM provider_entities p JOIN trip_operator_assignments o ON o.trip_id=p.key_1
-                     WHERE p.provider_id=? AND p.entity_type='trips' LIMIT 1
-                """, (provider,)).fetchone():
-                    raise BuildBlocked(f"{provider}: scoped writes require verified temporal operator preparation")
-        registry = source_registry(REPO)
-        changed_groups = {
-            configured_group_members(registry, provider)
-            for provider in set(removed) | set(imported)
-            if len(configured_group_members(registry, provider)) > 1
-        }
-        for configured_members in changed_groups:
-            active_members = tuple(
-                member for member in configured_members
-                if connection.execute(
-                    "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
-                ).fetchone()
-            )
-            if active_members:
-                ownership = group_ownership_evidence(connection, active_members)
-                if not ownership["verified"]:
-                    raise BuildBlocked(
-                        "published merge-group ownership is not closed: " + ", ".join(ownership["reasons"])
-                    )
-        metrics["before"] = database_stats(connection)
-        metrics["baseline_bytes"] = source.stat().st_size
-        total = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0]
-        original_touched = owned_count(connection, removed)
-        if "germany" in job["adapters"]:
-            job["adapters"]["germany"]["explicitModeCities"] = [
-                city for (city,) in connection.execute(
-                    "SELECT city_id FROM provider_city_modes WHERE provider_id='germany'"
-                )
-            ]
-        cities = touched_ids(connection, removed)
-        if any(not connection.execute("SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (key,)).fetchone()
-               for key in removed):
-            raise BuildBlocked("structural scope lacks verified provider ownership")
-        connection.execute("CREATE TEMP TABLE phase3_stops(stop_id TEXT PRIMARY KEY) WITHOUT ROWID")
-        connection.execute("CREATE TEMP TABLE phase3_agencies(agency_id TEXT PRIMARY KEY) WITHOUT ROWID")
-        connection.execute("BEGIN IMMEDIATE")
-        for provider in removed:
-            track_keys(connection, provider)
-        with timed(metrics, "delete"):
-            for provider in removed:
-                delete_provider_data(connection, [provider], bounded_foreign=True)
-                for (table,) in connection.execute(
-                    "SELECT name FROM sqlite_temp_schema WHERE type='table' AND name GLOB 'scoped_*'"
-                ).fetchall():
-                    connection.execute(f'DROP TABLE temp."{table}"')
-        remaining = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0]
-        if total - remaining > original_touched:
-            raise BuildBlocked("scoped removal exceeded its stop-time ownership")
-        connection.execute("""CREATE TEMP TRIGGER phase3_agency_collision BEFORE INSERT ON main.agencies
-            WHEN EXISTS (SELECT 1 FROM agencies a WHERE a.agency_id=NEW.agency_id AND a.agency_name<>NEW.agency_name)
-             AND EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=NEW.agency_id)
-            BEGIN SELECT RAISE(ABORT, 'agency ID collision with retained routes'); END""")
-        with timed(metrics, "import"):
-            for key, adapter in job["adapters"].items():
-                import_provider(connection, key, adapter, destination.parent)
-                track_keys(connection, key, agencies=False)
-        with timed(metrics, "derived"):
-            for provider in imported:
-                duplicates = connection.execute(
-                    """SELECT 1 FROM stop_times WHERE trip_id IN (
-                        SELECT key_1 FROM provider_entities WHERE entity_type='trips' AND provider_id=?)
-                        GROUP BY trip_id, stop_sequence HAVING count(*)>1 LIMIT 1""", (provider,),
-                ).fetchone()
-                if duplicates:
-                    raise BuildBlocked(f"{provider}: duplicate stop sequence in imported trip")
-            if removed or imported:
-                connection.execute("""UPDATE raw_stops SET canonical_stop_id=COALESCE(
-                    (SELECT p.stop_id FROM raw_stops p WHERE p.stop_id=raw_stops.parent_station), stop_id)
-                    WHERE stop_id IN (SELECT stop_id FROM phase3_stops)
-                       OR parent_station IN (SELECT stop_id FROM phase3_stops)""")
-                update_terminal_stops(connection, imported, commit=False)
-                cities.update(touched_ids(connection, imported))
-                for city in cities:
-                    modes = connection.execute(
-                        "SELECT DISTINCT mode, timezone FROM provider_city_modes WHERE city_id=? LIMIT 2", (city,),
-                    ).fetchall()
-                    if len(modes) > 1:
-                        raise BuildBlocked(f"{city}: incompatible shared-city modes or timezones")
-                rebuild_city_stops(connection, cities)
-                rebuild_city_departure_modes(connection, cities)
-                connection.execute("""DELETE FROM agencies WHERE agency_id IN (SELECT agency_id FROM phase3_agencies)
-                    AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=agencies.agency_id)""")
-                for configured_members in changed_groups:
-                    ownership = group_ownership_evidence(connection, configured_members)
-                    if not ownership["verified"]:
-                        raise BuildBlocked(
-                            "candidate merge-group ownership is not closed: " + ", ".join(ownership["reasons"])
-                        )
-        with timed(metrics, "calendar"):
-            for provider, adapter in job.get("calendarAdapters", {}).items():
-                import_provider_calendar(connection, provider, adapter)
-            for provider, window in job["windows"].items():
-                update_window(connection, provider, window, job.get("calendarEvidence", {}).get(provider),
-                              commit=False)
-        connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-             (("releaseID", job["releaseID"]), ("databaseVersion", job["databaseVersion"]),
-              ("generatedAt", datetime.now(timezone.utc).isoformat())))
-        if job.get("releaseManifest"):
-            connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-                (("stopDataReleaseID", job["releaseID"]),
-                 ("stopDataManifestVersion", job["releaseManifest"]["version"])))
-            if job.get("germanyWindow"):
-                window = job["germanyWindow"]
-                connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
-                    ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-                    (("validFrom", window["validFrom"]), ("validThrough", window["validThrough"])))
+        _apply_provider_changes(connection, source, destination, job, metrics, expected)
         connection.commit()
-        metrics["after"] = database_stats(connection)
-        metrics["rows"] = {"reused_stop_times": remaining, "deleted_stop_times": total - remaining,
-                           "inserted_stop_times": owned_count(connection, imported)}
     with timed(metrics, "validate_reopened"):
         pin_database(destination.parent)
         with closing(open_readonly(destination)) as reopened:
@@ -1157,7 +1269,6 @@ def _execute(args) -> dict:
     baseline_identity = inspected["baselineIdentity"]
     release_id = inspected["releaseID"]
     payload = inspected["payload"]
-    candidate = inspected["candidate"]
     plan = inspected["plan"]
     work = inspected["work"]
     adapters = inspected["adapters"]

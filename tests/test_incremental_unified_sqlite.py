@@ -116,6 +116,71 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.baseline_sha = content(self.db)
         self.write_inputs()
 
+    def test_native_calendar_and_scoped_cycles(self):
+        from scripts.native_incremental_transaction import rollback_candidate_update
+
+        candidate = self.data / "releases" / "private"
+        candidate.mkdir()
+        db = candidate / stage.DATABASE
+        self.make_full(db, self.sources)
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("INSERT INTO metadata VALUES('releaseID','private')")
+            conn.commit()
+        original = db.stat().st_ino
+        def cycle(key):
+            self.write_inputs()
+            inspected = stage.inspect_plan(self.data, self.input)
+            job = {name: inspected[name] for name in (
+                "work", "adapters", "windows", "calendarEvidence", "calendarAdapters")}
+            job.update(releaseID="private", databaseVersion="fixture", estimatedJournalBytes=1048576)
+            return stage.execute_native_candidate(self.data, candidate, job, key)
+
+        self.assertEqual(cycle("none")["status"], "NOOP")
+        self.sources["cta-chicago"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+        first = cycle("calendar")
+        self.set_feed("stm-montreal", count=3)
+        second = cycle("scope")
+        reference = self.root / "reference.sqlite"
+        self.make_full(reference, self.sources)
+        with closing(sqlite3.connect(db)) as conn, closing(sqlite3.connect(reference)) as full:
+            for table in ("trips", "stop_times", "raw_stops", "routes", "calendar", "active_services"):
+                query = f"SELECT * FROM {table}"
+                self.assertCountEqual(conn.execute(query).fetchall(), full.execute(query).fetchall(), table)
+        self.assertEqual(original, db.stat().st_ino)
+        for report in (second, first):
+            rollback_candidate_update(self.data, report["journal"])
+        with closing(sqlite3.connect(db)) as conn, closing(sqlite3.connect(self.db)) as active:
+            for table in ("trips", "stop_times", "raw_stops", "routes", "calendar"):
+                query = f"SELECT * FROM {table}"
+                self.assertCountEqual(conn.execute(query).fetchall(), active.execute(query).fetchall())
+        self.assertEqual(content(self.db), self.baseline_sha)
+
+    def test_native_copy_on_write_keeps_open_reader_and_baseline_unchanged(self):
+        source = self.root / "clone-source.sqlite"
+        target = self.root / "clone-target.sqlite"
+        with closing(sqlite3.connect(source)) as conn:
+            conn.execute("CREATE TABLE sample (value TEXT)")
+            conn.execute("INSERT INTO sample VALUES ('published')")
+            conn.commit()
+        with closing(stage.open_readonly(source)) as reader:
+            if not stage.try_copy_on_write_clone(source, target):
+                self.skipTest("filesystem does not offer native copy-on-write cloning")
+            self.assertNotEqual(source.stat().st_ino, target.stat().st_ino)
+            self.assertEqual(target.stat().st_nlink, 1)
+            with closing(sqlite3.connect(target)) as writer:
+                writer.execute("UPDATE sample SET value='staging'")
+                writer.commit()
+            self.assertEqual(reader.execute("SELECT value FROM sample").fetchone(), ("published",))
+        with closing(stage.open_readonly(source)) as reader:
+            self.assertEqual(reader.execute("SELECT value FROM sample").fetchone(), ("published",))
+
+    def test_clone_falls_back_to_backup_when_filesystem_declines_reflink(self):
+        target = self.root / "fallback.sqlite"
+        with patch.object(stage, "try_copy_on_write_clone", return_value=False):
+            with closing(stage.clone_database(self.db, target)) as cloned:
+                self.assertEqual(cloned.execute("PRAGMA quick_check").fetchone(), ("ok",))
+        self.assertNotEqual(self.db.stat().st_ino, target.stat().st_ino)
+
     def set_feed(self, provider, count=2, label=None, **kwargs):
         name = f"{provider}-{count}-{label or 'original'}.zip"
         path = self.root / name
