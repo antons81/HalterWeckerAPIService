@@ -190,6 +190,72 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(list(self.workspace_parent.iterdir()), [])
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
 
+    def test_baseline_compatibility_accepts_a_published_incremental_release(self):
+        from scripts.bootstrap_incremental_baseline import SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+
+        release_id = "incremental-20261214"
+        release = self.releases / "incremental" / release_id
+        release.mkdir(parents=True)
+        (release / "departures.sqlite").write_bytes(b"incremental database fixture")
+        stop_data = release / "stop-data"
+        stop_data.mkdir()
+        stop_data_fingerprint = "c" * 64
+        stop_data_release_id = "stop-data-20261214"
+        (stop_data / "manifest.json").write_text(json.dumps({
+            "releaseID": stop_data_release_id,
+            "stopDataFingerprint": stop_data_fingerprint,
+        }), encoding="utf-8")
+        (release / "release-metadata.json").write_text(json.dumps({
+            "releaseID": release_id,
+            "incrementalBuild": {
+                "semanticFingerprintSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+            },
+        }), encoding="utf-8")
+        (release / "release.json").write_text(json.dumps({
+            "releaseID": release_id,
+            "stopData": {
+                "releaseID": stop_data_release_id,
+                "snapshotFingerprint": stop_data_fingerprint,
+            },
+        }), encoding="utf-8")
+        self.pointer.unlink()
+        self.pointer.symlink_to(Path("releases") / "incremental" / release_id)
+
+        with mock.patch.object(
+            orchestrator, "load_baseline",
+            return_value=(release_id, {"inventory": True}, SimpleNamespace(
+                sources={"germany": {}}, skipped_sources={},
+            )),
+        ), mock.patch.object(orchestrator, "configured_inputs", return_value={"germany": {}}):
+            resolved, state, status = orchestrator.baseline_compatibility(
+                self.data_root, self.pointer, self.repository,
+            )
+
+        self.assertEqual(status, "compatible")
+        self.assertEqual(resolved, release.resolve())
+        self.assertEqual(state["releaseID"], release_id)
+        self.assertEqual(state["stopDataFingerprint"], stop_data_fingerprint)
+
+    def test_adoption_is_read_only_and_requires_matching_seals(self):
+        stop = self.active / "stop-data" / "manifest.json"
+        stop.parent.mkdir(exist_ok=True)
+        stop.write_text(json.dumps({"releaseID": self.active.name}))
+        files = {key: {"sha256": "a" * 64, "size": 42}
+                 for key in ("departures.sqlite", "stop-data")}
+        baseline = SimpleNamespace(ownership_verified=True, artifact_digests=files)
+        state = {"completedStage": "commit", "candidateIntegrity": {"files": dict(files)}}
+        with mock.patch("scripts.release_state.read_state", return_value=state), \
+                mock.patch("scripts.incremental_unified_sqlite.assert_sealed"), \
+                mock.patch("scripts.artifact_reuse_evidence.verify_output_seals") as verify:
+            before = stop.read_bytes()
+            for _ in range(2):
+                self.assertEqual(orchestrator.adopt_committed_release(self.active, {}, baseline), "a" * 64)
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(stop.read_bytes(), before)
+            state["candidateIntegrity"]["files"]["stop-data"] = {}
+            with self.assertRaisesRegex(ValueError, "checkpoint disagrees"):
+                orchestrator.adopt_committed_release(self.active, {}, baseline)
+
     def test_temporary_processing_paths_are_scoped_and_restored(self):
         original_environment = os.environ.copy()
         original_tempdir = tempfile.tempdir
@@ -204,15 +270,48 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(os.environ, original_environment)
         self.assertEqual(tempfile.tempdir, original_tempdir)
 
-    def test_unsupported_scoped_update_fails_closed_to_full(self):
+    def test_scoped_update_assembles_a_verified_candidate(self):
+        def build_candidate(**kwargs):
+            candidate = kwargs["releases_root"] / kwargs["release_id"]
+            candidate.mkdir(parents=True)
+            return {"releaseDirectory": candidate, "status": "PASS"}
+
         report = self.run_with_plan(
             self.plan(Operation.SCOPED_UPDATE),
             extra_patches=(
-                mock.patch.object(orchestrator, "execute_sqlite_plan", side_effect=AssertionError("staging ran")),
+                mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}),
+                mock.patch.object(orchestrator, "forecast_calendar_artifacts", return_value={"additionalBytes": 0}),
+                mock.patch.object(orchestrator, "execute_sqlite_plan", return_value={
+                    "status": "DETACHED_READY", "metrics": {"bytes": 1},
+                }),
+                mock.patch.object(orchestrator, "build_incremental_candidate", side_effect=build_candidate),
+                mock.patch.object(orchestrator, "validate_candidate_release", return_value={}),
             ),
         )
-        self.assertEqual(report["status"], "FULL_FALLBACK")
-        self.assertEqual(report["reason"], "operation-not-calendar-only")
+        self.assertEqual(report["status"], "CANDIDATE_READY")
+        self.assertEqual(report["reason"], "verified-scoped-update-candidate-assembled")
+        self.assertTrue(Path(report["candidateReleaseDirectory"]).is_dir())
+        self.assertEqual(self.pointer.resolve(), self.active.resolve())
+
+    def test_scoped_update_with_unresolved_or_geometry_blockers_fails_closed(self):
+        for field, value, reason in (
+            ("fullRebuildReasons", ["ownership-missing"], "planner-fullRebuildReasons-present"),
+            ("geometryOperation", "REBUILD_DETACHED", "scoped-plan-has-unhandled-geometry-operation"),
+        ):
+            with self.subTest(field=field):
+                plan = self.plan(Operation.SCOPED_UPDATE)
+                plan[field] = value
+                report = self.run_with_plan(
+                    plan,
+                    extra_patches=(
+                        mock.patch.object(
+                            orchestrator, "execute_sqlite_plan",
+                            side_effect=AssertionError("blocked plan must not stage"),
+                        ),
+                    ),
+                )
+                self.assertEqual(report["status"], "FULL_FALLBACK")
+                self.assertEqual(report["reason"], reason)
 
     def test_calendar_only_assembles_candidate_with_detached_database_and_freshness(self):
         def build_candidate(**kwargs):

@@ -27,6 +27,7 @@ COPY services/stm_gateway.py /app/stm_gateway.py
 COPY services/fintraffic_gateway.py /app/fintraffic_gateway.py
 COPY services/poland_gateway.py /app/poland_gateway.py
 COPY scripts/provider_artifact_capabilities.py /app/provider_artifact_capabilities.py
+COPY scripts/native_incremental_transaction.py /app/native_incremental_transaction.py
 COPY scripts/artifact_trust.py /app/artifact_trust.py
 COPY scripts/dynamic_resource_resolver.py /app/dynamic_resource_resolver.py
 COPY config/apple /app/config/apple

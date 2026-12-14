@@ -168,6 +168,16 @@ class StaticDeparturesHTTPServer:
 
 
 class StaticDeparturesDatabaseTests(unittest.TestCase):
+    def test_configured_native_update_reader_gate_fails_closed_without_lock_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(
+            os.environ,
+            {"HALTEWECKER_NATIVE_UPDATE_DATA_ROOT": temporary},
+        ):
+            handler = object.__new__(Handler)
+            with self.assertRaises(static_departures_api.NativeTransactionError):
+                with handler._database_reader_lease():
+                    self.fail("reader gate must require the provisioned shared lock file")
+
     def test_provider_stop_ownership_uses_indexed_membership_without_overmatching(self) -> None:
         with sqlite3.connect(":memory:") as connection:
             connection.executescript("""
@@ -226,6 +236,21 @@ class StaticDeparturesDatabaseTests(unittest.TestCase):
                 self.assertEqual(meta["databaseVersion"], "second")
                 self.assertNotIn("databasePath", meta)
                 self.assertNotIn("databaseInode", meta)
+            finally:
+                database.close()
+
+    def test_reopens_after_in_place_sqlite_update(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "departures.sqlite"
+            write_database(path, "before")
+            database = Database(str(path), ttl=60)
+            try:
+                self.assertEqual(database.meta()["databaseVersion"], "before")
+                original_connection = database.connection
+                with sqlite3.connect(path) as writer:
+                    writer.execute("UPDATE metadata SET value='after' WHERE key='databaseVersion'")
+                self.assertEqual(database.meta()["databaseVersion"], "after")
+                self.assertIsNot(database.connection, original_connection)
             finally:
                 database.close()
 

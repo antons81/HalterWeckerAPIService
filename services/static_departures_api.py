@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -93,6 +94,11 @@ from static_departures_runtime import (
     provider_runtime_enabled,
     shadow_backend_from_environment,
 )
+try:
+    from native_incremental_transaction import NativeTransactionError, reader_lease
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts.native_incremental_transaction import NativeTransactionError, reader_lease
 try:
     from vbb_overlay_provider import normalize_vbb_radar_manifest
 except ImportError:
@@ -955,8 +961,14 @@ class Database:
     def _connection(self) -> sqlite3.Connection:
         now = time.monotonic()
         stat_result = os.stat(self.path)
-        identity = (stat_result.st_dev, stat_result.st_ino, stat_result.st_mtime_ns)
-        if self.connection is None or (now - self.checked_at >= self.ttl and identity != self.identity):
+        identity = (
+            stat_result.st_dev,
+            stat_result.st_ino,
+            stat_result.st_size,
+            stat_result.st_mtime_ns,
+            stat_result.st_ctime_ns,
+        )
+        if self.connection is None or identity != self.identity:
             if self.connection is not None:
                 self.connection.close()
             self.connection = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False)
@@ -2737,6 +2749,15 @@ class Handler(BaseHTTPRequestHandler):
     poland_vehicle_positions_gateways: dict[str, PolandGTFSRealtimeGateway] = {}
     poland_alerts_gateways: dict[str, PolandGTFSRealtimeGateway] = {}
 
+    @contextmanager
+    def _database_reader_lease(self):
+        data_root = os.environ.get("HALTEWECKER_NATIVE_UPDATE_DATA_ROOT", "").strip()
+        if not data_root:
+            yield
+            return
+        with reader_lease(data_root):
+            yield
+
     def send_json(
         self,
         status: int,
@@ -2914,6 +2935,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        try:
+            with self._database_reader_lease():
+                self._handle_get()
+        except NativeTransactionError:
+            self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "static data is updating"})
+
+    def _handle_get(self) -> None:
         parsed, query = urlparse(self.path), parse_qs(urlparse(self.path).query)
         try:
             if parsed.path.startswith("/israel/"):
@@ -3137,6 +3165,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "service temporarily unavailable"})
 
     def do_POST(self) -> None:
+        try:
+            with self._database_reader_lease():
+                self._handle_post()
+        except NativeTransactionError:
+            self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "static data is updating"})
+
+    def _handle_post(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/apple/store-notifications":
             try:

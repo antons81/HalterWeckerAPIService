@@ -1873,14 +1873,10 @@ PY
 )"
   case "$early_status" in
     FULL_FALLBACK)
-      echo "[Nightly] stage=incremental-preflight status=FALLBACK release=$RELEASE_ID reason=$early_reason"
+      echo "[Nightly] stage=incremental-preflight status=BLOCKED release=$RELEASE_ID reason=$early_reason fullBuild=NOT_RUN" >&2
       rm -f -- "$EARLY_INCREMENTAL_RESULT_FILE"
       EARLY_INCREMENTAL_RESULT_FILE=""
-      INCREMENTAL_PRODUCTION=0
-      HALTEWECKER_INCREMENTAL_PRODUCTION=0
-      export HALTEWECKER_INCREMENTAL_PRODUCTION
-      log_disk_state "full-fallback-preflight"
-      proof_disk_preflight
+      exit 75
       ;;
     NOOP)
       echo "[Nightly] stage=incremental-preflight status=NOOP release=$RELEASE_ID reason=$early_reason"

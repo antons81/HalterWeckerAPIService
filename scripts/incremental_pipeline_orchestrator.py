@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import os
 import sys
@@ -12,7 +13,6 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from scripts.artifact_provenance import artifact_provenance
 from scripts.artifact_reuse_evidence import verified_baseline
 from scripts.bootstrap_incremental_baseline import SEMANTIC_FINGERPRINT_SCHEMA_VERSION
 from scripts.disk_budget import free_bytes
@@ -136,11 +136,54 @@ def workspace_environment(directory: Path):
         tempfile.tempdir = original_tempdir
 
 
+def adopt_committed_release(release, metadata, baseline):
+    """Use a committed full release without rewriting its historical evidence."""
+    from scripts.artifact_reuse_evidence import verify_output_seals
+    from scripts.incremental_unified_sqlite import assert_sealed
+    from scripts.release_state import read_state
+
+    state = read_state(release, release.name)
+    files = state["candidateIntegrity"]["files"]
+    if state["completedStage"] != "commit" or not baseline.ownership_verified:
+        raise ValueError("uncommitted release or unverified ownership")
+    for name in ("departures.sqlite", "stop-data"):
+        if not files.get(name) or files[name] != baseline.artifact_digests.get(name):
+            raise ValueError(f"checkpoint disagrees with bootstrap: {name}")
+    assert_sealed(release / "departures.sqlite")
+    from scripts.pipeline_observability import OperationMonitor
+    with OperationMonitor("verify-legacy-baseline", stage="incremental-preflight",
+                          release_id=release.name, interval_seconds=45):
+        verify_output_seals(release, metadata)
+    stop = read_object(release / "stop-data" / "manifest.json")
+    if stop.get("releaseID") != release.name:
+        raise ValueError("legacy stop-data release mismatch")
+    return files["stop-data"]["sha256"]
+
+
+def recover_identical_inputs(baseline, candidate):
+    """Recover only evidence for identical bytes under identical dependencies."""
+    from scripts.incremental_build_planner import _semantic_evidence_errors
+
+    sources = dict(baseline.sources)
+    for key, old in baseline.sources.items():
+        new = candidate.sources.get(key)
+        if (old.semantic_fingerprints is not None or new is None
+                or old.dependencies != new.dependencies or old.source_role != new.source_role
+                or old.artifact_dependencies != new.artifact_dependencies
+                or new.archive.status != "verified" or not new.content_matches(old)
+                or old.archive.sha256 != new.archive.sha256 or old.components or new.components
+                or new.semantic_fingerprints is None or _semantic_evidence_errors(new)):
+            continue
+        sources[key] = replace(old, semantic_fingerprints=new.semantic_fingerprints)
+    return replace(baseline, sources=sources)
+
+
 def baseline_compatibility(data_root: Path, pointer: Path, repository: Path) -> tuple[Path | None, dict, str]:
     try:
         release = pointer.resolve(strict=True)
         expected_parent = (data_root / "releases").resolve(strict=True)
-        if not pointer.is_symlink() or release.parent != expected_parent:
+        allowed_parents = {expected_parent, expected_parent / "incremental"}
+        if not pointer.is_symlink() or release.parent not in allowed_parents:
             return None, {}, "active-release-pointer-is-not-a-unified-release"
         metadata_path = release / "release-metadata.json"
         if metadata_path.is_symlink() or not metadata_path.is_file():
@@ -149,7 +192,8 @@ def baseline_compatibility(data_root: Path, pointer: Path, repository: Path) -> 
         evidence = metadata.get("incrementalBuild")
         if not isinstance(evidence, dict):
             return None, {}, "bootstrap-baseline-missing"
-        if evidence.get("semanticFingerprintSchemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA_VERSION:
+        legacy = "semanticFingerprintSchemaVersion" not in evidence
+        if not legacy and evidence.get("semanticFingerprintSchemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA_VERSION:
             return None, {}, "semantic-fingerprint-baseline-incompatible"
         active_database = release / "departures.sqlite"
         if active_database.is_symlink() or not active_database.is_file() or active_database.stat().st_size == 0:
@@ -163,9 +207,24 @@ def baseline_compatibility(data_root: Path, pointer: Path, repository: Path) -> 
             return None, {}, "bootstrap-source-inventory-mismatch"
         source_release = release / "release.json"
         stop_data_link = release / "stop-data"
+        if legacy and not source_release.exists() and not source_release.is_symlink():
+            if stop_data_link.is_symlink() or not stop_data_link.is_dir():
+                return None, {}, "unsafe-legacy-stop-data"
+            fingerprint = adopt_committed_release(release, metadata, baseline)
+            if pointer.resolve(strict=True) != release:
+                raise ValueError("active pointer changed during adoption")
+            return release, {
+                "inventory": inventory, "baseline": baseline, "releaseID": release_id,
+                "database": active_database, "stopData": stop_data_link,
+                "sealedStopTreeSHA256": fingerprint, "adopted": True,
+            }, "adopted-committed-release"
+        if legacy:
+            return None, {}, "semantic-fingerprint-baseline-incompatible"
         if source_release.is_symlink() or not source_release.is_file() or not stop_data_link.exists():
             return None, {}, "incremental-release-artifact-baseline-missing"
         source_manifest = read_object(source_release)
+        if source_manifest.get("releaseID") != release.name:
+            return None, {}, "active-release-manifest-identity-mismatch"
         stop_data_path = stop_data_link.resolve(strict=True)
         stop_manifest = read_object(stop_data_path / "manifest.json")
         fingerprint = stop_manifest.get("stopDataFingerprint")
@@ -264,6 +323,8 @@ def plan_candidate(repository: Path, active_release: Path, baseline_state: dict,
         candidate,
         repository,
     )
+    if baseline_state.get("adopted"):
+        baseline = recover_identical_inputs(baseline, candidate)
     plan = build_plan(candidate, baseline, baseline_state["inventory"], set())
     geometry_report = {}
     if geometry_contract is not None:
@@ -309,6 +370,43 @@ def eligible_for_calendar_only(plan: dict) -> tuple[bool, str]:
     return True, "calendar-only-capabilities-proven"
 
 
+def eligible_for_scoped_update(plan: dict) -> tuple[bool, str]:
+    if plan.get("operation") != Operation.SCOPED_UPDATE:
+        return False, "operation-not-scoped-update"
+    if plan.get("sqliteOperation", plan.get("operation")) != Operation.SCOPED_UPDATE:
+        return False, "sqlite-operation-not-scoped-update"
+    if plan.get("artifactOnly"):
+        return False, "scoped-plan-is-artifact-only"
+    if plan.get("artifactOperation") not in {
+        "REUSE", "NOT_APPLICABLE", "ARTIFACT_REBUILD", "CALENDAR_ONLY",
+    }:
+        return False, "scoped-plan-has-unsupported-artifact-operation"
+    for key in ("blockers", "fullRebuildReasons", "artifactBlockers", "geometryBlockers"):
+        if plan.get(key):
+            return False, f"planner-{key}-present"
+    if plan.get("geometryOperation") not in {
+        None, "NOT_EVALUATED", "NOT_APPLICABLE", "NOOP", "REUSE_CURRENT",
+    }:
+        return False, "scoped-plan-has-unhandled-geometry-operation"
+    allowed = {
+        Operation.REUSE.value,
+        Operation.CALENDAR_ONLY.value,
+        Operation.SCOPED_UPDATE.value,
+        Operation.PRESERVED_STALE.value,
+        Operation.SKIPPED_UNAVAILABLE.value,
+    }
+    work = {
+        str(row.get("effectiveWork", row.get("operation", "UNKNOWN")))
+        for row in plan.get("sources", {}).values()
+    }
+    unsupported = sorted(work - allowed)
+    if unsupported:
+        return False, "unsupported-provider-work:" + ",".join(unsupported)
+    if Operation.SCOPED_UPDATE.value not in work:
+        return False, "scoped-plan-has-no-provider-update"
+    return True, "scoped-update-capabilities-proven"
+
+
 def forecast_calendar_artifacts(repository: Path, stop_data: Path, gtfs_artifacts: Path,
                                 active_release: Path, normalized_root: Path,
                                 static_root: Path, provider_ids: tuple[str, ...],
@@ -340,6 +438,18 @@ def forecast_calendar_artifacts(repository: Path, stop_data: Path, gtfs_artifact
 
 
 def run(args) -> dict:
+    root = args.data_root.resolve(strict=True)
+    from scripts.native_incremental_transaction import (
+        LOCK_NAME, TRANSACTION_ROOT, reader_lease,
+    )
+    if any((root / name).exists() or (root / name).is_symlink()
+           for name in (LOCK_NAME, TRANSACTION_ROOT)):
+        with reader_lease(root):
+            return _run_with_stable_baseline(args)
+    return _run_with_stable_baseline(args)
+
+
+def _run_with_stable_baseline(args) -> dict:
     repository = args.repository.resolve(strict=True)
     data_root = args.data_root.resolve(strict=True)
     pointer = args.baseline
@@ -406,13 +516,27 @@ def run(args) -> dict:
                 raise RuntimeError("active-release-changed-during-noop-planning")
             return result("NOOP", "verified-inputs-and-output-evidence-are-unchanged", plan=plan)
 
-        eligible, eligibility_reason = eligible_for_calendar_only(plan)
+        operation = plan.get("operation")
+        if operation == Operation.CALENDAR_ONLY:
+            eligible, eligibility_reason = eligible_for_calendar_only(plan)
+            candidate_reason = "verified-calendar-only-candidate-assembled"
+        elif operation == Operation.SCOPED_UPDATE:
+            eligible, eligibility_reason = eligible_for_scoped_update(plan)
+            candidate_reason = "verified-scoped-update-candidate-assembled"
+        else:
+            return result(
+                "FULL_FALLBACK",
+                "incremental-operation-not-supported:" + str(operation),
+                plan=plan,
+            )
         if not eligible:
             return result("FULL_FALLBACK", eligibility_reason, plan=plan)
 
         artifact_manifest = work_root / "inputs" / "gtfs-artifacts.json"
         if not artifact_manifest.is_file():
             return result("FULL_FALLBACK", "verified-upstream-artifact-manifest-missing", plan=plan)
+        if baseline_state.get("adopted"):
+            return result("BLOCKED", "native-publication-requires-coordinated-readers", plan=plan)
         stop_manifest = read_object(baseline_state["stopData"] / "manifest.json")
         release_manifest = baseline_state["releaseManifest"]
         pinned_stop_reference = release_manifest.get("stopData", {})
@@ -506,7 +630,7 @@ def run(args) -> dict:
             raise RuntimeError("active-release-changed-during-candidate-assembly")
         return result(
             "CANDIDATE_READY",
-            "verified-calendar-only-candidate-assembled",
+            candidate_reason,
             plan=plan,
             disk={"planner": budget, "providerArtifactForecast": forecasts,
                   "sqliteStage": staged.get("metrics"), "candidateAssembly": snapshot.get("status")},

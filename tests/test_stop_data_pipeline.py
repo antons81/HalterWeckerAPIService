@@ -132,6 +132,16 @@ replace_link() { ln -sfn "$2" "$1"; }
 
 
 class StopDataPipelineTests(unittest.TestCase):
+    def test_incremental_preflight_fallback_stops_without_starting_full_build(self):
+        source = PIPELINE.read_text(encoding="utf-8")
+        start = source.index("    FULL_FALLBACK)", source.index('case "$early_status" in'))
+        end = source.index("    NOOP)", start)
+        branch = source[start:end]
+        self.assertIn("fullBuild=NOT_RUN", branch)
+        self.assertIn("exit 75", branch)
+        self.assertNotIn("INCREMENTAL_PRODUCTION=0", branch)
+        self.assertNotIn("proof_disk_preflight", branch)
+
     def setUp(self) -> None:
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary_directory.name)
