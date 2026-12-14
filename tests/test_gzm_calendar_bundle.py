@@ -37,6 +37,32 @@ class GZMCalendarBundleTests(unittest.TestCase):
                              "public-trip,2,t,26:00:00,26:00:00\n" + extra)
         return path
 
+    def test_pipeline_warm_bundle_reuses_overnight_component(self):
+        from unittest.mock import patch
+        from gtfs_source_cache import GTFSArtifactCache
+        from prepare_gtfs_artifacts import resolve_ckan_calendar_source
+        from dynamic_resource_resolver import ResolvedResource
+        cache = GTFSArtifactCache(self.root / "cache")
+        cache.resolve("poland-gzm", str(self.archive("20261213")))
+        current = self.archive("20261214")
+        url = "https://example.test/gtfs"
+        source = {"id": "poland-gzm", "dynamicResource": {"calendarBundle": True}}
+        def discover(source, accept):
+            accept(ResolvedResource(url, "v1", {}))
+        def resolve(*args, **kwargs):
+            return original(args[0], str(current) if args[1] == url else args[1], **kwargs)
+        original = cache.resolve
+        with patch("dynamic_resource_resolver.resolve_gtfs_resource", discover), \
+                patch.object(cache, "resolve", resolve), \
+                patch.dict("os.environ", HALTEWECKER_UPSTREAM_VERIFICATION="1",
+                           HALTEWECKER_UPSTREAM_VALID_FROM="2026-12-14",
+                           HALTEWECKER_UPSTREAM_VALID_THROUGH="2026-12-14"):
+            one = resolve_ckan_calendar_source(cache, source, url, "Europe/Warsaw", None)
+            with patch("gzm_calendar_bundle.build_gzm_calendar_bundle", side_effect=AssertionError):
+                two = resolve_ckan_calendar_source(cache, source, url, "Europe/Warsaw", None)
+            self.assertEqual(one.state["sha256"], two.state["sha256"])
+            self.assertEqual(two.status, "unchanged")
+
     def test_calendar_ids_change_but_public_ids_and_overnight_times_are_preserved(self):
         inputs = [self.archive("20261213", color="111111"), self.archive("20261214", color="222222")]
         out = self.root / "merged.zip"

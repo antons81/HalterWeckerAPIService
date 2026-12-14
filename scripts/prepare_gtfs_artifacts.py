@@ -14,13 +14,14 @@ import os
 import re
 import time
 import zipfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from artifact_provenance import artifact_provenance, immutable_file_path
+from austrian_rollover import AustrianCalendarCoverageError, calendar_window_evidence
 from external_gtfs import (
     authenticated_external_request,
     configured_external_url,
@@ -212,6 +213,73 @@ def merge_gtfs_feed_bundle(feed_paths: list[Path], output_path: Path) -> None:
 
 def source_calendar_local_date(timezone_name: str) -> date:
     return datetime.now(ZoneInfo(timezone_name)).date()
+
+
+def resolve_ckan_calendar_source(cache, source, catalog_url, timezone_name, validator):
+    source_id = str(source["id"])
+    timestamp = int(os.environ.get("HALTEWECKER_GTFS_VALIDATION_STARTED", str(int(time.time()))))
+    start = datetime.fromtimestamp(timestamp, ZoneInfo(timezone_name)).date()
+    days = int(os.environ.get("HALTEWECKER_STATIC_WINDOW_DAYS", "15"))
+    if not 1 <= days <= 31:
+        raise ValueError("invalid CKAN GTFS calendar window length")
+    through = start + timedelta(days=days - 1)
+    if os.environ.get("HALTEWECKER_UPSTREAM_VERIFICATION") == "1":
+        start = date.fromisoformat(os.environ["HALTEWECKER_UPSTREAM_VALID_FROM"])
+        through = date.fromisoformat(os.environ["HALTEWECKER_UPSTREAM_VALID_THROUGH"])
+        if not 0 <= (through - start).days < 31:
+            raise ValueError("invalid upstream verification window")
+
+    def check_archive(path):
+        try:
+            evidence = calendar_window_evidence([path], start, through)
+        except AustrianCalendarCoverageError as error:
+            raise UnusableGTFS(f"CKAN archive does not cover {start} through {through}") from error
+        if validator is not None:
+            verified = validator(path)
+            if not isinstance(verified, dict) or set(verified.get("coverageDates", ())) != set(evidence["coverageDates"]):
+                raise UnusableGTFS(f"CKAN archive lacks verified GTFS coverage for {start} through {through}")
+        return {key: evidence[key] for key in ("requiredWindow", "coverageStatus", "coverageDates")}
+
+    if source["dynamicResource"].get("calendarBundle"):
+        from gzm_calendar_bundle import resolve_bundle
+        return resolve_bundle(cache, source, catalog_url, start, through, check_archive)
+
+    selected = None
+
+    def accept(resource):
+        nonlocal selected
+        if urlsplit(resource.url).hostname != urlsplit(catalog_url).hostname:
+            return False
+        try:
+            selected = cache.resolve(
+                source_id, resource.url, state_url=catalog_url,
+                source_version={"dynamicVersion": resource.version},
+                allow_stale=False, metadata_probe=False, force_download=True,
+                validator=check_archive,
+            )
+        except (UnusableGTFS, GTFSArchiveError, zipfile.BadZipFile, URLError,
+                HTTPException, TimeoutError, ConnectionError) as error:
+            print(f"[GTFSCache] source={source_id} stage=calendar-selection "
+                  f"resource={resource.metadata['resourceID']} status=rejected "
+                  f"reason={safe_error_reason(error)}", flush=True)
+            return False
+        print(f"[GTFSCache] source={source_id} stage=calendar-selection "
+              f"resource={resource.metadata['resourceID']} status={selected.status} "
+              f"valid_from={start} valid_through={through}", flush=True)
+        return True
+
+    try:
+        resolve_gtfs_resource(source, accept=accept)
+    except DynamicResourceError as error:
+        if not source.get("allowStale", True):
+            raise UnusableGTFS(str(error)) from error
+        try:
+            return cache.last_known_good(source_id, validator=check_archive, reason=str(error))
+        except UnusableGTFS as stale_error:
+            raise UnusableGTFS(f"{error}; no verified cached archive covers {start} through {through}") from stale_error
+    if selected is None:
+        raise UnusableGTFS(f"No validated CKAN archive for {source_id}")
+    return selected
 
 
 def _public_source_url(url: str) -> str:
@@ -795,7 +863,7 @@ def main() -> None:
             path = Path(local_path)
             try:
                 local_kind = validate_local_gtfs_path(source_id, path)
-            except ValueError as error:
+            except ValueError:
                 if not validation_enabled() or classification != "optional":
                     raise
                 artifact = cache.last_known_good(
@@ -875,6 +943,18 @@ def main() -> None:
             )
             return
         dynamic_resource = None
+        if (source_id not in external_urls and isinstance(dynamic_configuration, dict)
+                and dynamic_configuration.get("calendarWindowSelection") is True):
+            calendar_validator = make_validator(
+                source_id, timezone_name=timezone_name,
+                days=int(os.environ.get("HALTEWECKER_STATIC_WINDOW_DAYS", "15")),
+                cities=load_external_cities(source, Path(args.external_sources).resolve().parent.parent),
+                find_cities=partial(matching_external_cities, exclusive=bool(source.get("exclusiveCityPartition"))),
+                agency_id=str(source.get("agencyID") or "").strip(), extra=extra,
+            )
+            artifact = resolve_ckan_calendar_source(cache, source, url, timezone_name, calendar_validator)
+            result["external"][source_id] = artifact_payload(artifact, release_root=args.release_root)
+            return
         allow_stale = (bool(resilience_policy["allowStale"]) if resilience_policy is not None
                        else bool(source.get("allowStale", True)))
         if validation_enabled() and classification == "optional":

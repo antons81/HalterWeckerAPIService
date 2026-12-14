@@ -199,7 +199,7 @@
     "classification": "optional",
     "departurePackageDays": 15,
     "url": "https://otwartedane.metropoliagzm.pl/api/3/action/package_show?id=317435cc-0075-4d10-b8ef-6e9b0010e90a",
-    "dynamicResource": {"kind": "ckanGTFS", "metadataURL": "https://otwartedane.metropoliagzm.pl/api/3/action/package_show?id=317435cc-0075-4d10-b8ef-6e9b0010e90a", "packageID": "317435cc-0075-4d10-b8ef-6e9b0010e90a"},
+    "dynamicResource": {"kind": "ckanGTFS", "metadataURL": "https://otwartedane.metropoliagzm.pl/api/3/action/package_show?id=317435cc-0075-4d10-b8ef-6e9b0010e90a", "packageID": "317435cc-0075-4d10-b8ef-6e9b0010e90a", "calendarWindowSelection": true, "calendarBundle": true},
     "cities": "config/poland-cities.json",
     "timezone": "Europe/Warsaw",
     "identifierPrefix": "pl-gzm:",

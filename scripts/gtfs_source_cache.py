@@ -878,7 +878,7 @@ class GTFSArtifactCache:
                 try:
                     shutil.copyfile(local_path, candidate)
                     digest, size = validate_gtfs_archive(candidate, validator=check_input)
-                    new_state = self._state(source_id, _state_url(url, None), source_version, {}, digest, size)
+                    new_state = self._state(source_id, _state_url(url, state_url), source_version, {}, digest, size)
                     if isinstance(coverage, dict):
                         new_state["earlyValidation"] = coverage
                     self._activate_candidate(

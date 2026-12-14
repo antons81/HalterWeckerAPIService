@@ -157,6 +157,10 @@ def collect_online(args, workspace: Path) -> dict:
         configured = configured_inputs(REPO)
         cache_ids = set(configured)
         for source_id, config in configured.items():
+            dynamic = config.get("source", config).get("dynamicResource") or {}
+            if dynamic.get("calendarBundle"):
+                cache_ids.add(f"{source_id}-previous")
+                cache_ids.update(f"{source_id}-part-{index}" for index in range(24))
             if isinstance(config.get("components"), list):
                 cache_ids.update(
                     f"{source_id}-{component}"

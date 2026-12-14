@@ -266,6 +266,114 @@ def build_gzm_calendar_bundle(paths, output, window_start, through, *, service_s
     }
 
 
+def resolve_bundle(cache, source, catalog, start, through, validator):
+    """Resolve dated components using bounded cache slots and verify their union."""
+    from urllib.parse import urlsplit
+    from dynamic_resource_resolver import DynamicResourceError, resolve_gtfs_resource
+    from gtfs_early_validation import UnusableGTFS
+    from artifact_provenance import immutable_file_path
+    from pipeline_observability import OperationMonitor
+
+    key = source["id"]
+    first = start - timedelta(days=1)
+    days = [first + timedelta(days=i) for i in range((through-first).days+1)]
+    wanted = set(days)
+    components = []
+    resources = []
+
+    def collect(resource):
+        if urlsplit(resource.url).scheme != "https" or urlsplit(resource.url).netloc != urlsplit(catalog).netloc:
+            raise UnusableGTFS("unexpected GZM catalog origin")
+        resources.append(resource)
+        return False
+
+    try:
+        resolve_gtfs_resource(source, accept=collect)
+    except DynamicResourceError:
+        if not resources:
+            raise
+
+    def include(path, digest):
+        with zipfile.ZipFile(path) as archive:
+            masks = service_date_masks(archive, days)
+        served = {day for i, day in enumerate(days) if any(mask & (1 << i) for mask in masks.values())}
+        if served & wanted:
+            pinned = immutable_file_path(path, digest)
+            if pinned.is_symlink() or not pinned.samefile(path):
+                raise UnusableGTFS("GZM component alias mismatch")
+            components.append((pinned, digest))
+            wanted.difference_update(served)
+
+    state = cache.state(key) or {}
+    previous = cache.root / key / "current.zip"
+    predecessor = key + "-previous"
+    # Preserve the last verified overnight input before rotating bounded slots.
+    inputs = (state.get("sourceVersion") or {}).get("inputs", [])
+    for index in range(24):
+        slot = f"{key}-part-{index}"
+        prior = cache.state(slot) or {}
+        if prior.get("sha256") not in inputs:
+            continue
+        path = cache.root / slot / "current.zip"
+        if not path.is_file() or path.is_symlink():
+            continue
+        with zipfile.ZipFile(path) as archive:
+            if not any(service_date_masks(archive, [first]).values()):
+                continue
+        digest, size = validate_gtfs_archive(path)
+        if digest == prior["sha256"] and size == prior.get("size"):
+            cache.resolve(predecessor, str(path), source_version={"sha256": digest})
+            break
+
+    for index, resource in enumerate(resources):
+        item = cache.resolve(
+            f"{key}-part-{index}", resource.url,
+            source_version={"dynamicVersion": resource.version},
+            allow_stale=False, metadata_probe=False,
+        )
+        include(item.path, item.state["sha256"])
+        print(f"[GTFSCache] source={key} component={index} status={item.status} reason={item.reason}", flush=True)
+        if not wanted:
+            break
+
+    if wanted == {first}:
+        if previous.is_file() and not (state.get("sourceVersion") or {}).get("bundle"):
+            digest, size = validate_gtfs_archive(previous)
+            if digest == state.get("sha256") and size == state.get("size"):
+                cache.resolve(predecessor, str(previous), source_version={"sha256": digest})
+        old = cache.state(predecessor) or {}
+        path = cache.root / predecessor / "current.zip"
+        if path.is_file():
+            digest, size = validate_gtfs_archive(path)
+            if digest == old.get("sha256") and size == old.get("size"):
+                include(path, digest)
+    if wanted:
+        raise UnusableGTFS(f"GZM calendar window missing {sorted(wanted)}")
+    components.reverse()
+    version = {"bundle": 1, "from": first.isoformat(), "through": through.isoformat(),
+               "inputs": [digest for _, digest in components]}
+    if state.get("sourceVersion") == version and previous.is_file():
+        digest, size = validate_gtfs_archive(previous, validator=validator)
+        if digest == state.get("sha256") and size == state.get("size"):
+            from gtfs_source_cache import ArtifactResult
+            print(f"[GTFSCache] source={key} stage=bundle status=REUSED", flush=True)
+            return ArtifactResult(key, previous, "unchanged", "verified bundle", state)
+    with tempfile.TemporaryDirectory(dir=cache.root, prefix=".gzm-") as directory:
+        output = Path(directory) / "bundle.zip"
+        paths = [path for path, _ in components]
+        if len(paths) == 1:
+            output = paths[0]
+        else:
+            with OperationMonitor("calendar-bundle", stage="early-gtfs-validation", provider_id=key,
+                                  interval_seconds=45):
+                report = build_gzm_calendar_bundle(paths, output, start, through, service_start=first)
+            if [entry["sha256"] for entry in report["components"]] != version["inputs"]:
+                raise UnusableGTFS("GZM input changed while merging")
+            print(f"[GTFSCache] source={key} stage=bundle status=REBUILT trips={report['tripCount']} stopTimes={report['stopTimeCount']}", flush=True)
+        return cache.resolve(key, str(output), state_url=catalog, source_version=version,
+                             validator=validator, force_download=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--from", dest="window_start", required=True, type=date.fromisoformat)

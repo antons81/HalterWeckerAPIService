@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 from html import unescape
-from typing import Mapping
+from typing import Callable, Mapping
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
@@ -72,8 +72,10 @@ def resolve_ckan_gtfs_zip(
     metadata_url: str,
     *,
     package_id: str,
+    accept: Callable[[ResolvedResource], bool] | None = None,
+    limit: int = 24,
 ) -> ResolvedResource:
-    """Choose the newest active ZIP resource from a CKAN package."""
+    """Choose the newest active ZIP that passes the caller's archive check."""
     try:
         payload = json.loads(_read_metadata(metadata_url).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -98,21 +100,26 @@ def resolve_ckan_gtfs_zip(
         candidates.append((version, resource))
     if not candidates:
         raise DynamicResourceError("CKAN package has no active GTFS ZIP resource")
-    version, resource = max(
+    ordered = sorted(
         candidates,
         key=lambda item: (item[0], str(item[1].get("id", ""))),
+        reverse=True,
     )
-    return ResolvedResource(
-        url=_validate_http_url(resource.get("url"), field="CKAN resource URL"),
-        version=f"{version}:{resource.get('id', '')}",
-        metadata={
-            "resolver": "ckanGTFS",
-            "packageID": package_id,
-            "resourceID": str(resource.get("id", "")),
-            "resourceName": str(resource.get("name", "")),
-            "license": result.get("license_title"),
-        },
-    )
+    for version, resource in ordered[:limit] if accept is not None else ordered[:1]:
+        candidate = ResolvedResource(
+            url=_validate_http_url(resource.get("url"), field="CKAN resource URL"),
+            version=f"{version}:{resource.get('id', '')}",
+            metadata={
+                "resolver": "ckanGTFS",
+                "packageID": package_id,
+                "resourceID": str(resource.get("id", "")),
+                "resourceName": str(resource.get("name", "")),
+                "license": result.get("license_title"),
+            },
+        )
+        if accept is None or accept(candidate):
+            return candidate
+    raise DynamicResourceError("CKAN ZIP resources did not prove the requested GTFS calendar window")
 
 
 def resolve_wroclaw_gtfs_zip(metadata_url: str) -> ResolvedResource:
@@ -178,7 +185,9 @@ def resolve_mobility_database_gtfs_zip(
     )
 
 
-def resolve_gtfs_resource(source: dict[str, object]) -> ResolvedResource | None:
+def resolve_gtfs_resource(
+    source: dict[str, object], *, accept: Callable[[ResolvedResource], bool] | None = None,
+) -> ResolvedResource | None:
     """Resolve a source's optional dynamicResource declaration."""
     configuration = source.get("dynamicResource")
     if configuration is None:
@@ -194,7 +203,9 @@ def resolve_gtfs_resource(source: dict[str, object]) -> ResolvedResource | None:
         package_id = configuration.get("packageID")
         if not isinstance(package_id, str) or not package_id.strip():
             raise DynamicResourceError("ckanGTFS requires packageID")
-        return resolve_ckan_gtfs_zip(metadata_url, package_id=package_id)
+        if configuration.get("calendarWindowSelection") is True and accept is None:
+            raise DynamicResourceError("CKAN source requires a validated calendar-window selection")
+        return resolve_ckan_gtfs_zip(metadata_url, package_id=package_id, accept=accept)
     if kind == "wroclawGTFS":
         return resolve_wroclaw_gtfs_zip(metadata_url)
     if kind == "mobilityDatabaseGTFS":
