@@ -307,9 +307,81 @@ def verify_candidate_stop_data(release_dir: Path) -> None:
         raise ResumeError("stop-data preflight requires a completed static-departures checkpoint")
     path = release_dir / "stop-data"
     _validate_integrity_tree(path)
+    files = state["candidateIntegrity"]["files"]
+    expected = files["stop-data"]
     digest, size = stop_data_artifact_provenance(path)
-    if state["candidateIntegrity"]["files"]["stop-data"] != {"sha256": digest, "size": size}:
-        raise ResumeError("candidate integrity evidence mismatch: stop-data")
+    if expected == {"sha256": digest, "size": size}:
+        return
+    # Earlier releases sorted Path components rather than POSIX path strings.
+    if stage == "commit" and size == expected.get("size"):
+        metadata_path = release_dir / "release-metadata.json"
+        if metadata_path.is_file() and not metadata_path.is_symlink():
+            sha, count = artifact_provenance(metadata_path)
+            metadata = _read_object(metadata_path)
+            evidence = metadata.get("incrementalBuild") or {}
+            if (files.get("release-metadata.json") == {"sha256": sha, "size": count}
+                    and metadata.get("releaseID") == release_dir.name
+                    and "semanticFingerprintSchemaVersion" not in evidence
+                    and evidence.get("artifactDigests", {}).get("stop-data") == expected):
+                digest, size = stop_data_artifact_provenance(path, legacy_path_order=True)
+                if expected == {"sha256": digest, "size": size}:
+                    return
+    raise ResumeError("candidate integrity evidence mismatch: stop-data")
+
+
+def _accept_austrian_import_receipts(release_dir, previous, current):
+    """Prove the original manifest before sealing the importer's added receipts."""
+    relative = "austrian-artifacts.json"
+    original = previous["files"].get(relative)
+    observed = current["files"].get(relative)
+    if original is None or observed is None or original == observed:
+        return previous
+
+    def unique_fields(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f"duplicate field {key}")
+            fields[key] = value
+        return fields
+
+    def evidence(data):
+        return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+    try:
+        raw = (release_dir / relative).read_bytes()
+        if evidence(raw) != observed:
+            raise ValueError("manifest changed while checking receipts")
+        document = json.loads(raw, object_pairs_hook=unique_fields)
+        sources = set()
+        added = 0
+        for entry in document["sources"]:
+            source = entry["source"]
+            if not isinstance(source, str) or not source or source in sources:
+                raise ValueError("invalid or duplicate source")
+            sources.add(source)
+            if "rolloverPreparationEvidence" not in entry:
+                continue
+            receipt = entry.pop("rolloverPreparationEvidence")
+            components = entry.get("componentSources") or [entry]
+            expected_inputs = [
+                {"componentID": str(item.get("componentID", item["year"])),
+                 "year": int(item["year"]), "sha256": item["sha256"], "size": item["size"]}
+                for item in sorted(components, key=lambda item: int(item["year"]))
+            ]
+            prepared = receipt["preparedArchive"]
+            if (receipt["schemaVersion"] != 1
+                    or receipt["inputComponents"] != expected_inputs
+                    or not re.fullmatch(r"[a-f0-9]{64}", prepared["sha256"])
+                    or type(prepared["size"]) is not int or prepared["size"] <= 0):
+                raise ValueError(f"invalid rollover receipt for {source}")
+            added += 1
+        reconstructed = json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
+        if not added or evidence(reconstructed) != original:
+            raise ValueError("original manifest does not match checkpoint")
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise ResumeError(f"candidate integrity evidence mismatch: {relative} ({error})") from error
+    return {**previous, "files": {**previous["files"], relative: observed}}
 
 
 def _bootstrap_transition(
@@ -322,7 +394,11 @@ def _bootstrap_transition(
 
     stage = "candidate-validation"
     stored = _validated_integrity_payload(previous.get("candidateIntegrity"), stage)
-    _verify_candidate_integrity(release_dir, stage, previous)
+    current_inputs = _candidate_integrity_evidence(release_dir, stage)
+    stored = _accept_austrian_import_receipts(release_dir, stored, current_inputs)
+    if stored != current_inputs:
+        _ensure_integrity_compatible(stored, current_inputs)
+        raise ResumeError("candidate integrity file set changed before bootstrap")
     relative = "release-metadata.json"
     path = release_dir / relative
     original = path.read_bytes()
@@ -396,6 +472,10 @@ def write_state(
                     previous.get("candidateIntegrity"),
                     previous_stage,
                 )
+                if previous_stage == "candidate-validation" and completed_stage == "static-departures":
+                    previous_integrity = _accept_austrian_import_receipts(
+                        release_dir, previous_integrity, candidate_integrity,
+                    )
                 _ensure_integrity_compatible(previous_integrity, candidate_integrity)
 
     payload: dict[str, object] = {

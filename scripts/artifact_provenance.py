@@ -33,12 +33,13 @@ def file_artifact_provenance(
 
 def directory_artifact_provenance(
     path: Path, *, excluded: frozenset[str] = frozenset(),
+    legacy_path_order: bool = False,
     progress: ProgressCallback | None = None,
 ) -> tuple[str, int]:
     digest_builder = hashlib.sha256()
     files = sorted((item for item in path.rglob("*")
                     if item.is_file() and item.relative_to(path).as_posix() not in excluded),
-                   key=lambda item: item.relative_to(path).as_posix())
+                   key=None if legacy_path_order else lambda item: item.relative_to(path).as_posix())
     if not files:
         raise ValueError(f"Artifact directory is empty: {path}")
     file_sizes = [file_path.stat().st_size for file_path in files]
@@ -63,7 +64,7 @@ def directory_artifact_provenance(
 
 
 def stop_data_artifact_provenance(
-    path: Path, *, progress: ProgressCallback | None = None,
+    path: Path, *, legacy_path_order: bool = False, progress: ProgressCallback | None = None,
 ) -> tuple[str, int]:
     """Hash the build tree while checking the separately refreshed radar manifest."""
     relative = "manifest/transit-radar-cities.json"
@@ -77,7 +78,7 @@ def stop_data_artifact_provenance(
             raise ValueError("runtime transit radar manifest is invalid") from error
         if not isinstance(payload, dict) or not isinstance(payload.get("cities"), list):
             raise ValueError("runtime transit radar manifest is invalid")
-    return directory_artifact_provenance(path, excluded=frozenset({relative}), progress=progress)
+    return directory_artifact_provenance(path, excluded=frozenset({relative}), legacy_path_order=legacy_path_order, progress=progress)
 
 
 def artifact_provenance(path: Path, *, progress: ProgressCallback | None = None) -> tuple[str, int]:

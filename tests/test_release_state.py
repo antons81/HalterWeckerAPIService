@@ -140,6 +140,26 @@ class ReleaseStateTests(unittest.TestCase):
             bootstrap_repository=REPOSITORY_ROOT,
         )
 
+    def test_legacy_tree_order_still_checks_every_byte(self):
+        from unittest.mock import patch
+        import release_state as rs
+        root = self.candidate / "stop-data"
+        (root / "stops-extra").write_bytes(b"old")
+        sha, size = rs.stop_data_artifact_provenance(root, legacy_path_order=True)
+        self.assertNotEqual(sha, rs.stop_data_artifact_provenance(root)[0])
+        entry = {"sha256": sha, "size": size}
+        metadata = self.candidate / "release-metadata.json"
+        metadata.write_text(json.dumps({"releaseID": self.candidate.name,
+            "incrementalBuild": {"artifactDigests": {"stop-data": entry}}}))
+        digest, length = rs.artifact_provenance(metadata)
+        state = {"completedStage": "commit", "candidateIntegrity": {"files": {
+            "stop-data": entry, "release-metadata.json": {"sha256": digest, "size": length}}}}
+        with patch.object(rs, "read_state", return_value=state):
+            rs.verify_candidate_stop_data(self.candidate)
+            (root / "stops-extra").write_bytes(b"new")
+            with self.assertRaises(rs.ResumeError):
+                rs.verify_candidate_stop_data(self.candidate)
+
     def test_bootstrap_refuses_preexisting_metadata_tampering(self):
         self._write_state("candidate-validation")
         path = self.candidate / "release-metadata.json"
@@ -153,6 +173,36 @@ class ReleaseStateTests(unittest.TestCase):
                         self._write_bootstrap_state()
                     bootstrap.assert_not_called()
                 self.assertEqual((self.candidate / "release-state.json").read_bytes(), state)
+
+    def test_import_transition_seals_only_receipts_bound_to_original_austrian_inputs(self):
+        path = self.candidate / "austrian-artifacts.json"
+        component = {"year": 2027, "sha256": "a" * 64, "size": 42}
+        source = {"source": "vor", **component}
+        original = {"sources": [source]}
+        path.write_text(json.dumps(original, ensure_ascii=False, indent=2))
+        self._write_state("candidate-validation")
+        receipt = {
+            "schemaVersion": 1,
+            "inputComponents": [{"componentID": "2027", **component}],
+            "preparedArchive": {"sha256": "b" * 64, "size": 24},
+        }
+
+        def publish(entry):
+            path.write_text(json.dumps({"sources": [entry]}, ensure_ascii=False, indent=2) + "\n")
+
+        publish({**source, "size": 43, "rolloverPreparationEvidence": receipt})
+        with self.assertRaisesRegex(ResumeError, "austrian-artifacts"):
+            self._write_state("static-departures")
+        publish({**source, "rolloverPreparationEvidence": {**receipt, "inputComponents": []}})
+        with self.assertRaisesRegex(ResumeError, "austrian-artifacts"):
+            self._write_state("static-departures")
+        publish({**source, "rolloverPreparationEvidence": receipt})
+        self._write_bootstrap_state()
+        state = json.loads((self.candidate / "release-state.json").read_text())
+        self.assertEqual(
+            state["candidateIntegrity"]["files"][path.name]["sha256"],
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
 
     def test_bootstrap_rejects_unexpected_changes_during_transition(self):
         from scripts.bootstrap_incremental_baseline import bootstrap
