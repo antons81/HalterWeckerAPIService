@@ -49,6 +49,7 @@ from .external_gtfs import (
 )
 from .external_staging import StructuralProviderContext
 from .normalized_provider_artifact import (
+    SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
     load_or_build as load_or_build_normalized,
     probe_existing_for_raw_sha,
 )
@@ -643,6 +644,7 @@ def _probe_external_build_cache(
     sources: Mapping[str, Mapping[str, object]],
     normalized_cache_root: Path,
     environ: Mapping[str, str],
+    semantic_fingerprints: Mapping[str, object] | None = None,
 ):
     """Resolve and probe the same transformed cache identity used by runtime."""
     if not cache_enabled(environ):
@@ -664,6 +666,7 @@ def _probe_external_build_cache(
         city_id=city_ids[0],
         city_ids=city_ids,
         merge_group_members=_merge_group_members(provider_id, source, sources),
+        semantic_fingerprints=semantic_fingerprints,
     )
     cache = ExternalBuildCache(
         _external_build_cache_root(normalized_cache_root, environ),
@@ -673,6 +676,30 @@ def _probe_external_build_cache(
         include_trip_index=bool(source.get("buildTripIndex", True)),
     )
     return key, cache.probe(key), city_ids
+
+
+def _verified_cache_semantics(
+    source_record: Mapping[str, object] | None,
+    raw_sha256: str,
+) -> Mapping[str, object] | None:
+    """Use upstream semantic evidence only when it seals these exact archive bytes."""
+    if not isinstance(source_record, Mapping):
+        return None
+    if source_record.get("status") != "verified" or source_record.get("validation") != "passed":
+        return None
+    if source_record.get("sha256") != raw_sha256:
+        return None
+    fingerprints = source_record.get("semanticFingerprints")
+    if not isinstance(fingerprints, Mapping):
+        return None
+    if (
+        fingerprints.get("schemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+        or fingerprints.get("status") != "verified"
+        or fingerprints.get("rawZipSHA256") != raw_sha256
+        or fingerprints.get("unsupportedDependencies") != []
+    ):
+        return None
+    return fingerprints
 
 
 def _load_structural_provider_context(
@@ -1052,6 +1079,7 @@ def full_chain_preflight(
     raw_snapshot: Mapping[str, Mapping[str, object]],
     runtime_provider_ids: tuple[str, ...] | None = None,
     gtfs_artifacts: Mapping[str, object] | None = None,
+    verified_sources: Mapping[str, Mapping[str, object]] | None = None,
     common_snapshot_fingerprint: str | None = None,
 ) -> dict[str, object]:
     """Probe the complete runtime artifact chain without building or mutating cache."""
@@ -1127,6 +1155,9 @@ def full_chain_preflight(
                     sources=sources,
                     normalized_cache_root=normalized_cache_root,
                     environ=environment,
+                    semantic_fingerprints=_verified_cache_semantics(
+                        (verified_sources or {}).get(provider_id), raw_sha,
+                    ),
                 )
                 report["transformed"] = {
                     "status": build_lookup.status,

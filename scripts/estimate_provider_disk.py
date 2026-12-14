@@ -169,7 +169,7 @@ def forecast_full_sqlite_build_cache_misses(
     runtime_provider_ids: str | None,
     environ: dict[str, str] | None = None,
 ) -> dict:
-    """Forecast only the 13 build-time transform caches used by full-SQLite mode.
+    """Forecast all configured build-time transform caches in full-SQLite mode.
 
     The unified database pipeline deliberately publishes no provider runtime
     shards or departure partitions. For a transformed-cache miss, charge a
@@ -190,6 +190,7 @@ def forecast_full_sqlite_build_cache_misses(
         provider_selection_plan,
         resolve_runtime_provider_ids,
     )
+    from scripts.external_build_cache import TRANSFORMED_CACHE_PROVIDER_IDS
 
     values = dict(os.environ if environ is None else environ)
     selection = provider_selection_plan(
@@ -212,10 +213,25 @@ def forecast_full_sqlite_build_cache_misses(
         raise ValueError("full-SQLite transformed build cache is disabled")
 
     sources = _source_map(repository_root)
+    configured_cache_ids = values.get("HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS", "")
+    cache_provider_ids = (
+        tuple(item.strip() for item in configured_cache_ids.split(",") if item.strip())
+        if configured_cache_ids.strip()
+        else selected
+    )
+    if len(cache_provider_ids) != len(set(cache_provider_ids)):
+        raise ValueError("full-SQLite cache provider allowlist contains duplicates")
+    unknown_cache_ids = sorted(set(cache_provider_ids) - set(sources))
+    unsupported_cache_ids = sorted(set(cache_provider_ids) - TRANSFORMED_CACHE_PROVIDER_IDS)
+    if unknown_cache_ids or unsupported_cache_ids:
+        raise ValueError(
+            "full-SQLite cache provider allowlist is invalid: "
+            f"unknown={unknown_cache_ids} unsupported={unsupported_cache_ids}"
+        )
     cache_root = _external_build_cache_root(normalized_cache_root, values)
     provider_reports = []
     total_bytes = 0
-    for provider_id in selected:
+    for provider_id in cache_provider_ids:
         if not cache_provider_allowed(provider_id, values):
             raise ValueError(
                 f"full-SQLite build cache provider is not allowlisted: {provider_id}"
@@ -236,6 +252,9 @@ def forecast_full_sqlite_build_cache_misses(
             sources=sources,
             normalized_cache_root=normalized_cache_root,
             environ=values,
+            semantic_fingerprints=_verified_gtfs_artifact_semantics(
+                gtfs_artifacts, provider_id, raw_sha
+            ),
         )
         status = lookup.status
         if status in REUSABLE:
@@ -282,10 +301,39 @@ def forecast_full_sqlite_build_cache_misses(
     return {
         "mode": "full-sqlite-build-cache-only",
         "runtimeProviders": [],
+        "incrementalProviders": list(selected),
+        "cacheProviders": list(cache_provider_ids),
         "additionalBytes": total_bytes,
         "additionalKiB": (total_bytes + 1023) // 1024,
         "providers": provider_reports,
     }
+
+
+def _verified_gtfs_artifact_semantics(
+    artifacts: dict,
+    provider_id: str,
+    raw_sha256: str,
+) -> dict | None:
+    """Return semantic key material sealed to the validated input archive."""
+    from scripts.normalized_provider_artifact import SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+
+    external = artifacts.get("external")
+    record = external.get(provider_id) if isinstance(external, dict) else None
+    if not isinstance(record, dict) or record.get("sha256") != raw_sha256:
+        return None
+    fingerprints = record.get("semanticFingerprints")
+    if not isinstance(fingerprints, dict):
+        return None
+    if (
+        record.get("semanticEvidenceStatus")
+        not in {"computed-and-stored", "state-hit", "computed-ephemeral"}
+        or fingerprints.get("rawZipSHA256") != raw_sha256
+        or fingerprints.get("schemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+        or fingerprints.get("status") != "verified"
+        or fingerprints.get("unsupportedDependencies") != []
+    ):
+        return None
+    return fingerprints
 
 
 def main() -> None:

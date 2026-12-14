@@ -25,6 +25,10 @@ INCREMENTAL_PROVIDERS = (
     "511-bay-area,australia-translink-seq,australia-transport-nsw,cta-chicago,"
     "mbta-boston,stm-montreal"
 )
+TRANSFORMED_CACHE_PROVIDERS = (
+    INCREMENTAL_PROVIDERS
+    + ",finland-hsl,king-county-metro,mta-ny-nyct-bus,translink,wmata-bus"
+)
 BUILD_PROVIDERS = INCREMENTAL_PROVIDERS + ",germany"
 
 
@@ -955,6 +959,7 @@ assert callable(validate_validation_receipt)
             "runtimeProviders=none duplicateDepartureCache=disabled",
             result.stdout,
         )
+        self.assertIn(f"cacheProviders={TRANSFORMED_CACHE_PROVIDERS}", result.stdout)
         self.assertIn("stage=legacy-import status=PASS", result.stdout)
         self.assertIn("stage=incremental-candidate-validation status=PASS", result.stdout)
         self.assertIn("stage=activation status=PASS mode=DRY_RUN pointerSwitch=NOT_RUN", result.stdout)
@@ -1227,6 +1232,7 @@ assert callable(validate_validation_receipt)
             "runtimeProviders=none duplicateDepartureCache=disabled",
             result.stdout,
         )
+        self.assertIn(f"cacheProviders={TRANSFORMED_CACHE_PROVIDERS}", result.stdout)
 
     def test_incremental_production_failure_keeps_current_release_unchanged(self) -> None:
         self.configure_resume_pointer_layout()

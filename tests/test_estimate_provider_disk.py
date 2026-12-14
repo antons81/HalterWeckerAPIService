@@ -78,12 +78,12 @@ class ProviderDiskForecastTests(unittest.TestCase):
             with zipfile.ZipFile(raw, "w") as archive:
                 archive.writestr("stops.txt", b"stop")
 
-            cached_generation = cache_root / "provider" / "old-generation"
+            cached_generation = cache_root / "cta-chicago" / "old-generation"
             output = cached_generation / "stops" / "city.json"
             output.parent.mkdir(parents=True)
             output.write_bytes(b"s" * (2 * MIB))
             manifest = {
-                "providerID": "provider",
+                "providerID": "cta-chicago",
                 "complete": True,
                 "status": "complete",
                 "cachedOutputs": [
@@ -93,13 +93,13 @@ class ProviderDiskForecastTests(unittest.TestCase):
             (cached_generation / "manifest.json").write_text(json.dumps(manifest))
 
             source = {
-                "id": "provider",
+                "id": "cta-chicago",
                 "artifactGroup": "external",
                 "buildTripIndex": False,
             }
             environment = {
-                "HALTEWECKER_INCREMENTAL_PROVIDER_IDS": "provider",
-                "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": "provider",
+                "HALTEWECKER_INCREMENTAL_PROVIDER_IDS": "cta-chicago",
+                "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": "cta-chicago",
                 "HALTEWECKER_EXTERNAL_BUILD_CACHE": "1",
                 "HALTEWECKER_EXTERNAL_TRANSFORMED_BUILD_CACHE": "1",
                 "HALTEWECKER_EXTERNAL_BUILD_CACHE_ROOT": str(cache_root),
@@ -108,7 +108,7 @@ class ProviderDiskForecastTests(unittest.TestCase):
             key = SimpleNamespace(value="new-cache-key")
             artifacts = {
                 "external": {
-                    "provider": {
+                    "cta-chicago": {
                         "path": str(raw),
                         "sha256": "f" * 64,
                     }
@@ -118,11 +118,11 @@ class ProviderDiskForecastTests(unittest.TestCase):
             with (
                 mock.patch(
                     "scripts.run_incremental_provider_pipeline.provider_selection_plan",
-                    return_value={"selectedProviders": ["provider"]},
+                    return_value={"selectedProviders": ["cta-chicago"]},
                 ),
                 mock.patch(
                     "scripts.run_incremental_provider_pipeline._source_map",
-                    return_value={"provider": source},
+                    return_value={"cta-chicago": source},
                 ),
                 mock.patch(
                     "scripts.run_incremental_provider_pipeline._raw_entry",
@@ -158,6 +158,97 @@ class ProviderDiskForecastTests(unittest.TestCase):
             self.assertEqual(result["additionalBytes"], expected)
             self.assertEqual(result["providers"][0]["status"], "MISS")
 
+    def test_full_sqlite_forecast_uses_only_bound_semantics_and_separate_cache_allowlist(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            raw = root / "feed.zip"
+            with zipfile.ZipFile(raw, "w") as archive:
+                archive.writestr("stops.txt", b"stop")
+            selected = "cta-chicago"
+            cache_ids = ("cta-chicago", "finland-hsl")
+            selected_sha = "f" * 64
+            extra_sha = "a" * 64
+            fingerprints = {
+                "schemaVersion": 1,
+                "status": "verified",
+                "rawZipSHA256": selected_sha,
+                "unsupportedDependencies": [],
+                "structureFingerprint": "1" * 64,
+            }
+            artifacts = {
+                "external": {
+                    selected: {
+                        "path": str(raw),
+                        "sha256": selected_sha,
+                        "semanticEvidenceStatus": "state-hit",
+                        "semanticFingerprints": fingerprints,
+                    },
+                    "finland-hsl": {
+                        "path": str(raw),
+                        "sha256": extra_sha,
+                        "semanticEvidenceStatus": "computed-and-stored",
+                        "semanticFingerprints": fingerprints | {"rawZipSHA256": selected_sha},
+                    },
+                }
+            }
+            environment = {
+                "HALTEWECKER_INCREMENTAL_PROVIDER_IDS": selected,
+                "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": ",".join(cache_ids),
+                "HALTEWECKER_EXTERNAL_BUILD_CACHE": "1",
+                "HALTEWECKER_EXTERNAL_TRANSFORMED_BUILD_CACHE": "1",
+                "HALTEWECKER_EXTERNAL_BUILD_CACHE_ROOT": str(root / "cache"),
+            }
+            sources = {
+                provider_id: {"id": provider_id, "artifactGroup": "external", "buildTripIndex": False}
+                for provider_id in cache_ids
+            }
+            probes = []
+
+            def probe(**kwargs):
+                probes.append(kwargs)
+                return (
+                    SimpleNamespace(value=f"key-{kwargs['provider_id']}"),
+                    SimpleNamespace(status="HIT", reason="validated cache"),
+                    ("city",),
+                )
+
+            with (
+                mock.patch(
+                    "scripts.run_incremental_provider_pipeline.provider_selection_plan",
+                    return_value={"selectedProviders": [selected]},
+                ),
+                mock.patch(
+                    "scripts.run_incremental_provider_pipeline._source_map",
+                    return_value=sources,
+                ),
+                mock.patch(
+                    "scripts.run_incremental_provider_pipeline._raw_entry",
+                    side_effect=[(raw, selected_sha), (raw, extra_sha)],
+                ),
+                mock.patch(
+                    "scripts.run_incremental_provider_pipeline._provider_cities",
+                    return_value=[{"id": "city"}],
+                ),
+                mock.patch(
+                    "scripts.run_incremental_provider_pipeline._probe_external_build_cache",
+                    side_effect=probe,
+                ),
+            ):
+                result = forecast_full_sqlite_build_cache_misses(
+                    repository_root=root / "repo",
+                    stop_data_root=root / "stop-data",
+                    gtfs_artifacts=artifacts,
+                    normalized_cache_root=root / "provider-artifacts" / "normalized",
+                    runtime_provider_ids="",
+                    environ=environment,
+                )
+
+            self.assertEqual(result["incrementalProviders"], [selected])
+            self.assertEqual(result["cacheProviders"], list(cache_ids))
+            self.assertEqual([item["provider_id"] for item in probes], list(cache_ids))
+            self.assertEqual(probes[0]["semantic_fingerprints"], fingerprints)
+            self.assertIsNone(probes[1]["semantic_fingerprints"])
+
     def test_full_sqlite_forecast_does_not_charge_a_valid_cache_hit(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -165,27 +256,27 @@ class ProviderDiskForecastTests(unittest.TestCase):
             with zipfile.ZipFile(raw, "w") as archive:
                 archive.writestr("stops.txt", b"stop")
             source = {
-                "id": "provider",
+                "id": "cta-chicago",
                 "artifactGroup": "external",
                 "buildTripIndex": False,
             }
             environment = {
-                "HALTEWECKER_INCREMENTAL_PROVIDER_IDS": "provider",
-                "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": "provider",
+                "HALTEWECKER_INCREMENTAL_PROVIDER_IDS": "cta-chicago",
+                "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": "cta-chicago",
                 "HALTEWECKER_EXTERNAL_BUILD_CACHE": "1",
                 "HALTEWECKER_EXTERNAL_TRANSFORMED_BUILD_CACHE": "1",
                 "HALTEWECKER_EXTERNAL_BUILD_CACHE_ROOT": str(root / "cache"),
             }
-            artifacts = {"external": {"provider": {"path": str(raw)}}}
+            artifacts = {"external": {"cta-chicago": {"path": str(raw)}}}
 
             with (
                 mock.patch(
                     "scripts.run_incremental_provider_pipeline.provider_selection_plan",
-                    return_value={"selectedProviders": ["provider"]},
+                    return_value={"selectedProviders": ["cta-chicago"]},
                 ),
                 mock.patch(
                     "scripts.run_incremental_provider_pipeline._source_map",
-                    return_value={"provider": source},
+                    return_value={"cta-chicago": source},
                 ),
                 mock.patch(
                     "scripts.run_incremental_provider_pipeline._raw_entry",

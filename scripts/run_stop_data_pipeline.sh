@@ -381,10 +381,12 @@ if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" && "${HALTEWECKER_INCREMENTAL_BASELINE_B
   exit 64
 fi
 
-# The selected providers use incremental artifacts only as build caches. Every
-# provider is still imported into the single full SQLite database.
+# Incremental operation scope stays limited to the approved providers; the
+# transformed build cache can cover additional registry providers safely.
+# Every configured provider is still imported into the single full SQLite DB.
 if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
   expected_incremental_providers="ttc-surface,ttc-subway,norway,sweden,poland-warsaw,poland-wkd,511-bay-area,australia-translink-seq,australia-transport-nsw,cta-chicago,mbta-boston,stm-montreal"
+  expected_external_cache_providers="$expected_incremental_providers,finland-hsl,king-county-metro,mta-ny-nyct-bus,translink,wmata-bus"
   configured_incremental_providers="${HALTEWECKER_INCREMENTAL_PROVIDER_IDS-$expected_incremental_providers}"
   # Older installed units still pass the former exact list. Never forward Israel to the build.
   if [[ "$configured_incremental_providers" != "$expected_incremental_providers" &&
@@ -400,7 +402,7 @@ if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
   export HALTEWECKER_EXTERNAL_BUILD_CACHE_ROOT="$CACHE_ROOT/external-build"
   HALTEWECKER_RUNTIME_PROVIDER_IDS=""
   export HALTEWECKER_RUNTIME_PROVIDER_IDS
-  export HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS="$expected_incremental_providers"
+  export HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS="$expected_external_cache_providers"
   export HALTEWECKER_EXTERNAL_DEPARTURES_V3_PROVIDERS=""
   export HALTEWECKER_EXTERNAL_DEPARTURE_CACHE=0
   export HALTEWECKER_EXTERNAL_DEPARTURE_CACHE_PROVIDERS=""
@@ -411,7 +413,7 @@ if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
   if [[ -n "$RAW_SNAPSHOT_MANIFEST" ]]; then
     export HALTEWECKER_EXTERNAL_BUILD_CACHE_EXACT_ONLY=1
   fi
-  echo "[Nightly] stage=cache-policy mode=full-sqlite incrementalProviders=$HALTEWECKER_INCREMENTAL_PROVIDER_IDS runtimeProviders=none duplicateDepartureCache=disabled cacheRoot=$HALTEWECKER_EXTERNAL_BUILD_CACHE_ROOT normalizedCacheRoot=$HALTEWECKER_NORMALIZED_PROVIDER_CACHE_ROOT"
+  echo "[Nightly] stage=cache-policy mode=full-sqlite incrementalProviders=$HALTEWECKER_INCREMENTAL_PROVIDER_IDS runtimeProviders=none duplicateDepartureCache=disabled cacheProviders=$HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS cacheRoot=$HALTEWECKER_EXTERNAL_BUILD_CACHE_ROOT normalizedCacheRoot=$HALTEWECKER_NORMALIZED_PROVIDER_CACHE_ROOT"
 fi
 
 SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"

@@ -1579,22 +1579,63 @@ class IncrementalProviderPipelineTests(unittest.TestCase):
                 projection_fingerprint="projection",
             )
             lookup = SimpleNamespace(status="MISS", reason="cache key not found", directory=None)
+            fingerprints = {
+                "schemaVersion": incremental.SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+                "status": "verified",
+                "rawZipSHA256": "a" * 64,
+                "unsupportedDependencies": [],
+            }
+            source_evidence = {
+                "status": "verified",
+                "validation": "passed",
+                "sha256": "a" * 64,
+                "semanticFingerprints": fingerprints,
+            }
             with (
                 unittest.mock.patch.object(incremental, "provider_selection_plan", return_value={"selectedProviders": ["provider"]}),
                 unittest.mock.patch.object(incremental, "validate_incremental_artifact_strategies", return_value={"provider": incremental.STRUCTURAL_SUFFICIENT}),
                 unittest.mock.patch.object(incremental, "_source_map", return_value={"provider": {"timezone": "UTC", "departurePackageDays": 1}}),
                 unittest.mock.patch.object(incremental, "_raw_entry", return_value=(raw_path, "a" * 64)),
                 unittest.mock.patch.object(incremental, "_provider_cities", return_value=[{"id": "city"}]),
-                unittest.mock.patch.object(incremental, "_probe_external_build_cache", return_value=(build_key, lookup, ("city",))),
+                unittest.mock.patch.object(incremental, "_probe_external_build_cache", return_value=(build_key, lookup, ("city",))) as cache_probe,
             ):
                 report = incremental.full_chain_preflight(
                     repository_root=REPOSITORY_ROOT, stop_data_root=root / "stops",
                     normalized_cache_root=root / "normalized", static_artifact_root=root / "static",
                     dates=[date(2026, 10, 11)], provider_ids=("provider",), raw_snapshot={},
+                    verified_sources={"provider": source_evidence},
                 )
             self.assertEqual(report["status"], "PASS")
             self.assertEqual(report["plannedBuildCount"], 1)
             self.assertEqual(report["plannedBuilds"][0]["stage"], "transformed")
+            self.assertEqual(
+                cache_probe.call_args.kwargs["semantic_fingerprints"],
+                fingerprints,
+            )
+
+    def test_verified_cache_semantics_rejects_stale_or_unverified_evidence(self):
+        raw_sha = "a" * 64
+        fingerprints = {
+            "schemaVersion": incremental.SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+            "status": "verified",
+            "rawZipSHA256": raw_sha,
+            "unsupportedDependencies": [],
+        }
+        base = {
+            "status": "verified",
+            "validation": "passed",
+            "sha256": raw_sha,
+            "semanticFingerprints": fingerprints,
+        }
+        self.assertEqual(incremental._verified_cache_semantics(base, raw_sha), fingerprints)
+        self.assertIsNone(incremental._verified_cache_semantics(base, "b" * 64))
+        self.assertIsNone(incremental._verified_cache_semantics(
+            base | {"status": "preserved-stale"}, raw_sha,
+        ))
+        self.assertIsNone(incremental._verified_cache_semantics(
+            base | {"semanticFingerprints": fingerprints | {"unsupportedDependencies": ["unknown"]}},
+            raw_sha,
+        ))
 
     def test_missing_raw_input_remains_a_preflight_blocker(self):
         with tempfile.TemporaryDirectory() as temporary:

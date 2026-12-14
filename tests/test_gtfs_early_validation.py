@@ -5,6 +5,7 @@ Created by Anton on 2026-12-02.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -15,7 +16,7 @@ import urllib.error
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.external_gtfs import matching_external_cities
 from scripts.gtfs_early_validation import CalendarCoverageUnproven, UnusableGTFS, validate_timetable
@@ -289,6 +290,76 @@ class LastKnownGoodTests(unittest.TestCase):
 
 
 class ProductionPreparationTests(unittest.TestCase):
+    def _load_prepare_module(self):
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "prepare_gtfs_artifacts.py"
+        specification = importlib.util.spec_from_file_location(
+            "prepare_gtfs_artifacts_test_module", script_path
+        )
+        self.assertIsNotNone(specification)
+        module = importlib.util.module_from_spec(specification)
+        with patch.object(sys, "path", [str(script_path.parent), *sys.path]):
+            specification.loader.exec_module(module)
+        return module
+
+    def test_transformed_cache_evidence_is_attached_to_the_exact_archive(self):
+        archive = make_archive(Path(tempfile.mkdtemp()) / "provider.zip")
+        self.addCleanup(archive.parent.rmdir)
+        self.addCleanup(archive.unlink)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        fingerprints = {
+            "schemaVersion": 1,
+            "status": "verified",
+            "structureFingerprint": "1" * 64,
+            "scheduleFingerprint": "2" * 64,
+            "calendarFingerprint": "3" * 64,
+            "geometryFingerprint": "4" * 64,
+            "metadataFingerprint": "5" * 64,
+            "providerSpecificFingerprint": "6" * 64,
+            "memberSetFingerprint": "7" * 64,
+            "contentFingerprint": "8" * 64,
+            "unsupportedDependencies": [],
+        }
+        artifacts = {"external": {"cta-chicago": {
+            "path": str(archive), "sha256": digest, "size": archive.stat().st_size,
+        }}}
+        cache = Mock()
+        cache.semantic_fingerprints.return_value = (fingerprints, "computed-and-stored")
+
+        module = self._load_prepare_module()
+        with patch.dict(os.environ, {
+            "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": "cta-chicago",
+        }), patch.object(module, "validation_enabled", return_value=True):
+            module.attach_transformed_cache_evidence(cache, artifacts)
+
+        cache.semantic_fingerprints.assert_called_once()
+        self.assertEqual(
+            artifacts["external"]["cta-chicago"]["semanticFingerprints"],
+            fingerprints | {"rawZipSHA256": digest},
+        )
+        self.assertEqual(
+            artifacts["external"]["cta-chicago"]["semanticEvidenceStatus"],
+            "computed-and-stored",
+        )
+
+    def test_transformed_cache_evidence_failure_does_not_block_full_preparation(self):
+        archive = make_archive(Path(tempfile.mkdtemp()) / "provider.zip")
+        self.addCleanup(archive.parent.rmdir)
+        self.addCleanup(archive.unlink)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        artifacts = {"external": {"cta-chicago": {
+            "path": str(archive), "sha256": digest, "size": archive.stat().st_size,
+        }}}
+        cache = Mock()
+        cache.semantic_fingerprints.side_effect = OSError("temporary workspace unavailable")
+
+        module = self._load_prepare_module()
+        with patch.dict(os.environ, {
+            "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": "cta-chicago",
+        }), patch.object(module, "validation_enabled", return_value=True):
+            module.attach_transformed_cache_evidence(cache, artifacts)
+
+        self.assertNotIn("semanticFingerprints", artifacts["external"]["cta-chicago"])
+
     def test_composed_feed_preparation_rejects_bad_component_before_bundle(self):
         with tempfile.TemporaryDirectory() as context:
             root = Path(context)

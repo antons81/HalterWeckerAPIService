@@ -604,6 +604,87 @@ def resolve_one(
     return result
 
 
+def attach_transformed_cache_evidence(
+    cache: GTFSArtifactCache,
+    artifacts: dict[str, object],
+) -> None:
+    """Compute cache-key evidence once while the validated input archive is open to the build."""
+    try:
+        from .external_build_cache import TRANSFORMED_CACHE_PROVIDER_IDS
+        from .external_gtfs import _semantic_fingerprint_temporary_budget
+    except ImportError:
+        from external_build_cache import TRANSFORMED_CACHE_PROVIDER_IDS
+        from external_gtfs import _semantic_fingerprint_temporary_budget
+
+    configured = os.environ.get("HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS", "")
+    provider_ids = tuple(item.strip() for item in configured.split(",") if item.strip())
+    if not provider_ids:
+        return
+    if len(provider_ids) != len(set(provider_ids)) or set(provider_ids) - TRANSFORMED_CACHE_PROVIDER_IDS:
+        raise ValueError("transformed cache allowlist contains duplicate or unsupported providers")
+    if not validation_enabled():
+        return
+
+    external = artifacts.get("external")
+    if not isinstance(external, dict):
+        return
+    for provider_id in provider_ids:
+        entry = external.get(provider_id)
+        if not isinstance(entry, dict):
+            continue
+        raw_path_value = entry.get("path")
+        raw_sha = entry.get("sha256")
+        raw_size = entry.get("size")
+        if (
+            not isinstance(raw_path_value, str)
+            or not isinstance(raw_sha, str)
+            or len(raw_sha) != 64
+            or type(raw_size) is not int
+            or raw_size <= 0
+        ):
+            print(
+                f"[GTFSCache] source={provider_id} stage=semantic-fingerprint "
+                "status=unavailable reason=raw-provenance-missing",
+                flush=True,
+            )
+            continue
+        path = Path(raw_path_value)
+        if not path.is_file() or not zipfile.is_zipfile(path) or path.stat().st_size != raw_size:
+            print(
+                f"[GTFSCache] source={provider_id} stage=semantic-fingerprint "
+                "status=unavailable reason=validated-archive-unavailable",
+                flush=True,
+            )
+            continue
+        started = time.monotonic()
+        try:
+            fingerprints, evidence_status = cache.semantic_fingerprints(
+                provider_id,
+                path,
+                raw_sha256=raw_sha,
+                archive_size=raw_size,
+                maximum_temporary_bytes=_semantic_fingerprint_temporary_budget(),
+            )
+        except Exception as error:
+            print(
+                f"[GTFSCache] source={provider_id} stage=semantic-fingerprint "
+                f"status=unavailable reason={type(error).__name__} "
+                f"duration={time.monotonic() - started:.2f}s",
+                flush=True,
+            )
+            continue
+        status = str(fingerprints.get("status", "unverified"))
+        if status == "verified" and fingerprints.get("unsupportedDependencies") == []:
+            entry["semanticFingerprints"] = dict(fingerprints) | {"rawZipSHA256": raw_sha}
+            entry["semanticEvidenceStatus"] = evidence_status
+        print(
+            f"[GTFSCache] source={provider_id} stage=semantic-fingerprint "
+            f"status={evidence_status if status == 'verified' else 'unverified'} "
+            f"evidence={status} duration={time.monotonic() - started:.2f}s",
+            flush=True,
+        )
+
+
 def validate_local_gtfs_path(source_id: str, path: Path) -> str:
     if not path.exists():
         raise ValueError(
@@ -1100,6 +1181,8 @@ def main() -> None:
                                 for key, entry in list(outages.items())[-report_limit:]},
                 })
             print(f"[GTFSCache] source={source_id} status={SKIPPED_UNAVAILABLE} reason={reason[:400]}", flush=True)
+
+    attach_transformed_cache_evidence(cache, result)
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

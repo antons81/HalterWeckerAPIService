@@ -410,7 +410,8 @@ def eligible_for_scoped_update(plan: dict) -> tuple[bool, str]:
 def forecast_calendar_artifacts(repository: Path, stop_data: Path, gtfs_artifacts: Path,
                                 active_release: Path, normalized_root: Path,
                                 static_root: Path, provider_ids: tuple[str, ...],
-                                runtime_ids: tuple[str, ...], dates: list[date]) -> dict:
+                                runtime_ids: tuple[str, ...], dates: list[date],
+                                verified_sources: dict | None = None) -> dict:
     from scripts.estimate_provider_disk import forecast_provider_allocations
 
     selection = provider_selection_plan(repository, provider_ids=provider_ids)
@@ -424,6 +425,7 @@ def forecast_calendar_artifacts(repository: Path, stop_data: Path, gtfs_artifact
         raw_snapshot=None,
         runtime_provider_ids=runtime_ids,
         gtfs_artifacts=read_object(gtfs_artifacts),
+        verified_sources=verified_sources,
     )
     forecast = forecast_provider_allocations(
         plan,
@@ -571,6 +573,7 @@ def _run_with_stable_baseline(args) -> dict:
                 valid_through=window_through,
                 window_days=args.window_days,
             ),
+            verified_sources=payload.get("sources"),
         )
         payload["diskEstimates"] = {
             "candidateDatabaseBytes": candidate_database,
