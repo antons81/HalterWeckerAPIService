@@ -14,6 +14,7 @@ import argparse
 from contextlib import ExitStack
 import gzip
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -55,6 +56,11 @@ try:
     from .gtfs_csv import normalized_dict_reader
 except ImportError:
     from gtfs_csv import normalized_dict_reader
+
+try:
+    from .stop_package_cache import GermanStopPackageCache
+except ImportError:
+    from stop_package_cache import GermanStopPackageCache
 
 try:
     from .kyiv_open_data import KyivResourceCache
@@ -3300,6 +3306,38 @@ def build_stop_packages(
     return manifest, skipped_stop_count, package_stops_by_city_id
 
 
+def german_stop_package_generator_fingerprint() -> str:
+    generator_functions = (
+        build_stop_packages,
+        municipality_spatial_index,
+        grid_coordinate,
+        municipality_stop_packages,
+        municipality_for_coordinate,
+        point_is_in_geometry,
+        point_is_in_polygon,
+        point_is_in_ring,
+        point_is_on_segment,
+        configured_municipality_codes,
+        normalized,
+        identifier_component,
+        distance_meters,
+        write_stop_package,
+    )
+    payload = {
+        "schemaVersion": 1,
+        "constants": {
+            "earthRadiusMeters": EARTH_RADIUS_METERS,
+            "spatialGridSizeDegrees": SPATIAL_GRID_SIZE_DEGREES,
+        },
+        "functions": [
+            {"name": function.__qualname__, "source": inspect.getsource(function)}
+            for function in generator_functions
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def radar_coverage_names(cities: list[dict[str, object]]) -> set[str]:
     result = set()
     for city in cities:
@@ -3562,11 +3600,51 @@ def main(argv: list[str] | None = None) -> None:
             args.municipalities_url, cache_root=Path(args.gtfs_cache_root) / "bkg"
         ))
         german_cities = german_branch_cities(cities)
-        manifest, skipped_stop_count, package_stops_by_city_id = timed_stage(
-            "germany", "packages", lambda: build_stop_packages(
-                stops, german_cities, municipalities, output
+        package_cache = None
+        try:
+            package_cache = GermanStopPackageCache(
+                Path(args.gtfs_cache_root).parent,
+                german_stop_package_generator_fingerprint(),
             )
+            package_key = package_cache.key(stops, german_cities, municipalities)
+        except (OSError, TypeError, ValueError) as error:
+            package_key = None
+            print(f"[StopPackageCache] source=germany status=MISS reason=unverified-input:{type(error).__name__}", flush=True)
+        cached_packages, cache_status = (
+            package_cache.load(package_key, output)
+            if package_cache is not None and package_key
+            else (None, "unverified-input")
         )
+        if cached_packages is not None:
+            print(f"[StopPackageCache] source=germany status=HIT key={package_key}", flush=True)
+            manifest, skipped_stop_count, package_stops_by_city_id = cached_packages
+            timed_stage("germany", "packages", lambda: cached_packages)
+        else:
+            if package_cache is not None and package_key:
+                print(
+                    f"[StopPackageCache] source=germany status=MISS key={package_key} reason={cache_status}",
+                    flush=True,
+                )
+            package_result = timed_stage(
+                "germany", "packages", lambda: build_stop_packages(
+                    stops, german_cities, municipalities, output
+                )
+            )
+            manifest, skipped_stop_count, package_stops_by_city_id = package_result
+            if package_key:
+                try:
+                    stored = package_cache.store(
+                        package_key, output, manifest, skipped_stop_count, package_stops_by_city_id
+                    )
+                    print(
+                        f"[StopPackageCache] source=germany status={stored.upper()} key={package_key}",
+                        flush=True,
+                    )
+                except (OSError, TypeError, ValueError) as error:
+                    print(
+                        f"[StopPackageCache] source=germany status=SKIPPED reason=cache-write:{type(error).__name__}",
+                        flush=True,
+                    )
         manifest_sources = {
             str(entry["id"]): "German GTFS branch (config/cities.json)"
             for entry in manifest
