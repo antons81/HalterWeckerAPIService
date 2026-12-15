@@ -17,7 +17,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from austrian_rollover import (
     AustrianCalendarCoverageError,
+    _columns,
     _merge_annual_identity_row,
+    _rows,
     build_window_scoped_archive,
     calendar_window_evidence,
     max_stop_time_day_offset,
@@ -41,6 +43,18 @@ class AustrianRolloverTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="austrian-rollover-test-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+
+    def test_streamed_columns_match_row_reader(self):
+        archive = self.root / "columns.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("stop_times.txt", 'trip_id,stop_id,arrival_time\n" a,b ", s1 ,25:10:00\n\nx,s2\n')
+        fields = ("trip_id", "arrival_time", "missing")
+        expected = [tuple(row.get(field, "") for field in fields) for _, row in _rows(archive, "stop_times.txt")]
+        self.assertEqual(list(_columns(archive, "stop_times.txt", fields)), expected)
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("stop_times.txt", "trip_id,trip_id\na,b\n")
+        with self.assertRaises(ValueError):
+            list(_columns(archive, "stop_times.txt", fields))
 
     def archive(
         self,

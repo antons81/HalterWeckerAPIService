@@ -72,6 +72,23 @@ def _rows(path: Path, table: str) -> Iterator[tuple[list[str], dict[str, str]]]:
                 yield headers, {key: str(value or "").strip() for key, value in row.items() if key is not None}
 
 
+def _columns(path: Path, table: str, fields: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+    """Stream selected columns without allocating a dictionary for each stop time."""
+    with zipfile.ZipFile(path) as archive:
+        member = _members(archive).get(table)
+        if member is None:
+            return
+        with archive.open(member) as raw, io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as text:
+            reader = csv.reader(text)
+            headers = next(reader, [])
+            if not headers or len(headers) != len(set(headers)):
+                raise ValueError(f"GTFS table has invalid headers: {table}")
+            indices = [headers.index(field) if field in headers else -1 for field in fields]
+            for row in reader:
+                if row:
+                    yield tuple(row[index].strip() if 0 <= index < len(row) else "" for index in indices)
+
+
 def _headers(path: Path, table: str) -> list[str]:
     with zipfile.ZipFile(path) as archive:
         member = _members(archive).get(table)
@@ -207,9 +224,8 @@ def calendar_window_evidence(paths: Iterable[Path], start: date, end: date) -> d
 def max_stop_time_day_offset(paths: Iterable[Path]) -> int:
     maximum = 0
     for path in paths:
-        for _headers, row in _rows(Path(path), "stop_times.txt"):
-            for field in ("arrival_time", "departure_time"):
-                value = row.get(field, "")
+        for times in _columns(Path(path), "stop_times.txt", ("arrival_time", "departure_time")):
+            for value in times:
                 if not value:
                     continue
                 try:
@@ -296,11 +312,11 @@ def validate_austrian_component(path: Path) -> None:
         raise ValueError("Austrian feed contains no usable stops, routes or trips")
     linked = 0
     referenced_stops: set[str] = set()
-    for _fields, row in _rows(path, "stop_times.txt"):
-        if row.get("trip_id") not in trips or not row.get("stop_id") or not row.get("stop_sequence"):
+    for trip_id, stop_id, sequence in _columns(path, "stop_times.txt", ("trip_id", "stop_id", "stop_sequence")):
+        if trip_id not in trips or not stop_id or not sequence:
             continue
         linked += 1
-        referenced_stops.add(row["stop_id"])
+        referenced_stops.add(stop_id)
     if linked == 0:
         raise ValueError("Austrian feed contains no stop_times linked to trips")
     if referenced_stops - stop_ids:
