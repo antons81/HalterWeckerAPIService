@@ -26,6 +26,27 @@ from tests.test_incremental_unified_sqlite import make_feed
 
 
 class VerifiedUpstreamTests(unittest.TestCase):
+    def test_online_collection_restores_cache_policy_after_failure(self):
+        args = SimpleNamespace(seed_cache=None, seed_kyiv_cache=None, mvo_env=self.root / ".env",
+                               valid_from="2026-12-15", valid_through="2027-01-04")
+        environment = {
+            "GTFS_URL": "https://example.test/germany.zip",
+            "SWISS_GTFS_URL": "https://example.test/swiss.zip",
+            "NL_GTFS_URL": "https://example.test/nl.zip",
+            "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": "cta-chicago",
+        }
+
+        def fail_launcher(*_args, **_kwargs):
+            self.assertEqual(os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"], "")
+            raise RuntimeError("launcher failed")
+
+        with patch.dict(os.environ, environment), patch.object(builder.subprocess, "run"), patch.object(
+            builder.runpy, "run_path", side_effect=fail_launcher,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "launcher failed"):
+                builder.collect_online(args, self.root)
+            self.assertEqual(os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"], "cta-chicago")
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -196,11 +196,19 @@ def collect_online(args, workspace: Path) -> dict:
         prepare.extend(("--external-gtfs-url", f"sweden={os.environ['SWEDEN_GTFS_URL']}"))
     launcher = str(REPO / "scripts/prepare_gtfs_artifacts.py")
     previous_argv = sys.argv
+    previous_cache_providers = os.environ.get("HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS")
     try:
         sys.argv = [launcher, *prepare]
+        # The planner verifies full semantic evidence in build_manifest; the
+        # transformed cache evidence is only needed by the artifact builder.
+        os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"] = ""
         runpy.run_path(launcher, run_name="__main__")
     finally:
         sys.argv = previous_argv
+        if previous_cache_providers is None:
+            os.environ.pop("HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS", None)
+        else:
+            os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"] = previous_cache_providers
     artifact_registry = load_artifact_source_registry(REPO)
     custom = {
         key: resolve_source(GTFSArtifactCache(cache), key, artifact_source_url(config))
