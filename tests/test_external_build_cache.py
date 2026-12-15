@@ -355,6 +355,9 @@ class ExternalBuildCacheTests(unittest.TestCase):
             )
             if item["id"] == provider_id
         )
+        # These synthetic cache fixtures do not contain the TTC route partition or public stop codes.
+        for key in ("routeTypes", "stopIDFromCode", "omitUntimedNonRevenueTrips"):
+            source.pop(key, None)
         source["url"] = str(feed)
         source["cities"] = cities_path or str(source["cities"])
         return source

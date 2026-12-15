@@ -59,6 +59,34 @@ class EarlyGTFSValidationTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
+    def test_complete_window_is_checked_for_selected_route_types(self):
+        from scripts.gtfs_early_validation import make_validator
+
+        calendar = (
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+            "long,1,1,1,1,1,1,1,20261202,20261216\n"
+            "short,1,1,1,1,1,1,1,20261202,20261208\n"
+        )
+        path = make_archive(self.root / "combined.zip", {
+            "routes.txt": "route_id,agency_id,route_type\nB,A,3\nS,A,1\n",
+            "trips.txt": "route_id,service_id,trip_id\nB,long,bus\nS,short,rail\n",
+            "stop_times.txt": (
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "bus,08:00:00,08:00:00,S,1\nrail,09:00:00,09:00:00,S,1\n"
+            ),
+            "calendar.txt": calendar, "calendar_dates.txt": None,
+        })
+        timestamp = datetime(2026, 12, 2, 10, tzinfo=timezone.utc).timestamp()
+        with patch.dict(os.environ, {"HALTEWECKER_GTFS_VALIDATION_STARTED": str(int(timestamp)),
+                                     "HALTEWECKER_GTFS_VALIDATION_WORKSPACE": str(self.root)}, clear=False):
+            bus = make_validator("bus", timezone_name="Europe/Warsaw", days=15,
+                                 require_complete=True, source_scope={"routeTypes": ["3"]})
+            rail = make_validator("rail", timezone_name="Europe/Warsaw", days=15,
+                                  require_complete=True, source_scope={"routeTypes": ["1"]})
+            self.assertEqual(bus(path)["coverageStatus"], "confirmed-full")
+            with self.assertRaises(CalendarCoverageUnproven):
+                rail(path)
+
     def test_calendar_exceptions_and_links(self):
         good = make_archive(self.root / "good.zip")
         self.assertEqual(validate(good)["serviceDates"], ["2026-12-02"])
@@ -461,6 +489,72 @@ class ProductionPreparationTests(unittest.TestCase):
             upstream.write_bytes(b"corrupt")
             sources.write_text(json.dumps([provider | {"id": "required-source", "classification": "required"}]))
             self.assertNotEqual(prepare(2).returncode, 0)
+
+    def test_optional_ttc_window_isolates_expired_feeds_and_recovers(self):
+        with tempfile.TemporaryDirectory() as context:
+            root = Path(context)
+            config = root / "config"
+            config.mkdir()
+            release = root / "release"
+            release.mkdir()
+            primary = make_archive(root / "primary.zip", {
+                "calendar_dates.txt": TABLES["calendar_dates.txt"] + "SVC,20261203,1\n",
+            })
+            calendar = (
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "SVC,1,1,1,1,1,1,1,20261202,{}\n"
+            )
+            for provider in ("ttc-surface", "ttc-subway", "other-required"):
+                make_archive(root / f"{provider}.zip", {
+                    "calendar.txt": calendar.format("20261208" if provider.startswith("ttc-") else "20261216"),
+                    "calendar_dates.txt": None,
+                })
+            sources = config / "external-gtfs-sources.json"
+            providers = [
+                {"id": provider, "cities": "config/cities.json", "timezone": "Europe/Warsaw",
+                 "url": str(root / f"{provider}.zip"),
+                 "classification": "optional" if provider.startswith("ttc-") else "required",
+                 "validateStaticWindow": provider.startswith("ttc-")}
+                for provider in ("ttc-surface", "ttc-subway", "other-required")
+            ]
+            sources.write_text(json.dumps(providers))
+            (config / "cities.json").write_text(json.dumps([{
+                "id": "test-city", "name": "Test City", "packageMode": "external",
+                "latitude": 53.1515, "longitude": 16.7382, "radiusMeters": 26000,
+            }]))
+            manifest = release / "gtfs-artifacts.json"
+            timestamp = datetime(2026, 12, 2, 10, tzinfo=timezone.utc).timestamp()
+
+            def prepare():
+                process = subprocess.run(
+                    [sys.executable, "-B", "scripts/prepare_gtfs_artifacts.py",
+                     "--gtfs-url", str(primary), "--swiss-gtfs-url", str(primary),
+                     "--cache-root", str(root / "cache"), "--external-sources", str(sources),
+                     "--output", str(manifest), "--release-root", str(release)],
+                    env=os.environ | {
+                        "HALTEWECKER_GTFS_EARLY_VALIDATION": "1",
+                        "HALTEWECKER_STATIC_WINDOW_DAYS": "15",
+                        "HALTEWECKER_GTFS_VALIDATION_STARTED": str(int(timestamp)),
+                        "HALTEWECKER_GTFS_VALIDATION_WORKSPACE": str(release),
+                    }, text=True, capture_output=True,
+                )
+                self.assertEqual(process.returncode, 0, process.stderr)
+                return json.loads(manifest.read_text())["external"]
+
+            entries = prepare()
+            self.assertEqual(entries["other-required"]["status"], "updated")
+            from scripts.release_integrity import unavailable_sources, validate_candidate_sources
+            self.assertEqual(set(unavailable_sources(providers, entries)), {"ttc-surface", "ttc-subway"})
+            validate_candidate_sources(providers, entries, set(), root)
+            for provider in ("ttc-surface", "ttc-subway"):
+                self.assertEqual(entries[provider]["status"], "skipped-unavailable")
+                self.assertNotIn("path", entries[provider])
+                make_archive(root / f"{provider}.zip", {
+                    "calendar.txt": calendar.format("20261216"), "calendar_dates.txt": None,
+                })
+            entries = prepare()
+            for provider in ("ttc-surface", "ttc-subway"):
+                self.assertEqual(entries[provider]["status"], "updated")
 
     def test_resume_rejects_stale_window_and_mismatched_sha(self):
         with tempfile.TemporaryDirectory() as context:

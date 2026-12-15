@@ -367,7 +367,8 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
     }
 
 
-def validate_timetable(path, *, timezone_name, cities=(), find_cities=None, agency_id="", today=None, days=VALIDATION_DAYS):
+def validate_timetable(path, *, timezone_name, cities=(), find_cities=None, agency_id="", today=None,
+                       days=VALIDATION_DAYS, source_scope=None):
     """Stream GTFS rows and retain only IDs in a bounded disposable scratch index."""
     started = time.monotonic()
     now = int(os.environ.get("HALTEWECKER_GTFS_VALIDATION_STARTED", str(int(time.time()))))
@@ -377,10 +378,24 @@ def validate_timetable(path, *, timezone_name, cities=(), find_cities=None, agen
     workspace = Path(configured) if configured else path.parent
     workspace.mkdir(parents=True, exist_ok=True)
     if path.is_dir():
+        if source_scope is not None:
+            raise UnusableGTFS("route-scoped validation requires a GTFS ZIP")
         result = _check_archive(path, workspace, dates, cities, find_cities, agency_id)
     else:
         with zipfile.ZipFile(path) as archive:
-            result = _check_archive(archive, workspace, dates, cities, find_cities, agency_id)
+            if source_scope is None:
+                result = _check_archive(archive, workspace, dates, cities, find_cities, agency_id)
+            else:
+                try:
+                    from .gtfs_agency import source_scoped_archive
+                except ImportError:
+                    from gtfs_agency import source_scoped_archive
+                try:
+                    selected = source_scoped_archive(archive, source_scope)
+                except ValueError as error:
+                    raise UnusableGTFS(f"invalid route-scoped GTFS: {error}") from error
+                with closing(selected):
+                    result = _check_archive(selected, workspace, dates, cities, find_cities, agency_id)
     result["elapsedSeconds"] = round(time.monotonic() - started, 6)
     return result
 
@@ -389,7 +404,8 @@ def validation_enabled():
     return os.environ.get("HALTEWECKER_GTFS_EARLY_VALIDATION") == "1"
 
 
-def make_validator(source_id, *, timezone_name, cities=(), find_cities=None, agency_id="", extra=None, days=VALIDATION_DAYS):
+def make_validator(source_id, *, timezone_name, cities=(), find_cities=None, agency_id="", extra=None,
+                   days=VALIDATION_DAYS, require_complete=False, source_scope=None):
     def validate(path):
         start = None
         check_days = days
@@ -400,7 +416,13 @@ def make_validator(source_id, *, timezone_name, cities=(), find_cities=None, age
             if not 1 <= check_days <= 31:
                 raise ValueError("invalid upstream verification window")
         result = validate_timetable(path, timezone_name=timezone_name, cities=cities,
-                                    find_cities=find_cities, agency_id=agency_id, days=check_days, today=start)
+                                    find_cities=find_cities, agency_id=agency_id, days=check_days, today=start,
+                                    source_scope=source_scope)
+        if require_complete and result["coverageStatus"] not in ("confirmed-full", "confirmed-no-service"):
+            raise CalendarCoverageUnproven(
+                result["coverageStatus"], result["calendarMetadata"],
+                f"calendar coverage is incomplete for {result['checkedFrom']} through {result['checkedThrough']}",
+            )
         if extra is not None:
             extra(path)
         print(f"[GTFSEarlyValidation] source={source_id} " + json.dumps(result, sort_keys=True), flush=True)

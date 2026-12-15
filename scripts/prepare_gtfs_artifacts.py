@@ -789,6 +789,10 @@ def main() -> None:
                 cities=load_external_cities(source, Path(args.external_sources).resolve().parent.parent),
                 find_cities=partial(matching_external_cities, exclusive=bool(source.get("exclusiveCityPartition"))),
                 agency_id=str(source.get("agencyID") or "").strip(), extra=extra,
+                **({"days": int(os.environ.get("HALTEWECKER_STATIC_WINDOW_DAYS", "15")),
+                    "require_complete": True,
+                    "source_scope": source if source.get("routeTypes") is not None else None}
+                   if source.get("validateStaticWindow") is True else {}),
             )
         supplemental = source.get("supplementalStopCatalog")
         if validation_enabled() and supplemental is not None:

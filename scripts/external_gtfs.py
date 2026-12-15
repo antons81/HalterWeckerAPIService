@@ -60,9 +60,9 @@ except ImportError:
     )
 
 try:
-    from .gtfs_agency import agency_scoped_archive
+    from .gtfs_agency import agency_scoped_archive, source_scoped_archive
 except ImportError:
-    from gtfs_agency import agency_scoped_archive
+    from gtfs_agency import agency_scoped_archive, source_scoped_archive
 
 try:
     from .gtfs_stop_metadata import display_stop_metadata
@@ -3461,7 +3461,8 @@ def process_external_gtfs_sources(
             f"status=completed duration={time.monotonic() - archive_started:.4f}s",
             flush=True,
         )
-        archive = agency_scoped_archive(archive, source.get("agencyID"))
+        archive = (source_scoped_archive(archive, source) if source.get("routeTypes") is not None
+                   else agency_scoped_archive(archive, source.get("agencyID")))
         semantic_fingerprints: dict[str, object] | None = None
         semantic_evidence_status = "not-requested"
 
@@ -3664,9 +3665,8 @@ def process_external_gtfs_sources(
             context_started = time.monotonic()
             normalized_context_status = "completed"
             try:
-                if normalized_artifact_feature_enabled(environ) and normalized_artifact_provider_enabled(
-                    source_id, repository_root
-                ):
+                if (source.get("routeTypes") is None and normalized_artifact_feature_enabled(environ)
+                        and normalized_artifact_provider_enabled(source_id, repository_root)):
                     artifact_started = time.monotonic()
                     try:
                         normalized_context, artifact_use = load_or_build_normalized_artifact(

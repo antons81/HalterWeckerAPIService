@@ -4,12 +4,16 @@ Created by Anton on 2026-12-07.
 """
 
 import unittest
+import csv
+import io
+import zipfile
 import sqlite3
 from collections import Counter
 from pathlib import Path
 
 from scripts.artifact_reuse_evidence import source_matrix
 from scripts.bootstrap_incremental_baseline import source_role
+from scripts.gtfs_agency import source_scoped_archive
 from scripts.incremental_unified_sqlite import (
     BuildBlocked,
     Operation,
@@ -219,6 +223,81 @@ class ScopedProviderOperationTests(unittest.TestCase):
                 if sql:
                     self.assertNotEqual(family, "importer:external-unclassified")
 
+
+
+def route_scope_fixture(duplicate_code=False, extra_table=False):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("agency.txt", "agency_id,agency_name\na,TTC\n")
+        archive.writestr("routes.txt", "route_id,route_type,agency_id\nb,3,a\ns,1,a\n")
+        archive.writestr("trips.txt", "trip_id,route_id,service_id,trip_headsign\n"
+                         "bus,b,day,Not In Service\nrail,s,day,North\n")
+        archive.writestr("stops.txt", "stop_id,stop_code,stop_name,parent_station\n"
+                         "old-b,100,Bus,parent\nold-s,200,Rail,parent\n"
+                         + ("parent,100,Station,\n" if duplicate_code else "parent,300,Station,\n"))
+        archive.writestr("stop_times.txt", "trip_id,stop_id,stop_sequence,arrival_time,departure_time\n"
+                         "bus,old-b,1,08:00:00,08:00:00\nrail,old-s,1,09:00:00,09:00:00\n")
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nday,20261215,1\n")
+        if extra_table:
+            archive.writestr("unknown.txt", "id\n1\n")
+    data.seek(0)
+    return zipfile.ZipFile(data)
+
+
+def rows(archive, name):
+    with archive.open(name) as raw:
+        return list(csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8")))
+
+
+class RouteScopeTests(unittest.TestCase):
+    def test_selects_disjoint_routes_and_maps_stop_references(self):
+        for route_type, trip, stop in (("3", "bus", "100"), ("1", "rail", "200")):
+            archive = source_scoped_archive(route_scope_fixture(), {"routeTypes": [route_type], "stopIDFromCode": True})
+            try:
+                self.assertEqual([r["trip_id"] for r in rows(archive, "trips.txt")], [trip])
+                self.assertEqual([r["stop_id"] for r in rows(archive, "stop_times.txt")], [stop])
+                stops = {r["stop_id"]: r for r in rows(archive, "stops.txt")}
+                self.assertEqual(set(stops), {stop, "300"})
+                self.assertEqual(stops[stop]["parent_station"], "300")
+            finally:
+                archive.close()
+
+    def test_only_explicit_unreferenced_non_revenue_trips_can_be_omitted(self):
+        def untimed(headsign):
+            source = route_scope_fixture()
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as out:
+                for name in source.namelist():
+                    content = source.read(name)
+                    if name == "trips.txt":
+                        content = content.replace(b"bus,b,day,Not In Service", b"bus,b,day," + headsign)
+                    if name == "stop_times.txt":
+                        content = content.replace(b"bus,old-b,1,08:00:00,08:00:00\n", b"")
+                    out.writestr(name, content)
+            source.close()
+            data.seek(0)
+            return zipfile.ZipFile(data)
+
+        config = {"routeTypes": ["3"], "stopIDFromCode": True, "omitUntimedNonRevenueTrips": True}
+        archive = source_scoped_archive(untimed(b"Not In Service"), config)
+        try:
+            self.assertEqual(rows(archive, "trips.txt"), [])
+        finally:
+            archive.close()
+        with self.assertRaisesRegex(ValueError, "lack stop times"):
+            source_scoped_archive(untimed(b"North"), config)
+
+    def test_empty_route_selection_is_rejected(self):
+        archive = route_scope_fixture()
+        with self.assertRaisesRegex(ValueError, "Invalid GTFS route type selection"):
+            source_scoped_archive(archive, {"routeTypes": []})
+        self.assertIsNone(archive.fp)
+
+    def test_rejects_ambiguous_codes_and_unknown_tables(self):
+        for archive in (route_scope_fixture(duplicate_code=True), route_scope_fixture(extra_table=True)):
+            with self.assertRaises(ValueError):
+                source_scoped_archive(archive, {"routeTypes": ["3"], "stopIDFromCode": True})
+            self.assertIsNone(archive.fp)
 
 if __name__ == "__main__":
     unittest.main()

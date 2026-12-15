@@ -30,7 +30,7 @@ from scripts.disk_budget import (
     operation_context, run_guarded, supervised_worker,
 )
 from scripts.external_gtfs import load_external_cities, load_external_gtfs_sources
-from scripts.gtfs_agency import agency_scoped_archive
+from scripts.gtfs_agency import agency_scoped_archive, source_scoped_archive
 from scripts.external_staging import NormalizedProviderContext
 from scripts.incremental_artifacts import (
     GENERATORS, BuildBlocked, content_key, record, regular_file, structural_keys, write_json,
@@ -62,6 +62,13 @@ REQUIRED_INDEXES = {"trips_by_route", "trips_by_service", "stop_times_by_trip", 
                     "raw_stops_by_canonical", "provider_entities_by_provider"}
 LINUX_FICLONE = 0x40049409
 CLONE_UNAVAILABLE = frozenset({errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTTY, errno.EINVAL})
+
+
+def scoped_adapter_archive(archive, adapter):
+    source = adapter.get("source") or {}
+    if source.get("routeTypes") is not None:
+        return source_scoped_archive(archive, source)
+    return agency_scoped_archive(archive, adapter.get("agencyID"))
 
 
 def identity(path: Path) -> tuple:
@@ -264,7 +271,7 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
         raise BuildBlocked(f"{source_id}: incomplete pinned stop memberships")
     normalized = None
     pinned = [*archive, city_path]
-    if "phase2Receipt" in raw:
+    if "phase2Receipt" in raw and (adapter.get("source") or {}).get("routeTypes") is None:
         if adapter["kind"] != "external" or adapter["agencyID"] or len(archive) != 1:
             raise BuildBlocked(f"{source_id}: Phase 2 normalization does not cover this adapter")
         receipt_path = verified_input(root, raw["phase2Receipt"])
@@ -292,6 +299,10 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
         pinned += [receipt_path, normalized]
     worker_fields = ("kind", "identifierPrefix", "stopPrefix", "timezone", "mode", "publicIdentifierPrefix", "agencyID")
     worker_adapter = {name: adapter[name] for name in worker_fields if name in adapter}
+    worker_adapter["source"] = {
+        key: adapter["source"][key] for key in ("agencyID", "routeTypes", "stopIDFromCode", "omitUntimedNonRevenueTrips")
+        if key in (adapter.get("source") or {})
+    }
     return worker_adapter | {"archives": [str(path) for path in archive], "cities": cities,
                       "normalized": str(normalized) if normalized else None,
                       "pinnedInputs": {str(path): identity(path) for path in pinned}}
@@ -311,6 +322,8 @@ def calendar_adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path
     archives = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
     fields = ("identifierPrefix", "agencyID")
     return {name: adapter[name] for name in fields if name in adapter} | {
+        "source": {key: adapter["source"][key] for key in ("agencyID", "routeTypes", "stopIDFromCode", "omitUntimedNonRevenueTrips")
+                   if key in (adapter.get("source") or {})},
         "kind": adapter.get("kind"),
         "archives": [str(path) for path in archives],
         "pinnedInputs": {str(path): identity(path) for path in archives},
@@ -354,7 +367,7 @@ def import_provider_calendar(
         saw_calendar_table = False
         for archive_path in archive_paths:
             with zipfile.ZipFile(archive_path) as raw_archive:
-                with closing(agency_scoped_archive(raw_archive, adapter.get("agencyID"))) as selected:
+                with closing(scoped_adapter_archive(raw_archive, adapter)) as selected:
                     members = set(selected.namelist())
                     if {"calendar.txt", "calendar_dates.txt"} & members:
                         saw_calendar_table = True
@@ -668,7 +681,7 @@ def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict
                 finally:
                     sys.path.pop(0)
                 archive = bundle
-            with zipfile.ZipFile(archive) as feed, closing(agency_scoped_archive(feed, adapter.get("agencyID"))) as selected:
+            with zipfile.ZipFile(archive) as feed, closing(scoped_adapter_archive(feed, adapter)) as selected:
                 populate_gtfs(connection, selected, commit=False, **parameters)
         finally:
             bundle.unlink(missing_ok=True)

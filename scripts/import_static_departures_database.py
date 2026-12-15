@@ -37,7 +37,7 @@ if __package__:
     from .build_stop_packages import load_cities, load_gtfs_archive, nl_city_ids
     from .artifact_provenance import artifact_provenance, file_artifact_provenance
     from .austrian_sources import DEFAULT_REGISTRY, load_austrian_sources, public_stop_id
-    from .gtfs_agency import agency_scoped_archive
+    from .gtfs_agency import agency_scoped_archive, source_scoped_archive
 
     from .normalized_provider_artifact import (
         NormalizedArtifactError,
@@ -76,7 +76,7 @@ else:
     from build_stop_packages import load_cities, load_gtfs_archive, nl_city_ids
     from artifact_provenance import artifact_provenance, file_artifact_provenance
     from austrian_sources import DEFAULT_REGISTRY, load_austrian_sources, public_stop_id
-    from gtfs_agency import agency_scoped_archive
+    from gtfs_agency import agency_scoped_archive, source_scoped_archive
 
     from normalized_provider_artifact import (
         NormalizedArtifactError,
@@ -1248,6 +1248,7 @@ def add_external_gtfs(
         }
         persistent_enabled = (
             static_departures_feature_enabled(environ)
+            and source.get("routeTypes") is None
             and normalized_artifact_provider_enabled(source_id, repository_root)
         )
         if persistent_enabled:
@@ -1322,7 +1323,8 @@ def add_external_gtfs(
                 flush=True,
             )
             raw_archive = load_gtfs_archive(request_url, headers=headers)
-            archive = agency_scoped_archive(raw_archive, source.get("agencyID"))
+            archive = (source_scoped_archive(raw_archive, source) if source.get("routeTypes") is not None
+                       else agency_scoped_archive(raw_archive, source.get("agencyID")))
             try:
                 print(
                     f"[StaticDepartures] source={source_id} stage=static-provider-input "

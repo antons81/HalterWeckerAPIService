@@ -47,11 +47,13 @@ def make_feed(
     native_prefix="",
     agency="a",
     other_agency=None,
+    route_type="3",
+    public_stop_codes=False,
 ):
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         tables = {
             "agency": f"agency_id,agency_name\n{agency},{label}\n",
-            "routes": f"route_id,route_short_name,route_type,agency_id\nr,7,3,{agency}\n",
+            "routes": f"route_id,route_short_name,route_type,agency_id\nr,7,{route_type},{agency}\n",
             "stops": f"stop_id,stop_name,stop_lat,stop_lon\ns1,{label},48.2,16.3\ns2,Terminal,48.3,16.4\n",
             "trips": "route_id,service_id,trip_id\n" + "".join(f"r,svc,t{i}\n" for i in range(count)),
             "stop_times": "trip_id,stop_id,stop_sequence,departure_time\n" + "".join(
@@ -60,6 +62,8 @@ def make_feed(
             "calendar": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
                         "svc,1,1,1,1,1,1,1,20261001,20261231\n",
         }
+        if public_stop_codes:
+            tables["stops"] = "stop_id,stop_code,stop_name,stop_lat,stop_lon\ns1,s1,First,48.2,16.3\ns2,s2,Terminal,48.3,16.4\n"
         if other_agency is not None:
             tables["agency"] += f"{other_agency},{label} Other\n"
             tables["routes"] += f"other-route,Other,3,{other_agency}\n"
@@ -188,6 +192,9 @@ class UnifiedSQLiteTests(unittest.TestCase):
     def set_feed(self, provider, count=2, label=None, **kwargs):
         name = f"{provider}-{count}-{label or 'original'}.zip"
         path = self.root / name
+        if provider in ("ttc-surface", "ttc-subway"):
+            kwargs.setdefault("route_type", "1" if provider == "ttc-subway" else "3")
+            kwargs.setdefault("public_stop_codes", True)
         make_feed(path, label or provider, count, native_prefix="austrian-" if provider == "vor" else "", **kwargs)
         members = self.root / f"{provider}-memberships.json"
         prefix = self.registry[provider]["stopPrefix"] + ("austrian-" if provider == "vor" else "")
@@ -274,7 +281,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
             for key, entry in sources.items():
                 adapter = self.registry[key]
                 with zipfile.ZipFile(self.root / entry["path"]) as raw_archive:
-                    with closing(stage.agency_scoped_archive(raw_archive, adapter.get("agencyID"))) as archive:
+                    with closing(stage.scoped_adapter_archive(raw_archive, adapter)) as archive:
                         populate_gtfs(connection, archive, provider_id=key,
                                       identifier_prefix=adapter["identifierPrefix"],
                                       stop_id_prefix=adapter["stopPrefix"])
