@@ -303,39 +303,17 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
                 self.assertEqual(report["status"], "FULL_FALLBACK")
                 self.assertEqual(report["reason"], reason)
 
-    def test_calendar_only_assembles_candidate_with_detached_database_and_freshness(self):
-        def build_candidate(**kwargs):
-            self.assertTrue(kwargs["consume_fallback_database"])
-            self.assertEqual(kwargs["fallback_database"].parent.name, "candidate-1")
-            freshness = json.loads(kwargs["source_freshness_manifest"].read_text(encoding="utf-8"))
-            self.assertNotIn("path", json.dumps(freshness))
-            self.assertEqual(
-                freshness["external"]["germany"]["sourceRefresh"],
-                {
-                    "status": "warning",
-                    "calendarStatus": "expired",
-                    "serviceThrough": "2026-12-10",
-                    "reason": "provider refresh returned HTTP 503",
-                },
-            )
-            candidate = kwargs["releases_root"] / kwargs["release_id"]
-            candidate.mkdir(parents=True)
-            return {"releaseDirectory": candidate, "status": "PASS"}
-
+    def test_calendar_without_native_evidence_does_not_copy_database(self):
         report = self.run_with_plan(
             self.plan(Operation.CALENDAR_ONLY),
             extra_patches=(
-                mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}),
-                mock.patch.object(orchestrator, "forecast_calendar_artifacts", return_value={"additionalBytes": 0}),
-                mock.patch.object(orchestrator, "execute_sqlite_plan", return_value={
-                    "status": "DETACHED_READY", "metrics": {"bytes": 1},
-                }),
-                mock.patch.object(orchestrator, "build_incremental_candidate", side_effect=build_candidate),
-                mock.patch.object(orchestrator, "validate_candidate_release", return_value={}),
+                mock.patch.object(orchestrator, "inspect_sqlite_plan", side_effect=ValueError("missing evidence")),
+                mock.patch.object(orchestrator, "execute_sqlite_plan", side_effect=AssertionError("SQLite copy ran")),
+                mock.patch.object(orchestrator, "build_incremental_candidate", side_effect=AssertionError("assembly ran")),
             ),
         )
-        self.assertEqual(report["status"], "CANDIDATE_READY")
-        self.assertTrue(Path(report["candidateReleaseDirectory"]).is_dir())
+        self.assertEqual(report["status"], "FULL_FALLBACK")
+        self.assertEqual(report["reason"], "native-writer-preflight-failed:ValueError")
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
 
     def test_scoped_update_uses_native_writer_and_sealed_freshness(self):
