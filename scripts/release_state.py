@@ -14,7 +14,10 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
+
+if TYPE_CHECKING:
+    from scripts.transaction_file_seal import TransactionFileSeal
 
 if __package__:
     from .artifact_provenance import artifact_provenance, stop_data_artifact_provenance
@@ -180,6 +183,8 @@ def _integrity_paths(release_dir: Path, completed_stage: str) -> tuple[str, ...]
 def _candidate_integrity_evidence(
     release_dir: Path,
     completed_stage: str,
+    *,
+    database_seal: TransactionFileSeal | None = None,
 ) -> dict[str, object]:
     files: dict[str, dict[str, object]] = {}
     for relative in _integrity_paths(release_dir, completed_stage):
@@ -220,7 +225,10 @@ def _candidate_integrity_evidence(
                 release_id=release_dir.name,
                 artifact=relative,
             )
-            if relative == "stop-data":
+            if relative == "departures.sqlite" and database_seal is not None:
+                record = database_seal.record(path)
+                digest, size = record["sha256"], record["size"]
+            elif relative == "stop-data":
                 digest, size = stop_data_artifact_provenance(path, progress=progress)
             else:
                 digest, size = artifact_provenance(path, progress=progress)
@@ -289,12 +297,14 @@ def _verify_candidate_integrity(
     release_dir: Path,
     completed_stage: str,
     state: Mapping[str, object],
+    *,
+    database_seal: TransactionFileSeal | None = None,
 ) -> None:
     stored = _validated_integrity_payload(
         state.get("candidateIntegrity"),
         completed_stage,
     )
-    current = _candidate_integrity_evidence(release_dir, completed_stage)
+    current = _candidate_integrity_evidence(release_dir, completed_stage, database_seal=database_seal)
     if stored != current:
         raise ResumeError("candidate integrity evidence mismatch")
 

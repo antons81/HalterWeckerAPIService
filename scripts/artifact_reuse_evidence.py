@@ -7,6 +7,10 @@ import re
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from scripts.transaction_file_seal import TransactionFileSeal
 
 from scripts.artifact_provenance import file_artifact_provenance
 from scripts.incremental_build_planner import (
@@ -34,9 +38,13 @@ def file_record(path: Path) -> dict:
     return {"sha256": sha, "size": size}
 
 
-def verify_output_seals(release: Path, metadata: dict) -> None:
+def verify_output_seals(
+    release: Path, metadata: dict, *, database_seal: TransactionFileSeal | None = None,
+) -> None:
     digests = metadata["incrementalBuild"].get("artifactDigests", {})
-    if file_record(release / "departures.sqlite") != digests.get("departures.sqlite"):
+    database = release / "departures.sqlite"
+    record = database_seal.record(database) if database_seal is not None else file_record(database)
+    if record != digests.get("departures.sqlite"):
         raise ValueError("published departures.sqlite checksum or size mismatch")
     # The committed checkpoint predates the shared digest contract on older releases.
     # It seals the same immutable tree and also binds the release metadata.

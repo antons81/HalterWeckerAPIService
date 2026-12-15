@@ -210,6 +210,37 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         self.assertFalse((self.active / "release.json").exists())
         native._verify_active_commit(self.active, native._read_journal(journal))
 
+    def test_transaction_file_seal_rejects_changes_sidecars_and_links(self):
+        from scripts.transaction_file_seal import TransactionFileSeal
+
+        path = self.root / "sealed.sqlite"
+        path.write_bytes(b"original")
+        seal = TransactionFileSeal.capture(path)
+        self.assertEqual(seal.record(path)["size"], 8)
+        sidecar = Path(str(path) + "-wal")
+        sidecar.touch()
+        with self.assertRaisesRegex(ValueError, "sidecar"):
+            seal.record(path)
+        sidecar.unlink()
+        link = self.root / "linked.sqlite"
+        os.link(path, link)
+        with self.assertRaisesRegex(ValueError, "independent"):
+            seal.record(path)
+        link.unlink()
+        # Filesystem timestamps may have coarse resolution; set a distinct value.
+        previous = path.stat()
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns - 2_000_000_000))
+        with self.assertRaisesRegex(ValueError, "no longer valid"):
+            seal.record(path)
+        seal = TransactionFileSeal.capture(path)
+        path.write_bytes(b"modified-content")
+        with self.assertRaisesRegex(ValueError, "no longer valid"):
+            seal.record(path)
+        path.unlink()
+        path.symlink_to(self.active_database)
+        with self.assertRaisesRegex(ValueError, "independent"):
+            TransactionFileSeal.capture(path)
+
     def test_legacy_release_rejects_missing_ownership_evidence(self):
         (self.active / "release.json").unlink()
         with self.assertRaisesRegex(native.NativeTransactionError, "legacy committed release evidence"):

@@ -913,9 +913,16 @@ def _reseal_active_release(
     )
     from scripts.artifact_reuse_evidence import verify_output_seals
     from scripts.validate_release_consistency import validate_release
+    from scripts.transaction_file_seal import TransactionFileSeal
+    from scripts.pipeline_observability import OperationMonitor, ProgressReporter
 
     database = release / "departures.sqlite"
-    database_sha, database_size = _sha256(database)
+    with OperationMonitor("native-database-seal", release_id=release.name):
+        database_seal = TransactionFileSeal.capture(database, ProgressReporter(
+            "native-database-seal", release_id=release.name, artifact=database.name,
+        ))
+    database_record = database_seal.record(database)
+    database_sha, database_size = database_record["sha256"], database_record["size"]
     reseal = journal.get("resealEvidence", {})
     if not isinstance(reseal, dict):
         raise NativeTransactionError("active release reseal evidence is invalid")
@@ -1079,15 +1086,15 @@ def _reseal_active_release(
 
     state = read_state(release, release.name)
     stage = str(state["completedStage"])
-    evidence = _candidate_integrity_evidence(release, stage)
+    evidence = _candidate_integrity_evidence(release, stage, database_seal=database_seal)
     state["candidateIntegrity"] = evidence
     state["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     publish_json(STATE_FILE_NAME, state, "release-checkpoint-published")
 
     sealed_state = read_state(release, release.name)
-    _verify_candidate_integrity(release, stage, sealed_state)
+    _verify_candidate_integrity(release, stage, sealed_state, database_seal=database_seal)
     validate_release(release)
-    verify_output_seals(release, metadata)
+    verify_output_seals(release, metadata, database_seal=database_seal)
     journal["sealEvidence"] = {
         name: {"sha256": _sha256(release / name)[0], "size": (release / name).stat().st_size}
         for name in ("release.json", "release-metadata.json", STATE_FILE_NAME)
