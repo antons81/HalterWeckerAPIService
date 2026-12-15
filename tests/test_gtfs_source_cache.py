@@ -137,6 +137,19 @@ class GTFSCacheRootTests(unittest.TestCase):
 
 
 class GTFSArtifactCacheTests(unittest.TestCase):
+    def test_resolution_reports_provider_without_credentials(self):
+        import contextlib
+
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            with self.assertRaises(ValueError):
+                GTFSArtifactCache().resolve("example", "https://example.invalid/?token=secret", retry_attempts=0)
+        events = [json.loads(line.removeprefix("[Pipeline] "))
+                  for line in output.getvalue().splitlines() if line.startswith("[Pipeline] ")]
+        self.assertEqual([event["event"] for event in events], ["START", "FAIL"])
+        self.assertTrue(all(event["providerID"] == "example" for event in events))
+        self.assertNotIn("secret", output.getvalue())
+
     def test_outside_window_skips_full_validation_without_publishing(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

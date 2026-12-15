@@ -21,6 +21,7 @@ import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from functools import wraps
 from typing import Callable, Mapping
 from urllib.parse import urlsplit
 
@@ -28,9 +29,11 @@ from urllib.parse import urlsplit
 try:
     from .gtfs_early_validation import UnusableGTFS, validation_enabled
     from .gtfs_failure_report import record_source_failure
+    from .pipeline_observability import OperationMonitor
 except ImportError:
     from gtfs_early_validation import UnusableGTFS, validation_enabled
     from gtfs_failure_report import record_source_failure
+    from pipeline_observability import OperationMonitor
 
 
 def default_cache_root(environ: Mapping[str, str] | None = None) -> Path:
@@ -238,6 +241,15 @@ def validate_gtfs_archive(
 
 class OutsideRequestedWindow(Exception):
     """A valid download excluded by the caller before cache publication."""
+
+
+def monitor_source_resolution(method):
+    """Report source progress without exposing request URLs or credentials."""
+    @wraps(method)
+    def monitored(self, source_id, *args, **kwargs):
+        with OperationMonitor("gtfs-source-resolution", stage="gtfs-cache-resolve", provider_id=source_id):
+            return method(self, source_id, *args, **kwargs)
+    return monitored
 
 
 class GTFSArtifactCache:
@@ -729,6 +741,7 @@ class GTFSArtifactCache:
                 raise UnusableGTFS("previous GTFS cache is missing or unusable")
             return self._checked_result(source_id, artifact, "preserved-stale", reason, state)
 
+    @monitor_source_resolution
     def resolve(
         self,
         source_id: str,
