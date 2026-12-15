@@ -174,9 +174,14 @@ class VerifiedUpstreamTests(unittest.TestCase):
             builder, "load_baseline", return_value=("baseline", {"germany"}, previous),
         ), patch.object(builder, "collect_local", return_value={"germany": entry}), patch.object(
             builder, "source_dependencies", return_value=self.dependencies,
-        ), patch("scripts.external_geometry_compatibility.planner_evidence", return_value=geometry_report):
+        ), patch.object(builder, "OperationMonitor", wraps=builder.OperationMonitor) as monitor, patch.object(
+            builder, "emit_event", wraps=builder.emit_event,
+        ) as progress, patch("scripts.external_geometry_compatibility.planner_evidence", return_value=geometry_report):
             payload = builder.build_manifest(args, self.root)
 
+        monitor.assert_called_once_with("verify-upstream-source", stage="incremental-preflight", provider_id="germany")
+        progress.assert_called_once_with("PROGRESS", operation="verify-upstream-source", stage="incremental-preflight",
+                                         provider_id="germany", details={"processedSources": 0, "totalSources": 1})
         self.assertEqual(payload["externalGeometryEvidenceSchemaVersion"], 1)
         self.assertEqual(payload["externalGeometryRegistrySHA256"], geometry_report["registrySHA256"])
         self.assertEqual(

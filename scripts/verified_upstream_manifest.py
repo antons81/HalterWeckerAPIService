@@ -39,6 +39,7 @@ from scripts.external_gtfs import (
 )
 from scripts.gtfs_early_validation import CalendarCoverageUnproven, validate_timetable
 from scripts.gtfs_source_cache import validate_gtfs_archive
+from scripts.pipeline_observability import OperationMonitor, emit_event
 from scripts.incremental_build_planner import Manifest, Window, load_baseline, read_object
 from scripts.incremental_unified_sqlite import REPO, source_registry
 from scripts.normalized_provider_artifact import (
@@ -716,7 +717,9 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
     sql_generators = fingerprints(SQL_GENERATORS, REPO / "scripts")
     importers = fingerprints(IMPORTER, REPO / "scripts")
     sources, skipped = {}, {}
-    for key, entry in sorted(records.items()):
+    for index, (key, entry) in enumerate(sorted(records.items())):
+        emit_event("PROGRESS", operation="verify-upstream-source", stage="incremental-preflight",
+                   provider_id=key, details={"processedSources": index, "totalSources": len(records)})
         optional = configs[key].get("source", {}).get("classification") == "optional"
         if entry.get("status") == "skipped-unavailable":
             if not optional:
@@ -750,7 +753,8 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
             configs[key], REPO, sql_generators, importers, previous.database_schema, source_id=key,
         )
         try:
-            verified = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
+            with OperationMonitor("verify-upstream-source", stage="incremental-preflight", provider_id=key):
+                verified = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
         except CalendarCoverageUnproven as error:
             if not optional:
                 raise ValueError(f"{key}: calendar coverage {error.coverage_status}") from None
