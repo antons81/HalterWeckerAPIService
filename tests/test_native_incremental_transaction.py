@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import os
+import json
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import native_incremental_transaction as native
+from scripts import release_state
 
 
 class NativeIncrementalTransactionTests(unittest.TestCase):
@@ -25,7 +28,23 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         self.releases.mkdir()
         self.active = self.releases / "active"
         self.active.mkdir()
-        (self.active / "departures.sqlite").touch()
+        (self.active / "stop-data").mkdir()
+        self.active_database = self.active / "departures.sqlite"
+        with closing(sqlite3.connect(self.active_database)) as connection:
+            connection.execute(
+                "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            connection.execute("INSERT INTO metadata VALUES('releaseID', 'active')")
+            connection.execute("INSERT INTO metadata VALUES('stopDataReleaseID', 'active')")
+            connection.execute("INSERT INTO metadata VALUES('stopDataManifestVersion', 'test-v1')")
+            connection.execute(
+                "CREATE TABLE rows(id TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            connection.execute("INSERT INTO rows VALUES('one', 'old')")
+            connection.commit()
+        self.active_artifact = self.active / "stop-data" / "katowice.json"
+        self.active_artifact.write_text('{"version":"old"}\n', encoding="utf-8")
+        self._write_active_release_evidence()
         self.candidate = self.releases / "candidate-1"
         (self.candidate / "stop-data").mkdir(parents=True)
         self.pointer = self.root / "current-release"
@@ -33,7 +52,7 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         self.lock = self.root / native.LOCK_NAME
         self.lock.touch()
         self.database = self.candidate / "departures.sqlite"
-        with sqlite3.connect(self.database) as connection:
+        with closing(sqlite3.connect(self.database)) as connection:
             connection.execute(
                 "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
@@ -44,6 +63,7 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
                 "CREATE TABLE rows(id TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
             connection.execute("INSERT INTO rows VALUES('one', 'old')")
+            connection.commit()
         self.artifact = self.candidate / "stop-data" / "katowice.json"
         self.artifact.write_text('{"version":"old"}\n', encoding="utf-8")
         self.replacement = self.root / "new-katowice.json"
@@ -72,11 +92,403 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             fault_hook=fault_hook,
         )
 
+    def apply_active(
+        self,
+        *,
+        operation_id: str = "active-update",
+        fault_hook=None,
+        reseal_evidence=None,
+        expected_active_baseline=None,
+        mutations=None,
+    ) -> Path:
+        return native.apply_active_update(
+            self.root,
+            self.active,
+            operation_id,
+            [self.mutation()] if mutations is None else mutations,
+            [native.ArtifactReplacement(self.replacement, "stop-data/katowice.json")],
+            estimated_journal_bytes=1024 * 1024,
+            minimum_free_bytes=0,
+            fault_hook=fault_hook,
+            reseal_evidence=reseal_evidence,
+            expected_active_baseline=expected_active_baseline,
+        )
+
+    def active_baseline_evidence(self):
+        information = self.active_database.stat()
+        metadata_path = self.active / "release-metadata.json"
+        metadata_digest, metadata_size = native._sha256(metadata_path)
+        return {
+            "databaseIdentity": [
+                information.st_dev,
+                information.st_ino,
+                information.st_size,
+                information.st_mtime_ns,
+                information.st_ctime_ns,
+            ],
+            "releaseMetadata": {"sha256": metadata_digest, "size": metadata_size},
+        }
+
+    def _write_active_release_evidence(self) -> None:
+        stop_data = self.active / "stop-data"
+        for directory in release_state.REQUIRED_DIRECTORIES:
+            (stop_data / directory).mkdir(parents=True, exist_ok=True)
+        package = stop_data / "stops" / "test.json"
+        package.write_text("[]\n", encoding="utf-8")
+        manifest = {
+            "releaseID": "active",
+            "version": "test-v1",
+            "cities": [{"id": "test", "url": "stops/test.json"}],
+            "sourceArtifacts": {},
+            "inputProvenance": {},
+            "skippedSources": {},
+        }
+        (stop_data / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (stop_data / "transit-radar-cities.json").write_text("{}\n", encoding="utf-8")
+        (stop_data / "swiss-static" / "manifest.json").write_text("{}\n", encoding="utf-8")
+        (stop_data / "provenance" / "input-artifacts.json").write_text(
+            '{"sources":{}}\n', encoding="utf-8"
+        )
+        (self.active / "gtfs-artifacts.json").write_text('{"sources":{}}\n', encoding="utf-8")
+        (self.active / "custom-gtfs-artifacts.json").write_text('{"sources":{}}\n', encoding="utf-8")
+        database_sha, database_size = native._sha256(self.active_database)
+        metadata = {
+            "releaseID": "active",
+            "stopManifestVersion": "test-v1",
+            "sourceArtifacts": {},
+            "inputProvenance": {},
+            "skippedSources": {},
+            "incrementalBuild": {
+                "artifactDigests": {
+                    "departures.sqlite": {"sha256": database_sha, "size": database_size}
+                }
+            },
+        }
+        (self.active / "release-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+        (self.active / "release.json").write_text(json.dumps({
+            "releaseID": "active",
+            "fallbackDatabase": {
+                "path": "departures.sqlite",
+                "sha256": database_sha,
+                "size": database_size,
+            },
+        }), encoding="utf-8")
+        release_state.write_state(
+            self.active,
+            release_id="active",
+            completed_stage="commit",
+            build_fingerprint="fixture-fingerprint",
+        )
+
     def row_value(self) -> str:
-        with sqlite3.connect(self.database) as connection:
+        with closing(sqlite3.connect(self.database)) as connection:
             return connection.execute(
                 "SELECT value FROM rows WHERE id='one'"
             ).fetchone()[0]
+
+    def active_row_value(self) -> str:
+        with closing(sqlite3.connect(self.active_database)) as connection:
+            return connection.execute(
+                "SELECT value FROM rows WHERE id='one'"
+            ).fetchone()[0]
+
+    def test_active_update_mutates_only_current_release_and_rolls_back(self):
+        original_inode = self.active_database.stat().st_ino
+
+        journal = self.apply_active()
+
+        self.assertEqual(self.active_row_value(), "new")
+        self.assertTrue((self.root / native.TRANSACTION_ROOT / journal.name / "journal.json").is_file())
+        self.assertEqual(
+            self.active_artifact.read_text(encoding="utf-8"),
+            '{"version":"new"}\n',
+        )
+        self.assertEqual(self.active_database.stat().st_ino, original_inode)
+        self.assertEqual(self.pointer.resolve(), self.active.resolve())
+        state = release_state.read_state(self.active, "active")
+        release_state._verify_candidate_integrity(self.active, "commit", state)
+        metadata = json.loads((self.active / "release-metadata.json").read_text())
+        self.assertEqual(
+            metadata["incrementalBuild"]["artifactDigests"]["departures.sqlite"],
+            {
+                "sha256": native._sha256(self.active_database)[0],
+                "size": native._sha256(self.active_database)[1],
+            },
+        )
+        journal_payload = native._read_journal(journal)
+        self.assertTrue(journal_payload["sealVerified"])
+        self.assertEqual(
+            journal_payload["sealEvidence"]["release-state.json"]["sha256"],
+            native._sha256(self.active / "release-state.json")[0],
+        )
+        native.rollback_candidate_update(self.root, journal)
+        self.assertEqual(self.active_row_value(), "old")
+        self.assertEqual(
+            self.active_artifact.read_text(encoding="utf-8"),
+            '{"version":"old"}\n',
+        )
+
+    def test_active_transaction_recovery_rolls_back_before_metadata_reseal(self):
+        def fail_after_database_commit(stage):
+            if stage == "sqlite-committed":
+                raise RuntimeError("simulated process interruption")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated process interruption"):
+            self.apply_active(fault_hook=fail_after_database_commit)
+
+        transaction_root = self.root / native.TRANSACTION_ROOT
+        journals = list(transaction_root.iterdir())
+        self.assertEqual(len(journals), 1)
+        self.assertEqual(
+            native.recover_transaction(self.root, journals[0]), "ROLLED_BACK"
+        )
+        self.assertEqual(self.active_row_value(), "old")
+        self.assertEqual(
+            self.active_artifact.read_text(encoding="utf-8"),
+            '{"version":"old"}\n',
+        )
+        state = release_state.read_state(self.active, "active")
+        release_state._verify_candidate_integrity(self.active, "commit", state)
+
+    def test_active_transaction_recovery_rolls_back_if_reseal_was_interrupted(self):
+        def fail_after_metadata_publish(stage):
+            if stage == "release-metadata-published":
+                raise RuntimeError("simulated metadata publication interruption")
+
+        with self.assertRaisesRegex(RuntimeError, "metadata publication interruption"):
+            self.apply_active(fault_hook=fail_after_metadata_publish)
+
+        transaction_root = self.root / native.TRANSACTION_ROOT
+        journals = list(transaction_root.iterdir())
+        self.assertEqual(len(journals), 1)
+        self.assertEqual(native.recover_transaction(self.root, journals[0]), "ROLLED_BACK")
+        self.assertEqual(self.active_row_value(), "old")
+        state = release_state.read_state(self.active, "active")
+        release_state._verify_candidate_integrity(self.active, "commit", state)
+
+    def test_active_recovery_fails_closed_if_committed_seals_are_modified(self):
+        journal = self.apply_active(operation_id="seal-drift")
+        metadata_path = self.active / "release-metadata.json"
+        metadata_path.write_text(metadata_path.read_text() + " ", encoding="utf-8")
+
+        with self.assertRaisesRegex(native.NativeTransactionError, "artifact changed during rollback"):
+            native.recover_transaction(self.root, journal)
+        self.assertEqual(self.active_row_value(), "old")
+        self.assertTrue((self.root / native.TRANSACTION_ROOT / journal.name / "journal.json").is_file())
+
+    def test_active_recovery_and_rollback_fail_if_current_pointer_moves(self):
+        journal = self.apply_active()
+        self.pointer.unlink()
+        self.pointer.symlink_to(Path("releases") / "candidate-1")
+
+        with self.assertRaisesRegex(
+            native.NativeTransactionError, "exclusively selected active release"
+        ):
+            native.rollback_candidate_update(self.root, journal)
+
+        self.assertEqual(self.active_row_value(), "new")
+
+    def test_calendar_reseal_updates_window_and_rollback_restores_previous_evidence(self):
+        old_window = {"validFrom": "2026-01-01", "validThrough": "2026-01-07"}
+        new_window = {"validFrom": "2026-01-08", "validThrough": "2026-01-14"}
+        with closing(sqlite3.connect(self.active_database)) as connection:
+            connection.executemany(
+                "INSERT INTO metadata VALUES(?, ?)",
+                [("validFrom", old_window["validFrom"]),
+                 ("validThrough", old_window["validThrough"])],
+            )
+            connection.commit()
+
+        metadata_path = self.active / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        source = {
+            "sha256": "d" * 64,
+            "publishedServiceDates": ["2026-01-01"],
+            "publishedWindow": old_window,
+            "calendarOnlyEvidence": {"publishedWindow": old_window},
+        }
+        metadata["incrementalBuild"]["databaseWindow"] = old_window
+        metadata["incrementalBuild"]["sources"] = {"germany": source}
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        original_metadata = metadata_path.read_bytes()
+        baseline = self.active_baseline_evidence()
+        mutations = [
+            self.mutation(),
+            native.SQLMutation(
+                "UPDATE metadata SET value=? WHERE key=?",
+                (new_window["validFrom"], "validFrom"),
+                "UPDATE metadata SET value=? WHERE key=?",
+                (old_window["validFrom"], "validFrom"),
+            ),
+            native.SQLMutation(
+                "UPDATE metadata SET value=? WHERE key=?",
+                (new_window["validThrough"], "validThrough"),
+                "UPDATE metadata SET value=? WHERE key=?",
+                (old_window["validThrough"], "validThrough"),
+            ),
+        ]
+        evidence = {
+            "calendarProviders": ["germany"],
+            "expectedInputSHA256": {"germany": "d" * 64},
+            "databaseWindow": new_window,
+        }
+
+        with mock.patch(
+            "scripts.bootstrap_incremental_baseline.witness_dates",
+            return_value=["2026-01-08", "2026-01-14"],
+        ), mock.patch(
+            "scripts.bootstrap_incremental_baseline.published_window",
+            return_value=new_window,
+        ):
+            journal = self.apply_active(
+                operation_id="calendar-reseal",
+                reseal_evidence=evidence,
+                expected_active_baseline=baseline,
+                mutations=mutations,
+            )
+
+            sealed = json.loads(metadata_path.read_text(encoding="utf-8"))
+            incremental = sealed["incrementalBuild"]
+            self.assertEqual(incremental["databaseWindow"], new_window)
+            self.assertEqual(incremental["sources"]["germany"]["publishedWindow"], new_window)
+            self.assertEqual(
+                incremental["sources"]["germany"]["publishedServiceDates"],
+                ["2026-01-08", "2026-01-14"],
+            )
+            release_state._verify_candidate_integrity(
+                self.active, "commit", release_state.read_state(self.active, "active")
+            )
+
+            native.rollback_candidate_update(self.root, journal)
+
+        with closing(sqlite3.connect(self.active_database)) as connection:
+            restored_metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+        self.assertEqual(restored_metadata["validFrom"], old_window["validFrom"])
+        self.assertEqual(restored_metadata["validThrough"], old_window["validThrough"])
+        rolled_back = json.loads(metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(rolled_back["incrementalBuild"]["databaseWindow"], old_window)
+        self.assertEqual(rolled_back["incrementalBuild"]["sources"]["germany"], source)
+        self.assertEqual(
+            rolled_back["incrementalBuild"]["artifactDigests"]["departures.sqlite"],
+            {"sha256": native._sha256(self.active_database)[0],
+             "size": native._sha256(self.active_database)[1]},
+        )
+        self.assertNotEqual(metadata_path.read_bytes(), original_metadata)
+
+    def test_scoped_reseal_binds_freshness_and_rolls_back_without_forging_receipt(self):
+        window = {"validFrom": "2026-01-08", "validThrough": "2026-01-14"}
+        old_sha, new_sha = "d" * 64, "e" * 64
+        with closing(sqlite3.connect(self.active_database)) as connection:
+            connection.executemany("INSERT INTO metadata VALUES(?, ?)", window.items())
+            connection.commit()
+        freshness = self.active / "gtfs-artifacts.json"
+        old_freshness = freshness.read_bytes()
+        old_record = native._sha256(freshness)
+        metadata_path = self.active / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        source = {"sha256": old_sha, "sourceRole": "germany", "dependencies": {}, "components": {}}
+        metadata["incrementalBuild"]["sources"] = {"germany": source}
+        metadata["incrementalBuild"]["artifactDigests"].update({
+            "gtfs-artifacts.json": {"sha256": old_record[0], "size": old_record[1]},
+            "stop-data": {"sha256": "a" * 64, "size": 1},
+        })
+        metadata_path.write_text(json.dumps(metadata))
+        release_path = self.active / "release.json"
+        release = json.loads(release_path.read_text())
+        release["sourceFreshness"] = {"path": "gtfs-artifacts.json", "sha256": old_record[0], "size": old_record[1]}
+        release_path.write_text(json.dumps(release))
+        incoming = self.root / "freshness.json"
+        incoming.write_text(json.dumps({"verifiedSources": {"germany": {
+            "sha256": new_sha, "validation": "passed", "components": {},
+            "semanticFingerprints": {"status": "verified"},
+            "calendarEvidence": {"rawSHA256": new_sha},
+        }}}))
+        evidence = {"scopedSources": {"germany": {"previousSHA256": old_sha, "inputSHA256": new_sha}},
+                    "freshnessSHA256": native._sha256(incoming)[0], "databaseWindow": window}
+        baseline = self.active_baseline_evidence()
+        with mock.patch("scripts.bootstrap_incremental_baseline.witness_dates", return_value=["2026-01-08"]), \
+             mock.patch("scripts.bootstrap_incremental_baseline.published_window", return_value=window), \
+             mock.patch("scripts.scoped_provider_operations.scoped_operation_evidence",
+                        return_value={"supported": False, "blockers": ["generator-input-receipt-mismatch"]}):
+            journal = native.apply_active_update(
+                self.root, self.active, "scoped-reseal", [self.mutation()],
+                [native.ArtifactReplacement(incoming, "gtfs-artifacts.json")],
+                estimated_journal_bytes=1024 * 1024, minimum_free_bytes=0,
+                reseal_evidence=evidence, expected_active_baseline=baseline,
+            )
+            sealed = json.loads(metadata_path.read_text())["incrementalBuild"]
+            self.assertEqual(sealed["sources"]["germany"]["sha256"], new_sha)
+            self.assertFalse(sealed["sources"]["germany"]["calendarOnlyEvidence"]["supported"])
+            self.assertEqual(json.loads(release_path.read_text())["sourceFreshness"]["sha256"], native._sha256(freshness)[0])
+            native.rollback_candidate_update(self.root, journal)
+        self.assertEqual(freshness.read_bytes(), old_freshness)
+        self.assertEqual(json.loads(metadata_path.read_text())["incrementalBuild"]["sources"]["germany"], source)
+        self.assertEqual(self.active_row_value(), "old")
+
+    def test_bad_calendar_reseal_evidence_recovers_by_rolling_back(self):
+        with closing(sqlite3.connect(self.active_database)) as connection:
+            connection.executemany(
+                "INSERT INTO metadata VALUES(?, ?)",
+                [("validFrom", "2026-01-01"), ("validThrough", "2026-01-07")],
+            )
+            connection.commit()
+        metadata_path = self.active / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["incrementalBuild"]["sources"] = {
+            "germany": {"sha256": "d" * 64, "publishedWindow": {}}
+        }
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        baseline = self.active_baseline_evidence()
+        mutations = [
+            self.mutation(),
+            native.SQLMutation(
+                "UPDATE metadata SET value=? WHERE key=?",
+                ("2026-01-08", "validFrom"),
+                "UPDATE metadata SET value=? WHERE key=?",
+                ("2026-01-01", "validFrom"),
+            ),
+            native.SQLMutation(
+                "UPDATE metadata SET value=? WHERE key=?",
+                ("2026-01-14", "validThrough"),
+                "UPDATE metadata SET value=? WHERE key=?",
+                ("2026-01-07", "validThrough"),
+            ),
+        ]
+        evidence = {
+            "calendarProviders": ["germany"],
+            "expectedInputSHA256": {"germany": "f" * 64},
+            "databaseWindow": {"validFrom": "2026-01-08", "validThrough": "2026-01-14"},
+        }
+        with mock.patch(
+            "scripts.bootstrap_incremental_baseline.witness_dates",
+            return_value=["2026-01-08"],
+        ), mock.patch(
+            "scripts.bootstrap_incremental_baseline.published_window",
+            return_value={"validFrom": "2026-01-08", "validThrough": "2026-01-14"},
+        ):
+            with self.assertRaisesRegex(native.NativeTransactionError, "input no longer matches"):
+                self.apply_active(
+                    operation_id="bad-calendar-reseal",
+                    reseal_evidence=evidence,
+                    expected_active_baseline=baseline,
+                    mutations=mutations,
+                )
+            journal = self.root / native.TRANSACTION_ROOT / "bad-calendar-reseal"
+            self.assertEqual(native.recover_transaction(self.root, journal), "ROLLED_BACK")
+
+        self.assertEqual(self.active_row_value(), "old")
+        with closing(sqlite3.connect(self.active_database)) as connection:
+            restored_metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+        self.assertEqual(restored_metadata["validFrom"], "2026-01-01")
+        self.assertEqual(restored_metadata["validThrough"], "2026-01-07")
+        restored_release_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            restored_release_metadata["incrementalBuild"]["sources"]["germany"]["sha256"],
+            "d" * 64,
+        )
+        release_state._verify_candidate_integrity(
+            self.active, "commit", release_state.read_state(self.active, "active")
+        )
 
     def test_candidate_update_commits_in_place_and_rollback_restores_database_and_artifact(
         self,
@@ -90,7 +502,7 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         )
         self.assertEqual(self.database.stat().st_ino, original_inode)
         self.assertEqual(os.statvfs(self.root).f_bavail > 0, True)
-        with sqlite3.connect(self.database) as connection:
+        with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(
                 connection.execute(
                     "SELECT value FROM metadata WHERE key=?",

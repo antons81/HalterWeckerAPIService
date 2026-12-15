@@ -1201,6 +1201,28 @@ haltewecker_activation_readiness() {
     --providers "$providers" --runtime-mode "$runtime_mode" --purpose "$purpose"
 }
 
+native_active_consumer_readiness() {
+  local expected_release="$1"
+  local static_environment
+  local runtime_mode
+  capture_route_recall_state || return 1
+  static_environment="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' static-departures-api)" || return 1
+  runtime_mode="$(printf '%s\n' "$static_environment" | awk -F= '$1 == "HALTEWECKER_STATIC_DEPARTURES_RUNTIME_MODE" { print $2; exit }')"
+  if [[ -z "$runtime_mode" ]]; then
+    if printf '%s\n' "$static_environment" | grep -qx 'HALTEWECKER_STATIC_DEPARTURES_HYBRID_RUNTIME=1'; then
+      runtime_mode="hybrid"
+    else
+      runtime_mode="legacy"
+    fi
+  fi
+  if [[ "$runtime_mode" != "legacy" && "$runtime_mode" != "hybrid" ]]; then
+    echo "[Nightly] ERROR: unsupported static API runtime mode for native update: $runtime_mode" >&2
+    return 1
+  fi
+  route_recall_activation || return 1
+  haltewecker_activation_readiness "$expected_release" "$runtime_mode" "candidate"
+}
+
 capture_full_sqlite_activation_state() {
   local rollback_pointer="${HALTEWECKER_ROLLBACK_POINTER:-$DATA_ROOT/rollback}"
   local static_environment
@@ -1909,6 +1931,61 @@ PY
       fi
       echo "[Nightly] stage=nightly-complete status=PASS release=$RELEASE_ID mode=incremental-production activation=FULL_INCREMENTAL"
       log_disk_state "after-incremental-activation"
+      log_disk_peak
+      exit 0
+      ;;
+    ACTIVE_UPDATED)
+      ACTIVE_NATIVE_JOURNAL="$(python3 - "$EARLY_INCREMENTAL_RESULT_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+print(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["transactionJournal"])
+PY
+)"
+      ACTIVE_NATIVE_RELEASE_ID="$(python3 - "$EARLY_INCREMENTAL_RESULT_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+print(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["activeReleaseID"])
+PY
+)"
+      ACTIVE_NATIVE_OPERATION="$(python3 - "$EARLY_INCREMENTAL_RESULT_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+print(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["sqliteOperation"])
+PY
+)"
+      rm -f -- "$EARLY_INCREMENTAL_RESULT_FILE"
+      EARLY_INCREMENTAL_RESULT_FILE=""
+      if ! native_active_consumer_readiness "$ACTIVE_NATIVE_RELEASE_ID"; then
+        echo "[Nightly] ERROR: native incremental consumer readiness failed; rolling back active transaction" >&2
+        if ! python3 -B "$REPO/scripts/native_incremental_transaction.py" rollback \
+          --data-root "$DATA_ROOT" --journal "$ACTIVE_NATIVE_JOURNAL"; then
+          echo "[Nightly] ERROR: native rollback failed; recovery journal retained for operator recovery" >&2
+          exit 1
+        fi
+        if ! native_active_consumer_readiness "$ACTIVE_NATIVE_RELEASE_ID"; then
+          echo "[Nightly] ERROR: baseline consumer readiness failed after native rollback" >&2
+          exit 1
+        fi
+        exit 1
+      fi
+      if ! python3 -B "$REPO/scripts/native_incremental_transaction.py" finalize \
+        --data-root "$DATA_ROOT" --journal "$ACTIVE_NATIVE_JOURNAL"; then
+        echo "[Nightly] ERROR: native transaction finalization failed; rolling back active transaction" >&2
+        if python3 -B "$REPO/scripts/native_incremental_transaction.py" rollback \
+          --data-root "$DATA_ROOT" --journal "$ACTIVE_NATIVE_JOURNAL"; then
+          native_active_consumer_readiness "$ACTIVE_NATIVE_RELEASE_ID" || \
+            echo "[Nightly] ERROR: baseline consumer readiness failed after native rollback" >&2
+        else
+          echo "[Nightly] ERROR: native rollback failed; recovery journal retained for operator recovery" >&2
+        fi
+        exit 1
+      fi
+      echo "[Nightly] stage=incremental-preflight status=PASS release=$ACTIVE_NATIVE_RELEASE_ID operation=$ACTIVE_NATIVE_OPERATION writer=native-in-place copyDatabase=false"
+      echo "[Nightly] stage=nightly-complete status=PASS release=$ACTIVE_NATIVE_RELEASE_ID mode=incremental-native-in-place"
+      log_disk_state "after-native-incremental"
       log_disk_peak
       exit 0
       ;;

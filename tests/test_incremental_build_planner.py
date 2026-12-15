@@ -558,6 +558,42 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(budget["requiredFreeBytes"], 77 * GIB)
         self.assertEqual(budget["rollbackAdditionalBytes"], 0)
 
+    def test_native_writer_budget_accounts_for_journal_without_staging_sqlite(self):
+        estimates = {
+            "sqliteJournalBytes": 3 * GIB,
+            "artifactsBytes": GIB,
+            "workspaceBytes": 2 * GIB,
+            "beforeCloneWorkspaceBytes": 0,
+        }
+        budget = disk_plan(
+            {"operation": Operation.SCOPED_UPDATE},
+            estimates,
+            42 * GIB,
+            100 * GIB,
+            25,
+            native_writer=True,
+        )
+        self.assertEqual(budget["status"], "PASS")
+        self.assertEqual(budget["stagingPolicy"], "journaled-in-place")
+        self.assertEqual(budget["stagingDatabaseBytes"], 0)
+        self.assertEqual(budget["sqliteJournalBytes"], 3 * GIB)
+        self.assertEqual(budget["additionalBytes"], 6 * GIB)
+        self.assertEqual(budget["requiredFreeBytes"], 36 * GIB)
+        self.assertEqual(budget["activeDatabaseBytes"], 42 * GIB)
+
+        estimates.pop("sqliteJournalBytes")
+        self.assertEqual(
+            disk_plan(
+                {"operation": Operation.SCOPED_UPDATE},
+                estimates,
+                42 * GIB,
+                100 * GIB,
+                25,
+                native_writer=True,
+            )["status"],
+            "UNKNOWN",
+        )
+
     def test_dry_run_exits_before_build_even_on_legacy_baseline_or_low_disk(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "run_stop_data_pipeline.sh"
         with TemporaryDirectory(prefix="haltewecker-planner-test-") as temporary:

@@ -1,12 +1,8 @@
-"""Journaled, bounded in-place updates for unpublished unified SQLite candidates.
-
-This module deliberately refuses to mutate a release selected by a production
-pointer. Production activation needs every SQLite consumer to participate in
-the shared reader lock before that restriction can be safely lifted.
-"""
+"""Journaled, bounded in-place updates for unified SQLite releases."""
 
 from __future__ import annotations
 
+import argparse
 import base64
 import fcntl
 import hashlib
@@ -15,11 +11,13 @@ import os
 import shutil
 import sqlite3
 import stat
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 GIB = 1024**3
@@ -314,6 +312,13 @@ def _writer_lease(root: Path) -> Iterator[None]:
 def _exclusive_operation(root: Path) -> Iterator[None]:
     """Share the pipeline-wide locks before taking the reader/writer gate."""
 
+    # The outer disk-budget supervisor already owns the pipeline lock. Taking
+    # it again from its child would self-deadlock before the native writer gate.
+    if os.environ.get("HALTEWECKER_INCREMENTAL_SUPERVISED") == "1":
+        with _writer_lease(root):
+            yield
+        return
+
     try:
         from scripts.disk_budget import operation_context
     except ImportError as error:
@@ -330,6 +335,7 @@ def _assert_candidate(
     database: Path,
     *,
     allow_recovery_journal: bool = False,
+    allow_active: bool = False,
 ) -> None:
     root = data_root.resolve(strict=True)
     release_root = root / "releases"
@@ -341,11 +347,12 @@ def _assert_candidate(
         or candidate_value.st_dev != root.stat().st_dev
     ):
         raise NativeTransactionError(
-            "candidate must be a real directory on the data filesystem"
+            "release target must be a real directory on the data filesystem"
         )
     resolved = candidate.resolve(strict=True)
     if release_root.resolve(strict=True) not in resolved.parents:
         raise NativeTransactionError("native updates are limited to release candidates")
+    selected_pointers = []
     for name in (
         "current-release",
         "previous-release",
@@ -357,14 +364,26 @@ def _assert_candidate(
         if pointer.is_symlink():
             try:
                 if pointer.resolve(strict=True) == resolved:
-                    raise NativeTransactionError(
-                        "refusing to mutate a published or rollback release"
-                    )
+                    selected_pointers.append(name)
             except FileNotFoundError:
                 continue
+    if allow_active:
+        active_pointer = root / "current-release"
+        if (
+            not active_pointer.is_symlink()
+            or active_pointer.resolve(strict=True) != resolved
+            or selected_pointers != ["current-release"]
+        ):
+            raise NativeTransactionError(
+                "in-place update target is not the exclusively selected active release"
+            )
+    elif selected_pointers:
+        raise NativeTransactionError(
+            "refusing to mutate a published or rollback release"
+        )
     if database != resolved / "departures.sqlite":
         raise NativeTransactionError(
-            "candidate database path must be departures.sqlite inside the candidate"
+            "release database path must be departures.sqlite inside the release"
         )
     value = database.lstat()
     if (
@@ -396,6 +415,39 @@ def _assert_candidate(
     with database.open("rb") as stream:
         if stream.read(16) != b"SQLite format 3\x00":
             raise NativeTransactionError("candidate is not a SQLite database")
+
+
+def _assert_active_baseline(
+    root: Path,
+    release: Path,
+    database: Path,
+    evidence: dict[str, object] | None,
+) -> None:
+    if evidence is None:
+        return
+    pointer = root / "current-release"
+    try:
+        selected = pointer.resolve(strict=True)
+    except OSError as error:
+        raise NativeTransactionError("active release pointer is unavailable") from error
+    if not pointer.is_symlink() or selected != release:
+        raise NativeTransactionError("active release changed before native update")
+    expected_identity = evidence.get("databaseIdentity")
+    if not isinstance(expected_identity, list) or len(expected_identity) != 5:
+        raise NativeTransactionError("active database identity evidence is malformed")
+    current = database.stat()
+    identity = [
+        current.st_dev, current.st_ino, current.st_size,
+        current.st_mtime_ns, current.st_ctime_ns,
+    ]
+    if identity != expected_identity:
+        raise NativeTransactionError("active database changed after incremental planning")
+    expected_metadata = evidence.get("releaseMetadata")
+    metadata_path = release / "release-metadata.json"
+    if not isinstance(expected_metadata, dict) or _sha256(metadata_path) != (
+        expected_metadata.get("sha256"), expected_metadata.get("size")
+    ):
+        raise NativeTransactionError("active release metadata changed after incremental planning")
 
 
 def _safe_relative_path(raw: str) -> Path:
@@ -455,6 +507,7 @@ def _read_journal(directory: Path) -> dict[str, object]:
             "PREPARING",
             "PREPARED",
             "PUBLISHING",
+            "RESEALING",
             "COMMITTED",
             "ROLLING_BACK",
             "ROLLED_BACK",
@@ -463,6 +516,7 @@ def _read_journal(directory: Path) -> dict[str, object]:
         or not isinstance(payload.get("mutations"), list)
         or not isinstance(payload.get("artifacts"), list)
         or not isinstance(payload.get("databasePath"), str)
+        or payload.get("targetMode", "candidate") not in {"candidate", "active"}
     ):
         raise NativeTransactionError("transaction journal fields are invalid")
     for mutation in payload["mutations"]:
@@ -508,7 +562,7 @@ def _metadata_value(connection: sqlite3.Connection, key: str) -> str | None:
 def _validate_release_binding(connection: sqlite3.Connection, candidate: Path) -> None:
     if _metadata_value(connection, "releaseID") != candidate.name:
         raise NativeTransactionError(
-            "SQLite releaseID does not match the unpublished candidate directory"
+            "SQLite releaseID does not match its release directory"
         )
 
 
@@ -554,17 +608,18 @@ def _copy_staged_artifacts(
     estimated_journal_bytes: int,
     minimum_free_bytes: int,
     retained_journal_bytes: int,
+    index_offset: int = 0,
 ) -> list[dict[str, object]]:
     if estimated_journal_bytes < 0:
         raise NativeTransactionError("estimated SQLite journal size cannot be negative")
     staged_root = transaction_dir / "staged"
     backup_root = transaction_dir / "backup"
-    staged_root.mkdir()
-    backup_root.mkdir()
+    staged_root.mkdir(exist_ok=True)
+    backup_root.mkdir(exist_ok=True)
     entries = []
     total = estimated_journal_bytes
     seen_targets: set[str] = set()
-    for index, replacement in enumerate(replacements):
+    for index, replacement in enumerate(replacements, start=index_offset):
         source = Path(replacement.source)
         source_stat = source.lstat()
         if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_nlink < 1:
@@ -688,6 +743,32 @@ def _publish_artifacts(
         _write_journal(transaction_dir, journal)
 
 
+def _replace_journal_artifact(
+    journal: dict[str, object],
+    entries: list[dict[str, object]],
+) -> None:
+    """Keep one rollback record per path while allowing a final reseal pass."""
+    if len(entries) != 1:
+        raise NativeTransactionError("reseal must produce exactly one artifact entry")
+    replacement = entries[0]
+    target = replacement["relativePath"]
+    existing_index = next(
+        (index for index, entry in enumerate(journal["artifacts"])
+         if entry["relativePath"] == target),
+        None,
+    )
+    if existing_index is None:
+        journal["artifacts"].append(replacement)
+        return
+
+    original = journal["artifacts"][existing_index]
+    replacement["oldSHA256"] = original["oldSHA256"]
+    replacement["oldSize"] = original["oldSize"]
+    replacement["originalExists"] = original["originalExists"]
+    replacement["backupPath"] = original["backupPath"]
+    journal["artifacts"][existing_index] = replacement
+
+
 def _restore_artifacts(
     candidate: Path, transaction_dir: Path, journal: dict[str, object]
 ) -> None:
@@ -722,6 +803,265 @@ def _restore_artifacts(
                 raise NativeTransactionError("new artifact changed during rollback")
             target.unlink()
             _fsync_directory(target.parent)
+
+
+def _json_bytes(payload: dict[str, object]) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def _reseal_scoped_sources(connection, release, incremental, updates, freshness, window):
+    """Bind scoped SQLite ownership to verified inputs without inventing output receipts."""
+    from scripts.artifact_reuse_evidence import generator_receipt
+    from scripts.bootstrap_incremental_baseline import published_window, witness_dates
+    from scripts.incremental_unified_sqlite import source_registry
+    from scripts.scoped_provider_operations import scoped_operation_evidence
+
+    sources = incremental.get("sources")
+    verified = freshness.get("verifiedSources")
+    registry = source_registry(Path(__file__).resolve().parents[1])
+    stop_digest = incremental.get("artifactDigests", {}).get("stop-data", {}).get("sha256")
+    if not isinstance(sources, dict) or not isinstance(verified, dict) or not stop_digest:
+        raise NativeTransactionError("scoped source evidence is incomplete")
+    for provider, update in updates.items():
+        source = sources.get(provider)
+        incoming = verified.get(provider)
+        if not isinstance(update, dict) or not isinstance(source, dict) or not isinstance(incoming, dict):
+            raise NativeTransactionError("scoped source evidence is malformed")
+        sha = update.get("inputSHA256")
+        calendar = incoming.get("calendarEvidence")
+        semantic = incoming.get("semanticFingerprints")
+        if (source.get("sha256") != update.get("previousSHA256") or not isinstance(sha, str)
+                or incoming.get("sha256") != sha or incoming.get("validation") != "passed"
+                or not isinstance(calendar, dict) or calendar.get("rawSHA256") != sha
+                or not isinstance(semantic, dict) or semantic.get("status") != "verified"
+                or source.get("components") or provider not in registry):
+            raise NativeTransactionError(f"{provider}: scoped input evidence does not match")
+        dates = witness_dates(connection, provider)
+        published = published_window(connection, provider, window, dates)
+        if not published:
+            raise NativeTransactionError(f"{provider}: scoped output has no calendar witness")
+        receipt_sha = generator_receipt(release, provider).get("sha256")
+        capability = scoped_operation_evidence(
+            connection, provider, registry[provider], source["sourceRole"],
+            published_window=published, generator_input_sha256=receipt_sha,
+            accepted_input_sha256=sha, stop_data_sealed=True,
+            dependency_fingerprints=source["dependencies"], stop_data_sha256=stop_digest,
+            group_members=source.get("mergeGroupMembers") or None,
+            group_active_members=source.get("mergeGroupActiveMembers") or None,
+        )
+        for key in ("etag", "lastModified"):
+            source.pop(key, None)
+        source.update({
+            "sha256": sha, "status": "verified", "semanticFingerprints": semantic,
+            "calendarEvidence": calendar, "publishedServiceDates": dates,
+            "publishedWindow": published, "scopedOperationEvidence": capability,
+            "operations": ["REUSE"] + (["CALENDAR_ONLY", "SCOPED_UPDATE"] if capability["supported"] else []),
+            "calendarOnlyEvidence": {
+                "supported": bool(capability["supported"] and receipt_sha == sha),
+                "generatorInputSHA256": receipt_sha, "acceptedInputSHA256": sha,
+                "publishedWindow": published, "stopDataSHA256": stop_digest,
+            },
+        })
+
+
+def _reseal_active_release(
+    root: Path,
+    release: Path,
+    transaction_dir: Path,
+    journal: dict[str, object],
+    *,
+    minimum_free_bytes: int,
+    fault_hook: Callable[[str], None] | None,
+) -> None:
+    """Refresh derived release seals through journaled atomic replacements."""
+    from scripts.bootstrap_incremental_baseline import published_window, witness_dates
+    from scripts.release_state import (
+        STATE_FILE_NAME,
+        _candidate_integrity_evidence,
+        _verify_candidate_integrity,
+        read_state,
+    )
+    from scripts.artifact_reuse_evidence import verify_output_seals
+    from scripts.validate_release_consistency import validate_release
+
+    database = release / "departures.sqlite"
+    database_sha, database_size = _sha256(database)
+    reseal = journal.get("resealEvidence", {})
+    if not isinstance(reseal, dict):
+        raise NativeTransactionError("active release reseal evidence is invalid")
+    scoped_sources = reseal.get("scopedSources", {})
+    if not isinstance(scoped_sources, dict):
+        raise NativeTransactionError("scoped source evidence is invalid")
+    freshness_record = None
+    freshness = None
+    if scoped_sources:
+        freshness_path = release / "gtfs-artifacts.json"
+        if freshness_path.is_symlink() or not freshness_path.is_file():
+            raise NativeTransactionError("scoped freshness manifest is unavailable")
+        freshness_sha, freshness_size = _sha256(freshness_path)
+        if freshness_sha != reseal.get("freshnessSHA256"):
+            raise NativeTransactionError("scoped freshness manifest checksum differs")
+        freshness_record = {"sha256": freshness_sha, "size": freshness_size}
+        freshness = json.loads(freshness_path.read_text(encoding="utf-8"))
+        if not isinstance(freshness, dict):
+            raise NativeTransactionError("scoped freshness manifest is invalid")
+    dynamic_root = transaction_dir / "reseal-input"
+    dynamic_root.mkdir(exist_ok=True)
+
+    def publish_json(relative_path: str, payload: dict[str, object], stage_name: str) -> None:
+        retained_journal_bytes = _transaction_tree_allocated_bytes(root / TRANSACTION_ROOT)
+        source = dynamic_root / f"{len(journal['artifacts']):04d}.json"
+        with source.open("xb") as stream:
+            stream.write(_json_bytes(payload))
+            stream.flush()
+            os.fsync(stream.fileno())
+        entries = _copy_staged_artifacts(
+            transaction_dir,
+            release,
+            [ArtifactReplacement(source, relative_path)],
+            estimated_journal_bytes=_allocated_bytes(source),
+            minimum_free_bytes=minimum_free_bytes,
+            retained_journal_bytes=retained_journal_bytes,
+            index_offset=len(journal["artifacts"]),
+        )
+        _replace_journal_artifact(journal, entries)
+        journal["state"] = "RESEALING"
+        _write_journal(transaction_dir, journal)
+        _publish_artifacts(release, transaction_dir, journal)
+        source.unlink()
+        if fault_hook:
+            fault_hook(stage_name)
+
+    release_manifest_path = release / "release.json"
+    if release_manifest_path.is_file() and not release_manifest_path.is_symlink():
+        release_manifest = json.loads(release_manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(release_manifest, dict) or release_manifest.get("releaseID") != release.name:
+            raise NativeTransactionError("active release manifest identity is invalid")
+        fallback = release_manifest.get("fallbackDatabase")
+        if isinstance(fallback, dict) and fallback.get("path") == "departures.sqlite":
+            release_manifest["fallbackDatabase"] = {
+                **fallback,
+                "sha256": database_sha,
+                "size": database_size,
+            }
+        if freshness_record is not None:
+            reference = release_manifest.get("sourceFreshness")
+            if not isinstance(reference, dict) or reference.get("path") != "gtfs-artifacts.json":
+                raise NativeTransactionError("scoped release freshness reference is missing")
+            release_manifest["sourceFreshness"] = {**reference, **freshness_record}
+        if isinstance(fallback, dict) and fallback.get("path") == "departures.sqlite" or freshness_record:
+            publish_json("release.json", release_manifest, "release-manifest-published")
+    elif scoped_sources:
+        raise NativeTransactionError("scoped release manifest is missing")
+
+    metadata_path = release / "release-metadata.json"
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise NativeTransactionError("active release metadata is unreadable") from error
+    if not isinstance(metadata, dict) or metadata.get("releaseID") != release.name:
+        raise NativeTransactionError("active release metadata identity is invalid")
+    incremental = metadata.get("incrementalBuild")
+    digests = incremental.get("artifactDigests") if isinstance(incremental, dict) else None
+    if not isinstance(digests, dict) or "departures.sqlite" not in digests:
+        raise NativeTransactionError("active incremental baseline cannot be resealed")
+    digests["departures.sqlite"] = {"sha256": database_sha, "size": database_size}
+    if freshness_record is not None:
+        if "gtfs-artifacts.json" not in digests:
+            raise NativeTransactionError("scoped freshness digest is missing")
+        digests["gtfs-artifacts.json"] = freshness_record
+    calendar_providers = reseal.get("calendarProviders", [])
+    expected_inputs = reseal.get("expectedInputSHA256", {})
+    if (
+        not isinstance(calendar_providers, list)
+        or any(not isinstance(provider, str) or not provider for provider in calendar_providers)
+        or len(calendar_providers) != len(set(calendar_providers))
+        or not isinstance(expected_inputs, dict)
+    ):
+        raise NativeTransactionError("active calendar reseal evidence is malformed")
+    database_window = reseal.get("databaseWindow")
+    if database_window is not None:
+        if (
+            not isinstance(database_window, dict)
+            or set(database_window) != {"validFrom", "validThrough"}
+            or any(not isinstance(database_window.get(key), str) for key in database_window)
+        ):
+            raise NativeTransactionError("active database window evidence is malformed")
+        for key in ("validFrom", "validThrough"):
+            try:
+                if date.fromisoformat(database_window[key]).isoformat() != database_window[key]:
+                    raise ValueError("noncanonical date")
+            except ValueError as error:
+                raise NativeTransactionError("active database window evidence is invalid") from error
+        if database_window["validFrom"] > database_window["validThrough"]:
+            raise NativeTransactionError("active database window evidence is inverted")
+        incremental["databaseWindow"] = {
+            **(incremental.get("databaseWindow", {}) if isinstance(incremental.get("databaseWindow"), dict) else {}),
+            **database_window,
+        }
+
+    if calendar_providers or scoped_sources:
+        source_evidence = incremental.get("sources")
+        if not isinstance(source_evidence, dict):
+            raise NativeTransactionError("active provider baseline is unavailable")
+        if set(expected_inputs) != set(calendar_providers):
+            raise NativeTransactionError("calendar input checksums are incomplete")
+        from contextlib import closing
+
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+            sqlite_metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+            valid_from = sqlite_metadata.get("validFrom")
+            valid_through = sqlite_metadata.get("validThrough")
+            if not valid_from or not valid_through:
+                raise NativeTransactionError("updated SQLite calendar window is missing")
+            if database_window is not None and (
+                valid_from != database_window["validFrom"]
+                or valid_through != database_window["validThrough"]
+            ):
+                raise NativeTransactionError(
+                    "resealed calendar window differs from the committed SQLite metadata"
+                )
+            coverage_metadata = {"validFrom": valid_from, "validThrough": valid_through}
+            for provider in calendar_providers:
+                source = source_evidence.get(provider)
+                expected_sha = expected_inputs.get(provider)
+                if (
+                    not isinstance(source, dict)
+                    or not isinstance(expected_sha, str)
+                    or source.get("sha256") != expected_sha
+                ):
+                    raise NativeTransactionError(
+                        f"{provider}: calendar reseal input no longer matches the baseline"
+                    )
+                service_dates = witness_dates(connection, provider)
+                window = published_window(connection, provider, coverage_metadata, service_dates)
+                source["publishedServiceDates"] = service_dates
+                source["publishedWindow"] = window
+                calendar_only = source.get("calendarOnlyEvidence")
+                if isinstance(calendar_only, dict):
+                    calendar_only["publishedWindow"] = window
+            if scoped_sources:
+                _reseal_scoped_sources(connection, release, incremental, scoped_sources, freshness, coverage_metadata)
+    publish_json("release-metadata.json", metadata, "release-metadata-published")
+
+    state = read_state(release, release.name)
+    stage = str(state["completedStage"])
+    evidence = _candidate_integrity_evidence(release, stage)
+    state["candidateIntegrity"] = evidence
+    state["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    publish_json(STATE_FILE_NAME, state, "release-checkpoint-published")
+
+    sealed_state = read_state(release, release.name)
+    _verify_candidate_integrity(release, stage, sealed_state)
+    validate_release(release)
+    verify_output_seals(release, metadata)
+    journal["sealEvidence"] = {
+        name: {"sha256": _sha256(release / name)[0], "size": (release / name).stat().st_size}
+        for name in ("release.json", "release-metadata.json", STATE_FILE_NAME)
+        if (release / name).is_file() and not (release / name).is_symlink()
+    }
+    journal["sealVerified"] = True
+    _write_journal(transaction_dir, journal)
 
 
 def _capture_changes(db, directory, apply, guard):
@@ -831,13 +1171,27 @@ def apply_candidate_update(
     apply_rows: Callable[[sqlite3.Connection], None] | None = None,
     minimum_free_bytes: int = MIN_FREE_BYTES,
     fault_hook: Callable[[str], None] | None = None,
+    _allow_active: bool = False,
+    reseal_release: bool = False,
+    reseal_evidence: dict[str, object] | None = None,
+    expected_active_baseline: dict[str, object] | None = None,
 ) -> Path:
     """Update an unpublished candidate in place, retaining a reversible journal."""
 
     root = Path(data_root).resolve(strict=True)
     candidate = Path(candidate_release).resolve(strict=True)
     database = candidate / "departures.sqlite"
-    _assert_candidate(root, candidate, database)
+    _assert_candidate(root, candidate, database, allow_active=_allow_active)
+    if _allow_active and not reseal_release:
+        raise NativeTransactionError(
+            "active release updates require transactional metadata resealing"
+        )
+    if not _allow_active and reseal_evidence is not None:
+        raise NativeTransactionError("release reseal evidence is only valid for active updates")
+    if reseal_evidence is not None and not isinstance(reseal_evidence, dict):
+        raise NativeTransactionError("release reseal evidence must be an object")
+    if not _allow_active and expected_active_baseline is not None:
+        raise NativeTransactionError("active baseline evidence is only valid for active updates")
     if not operation_id or any(
         character
         not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
@@ -892,9 +1246,14 @@ def apply_candidate_update(
             "schemaVersion": JOURNAL_VERSION,
             "operationID": operation_id,
             "releaseID": candidate.name,
+            "targetMode": "active" if _allow_active else "candidate",
             "databasePath": str(database),
             "markerKey": MARKER_PREFIX + operation_id,
             "state": "PREPARING",
+            "resealRequired": bool(_allow_active),
+            "sealVerified": False,
+            "resealEvidence": reseal_evidence or {},
+            "expectedActiveBaseline": expected_active_baseline,
             "mutations": mutation_payload,
             "artifacts": [],
         }
@@ -914,7 +1273,11 @@ def apply_candidate_update(
         _atomic_json(_owner_path(transaction_dir), owner)
         with _exclusive_operation(root):
             lock_start = time.monotonic()
-            _assert_candidate(root, candidate, database)
+            _assert_candidate(root, candidate, database, allow_active=_allow_active)
+            if _allow_active:
+                _assert_active_baseline(
+                    root, candidate, database, expected_active_baseline
+                )
             for suffix in ("-wal", "-shm", "-journal"):
                 sidecar = database.with_name(database.name + suffix)
                 if sidecar.exists() or sidecar.is_symlink():
@@ -988,7 +1351,11 @@ def apply_candidate_update(
                         "runtime disk guard reached its reserve"
                     )
                 _assert_candidate(
-                    root, candidate, database, allow_recovery_journal=True
+                    root,
+                    candidate,
+                    database,
+                    allow_recovery_journal=True,
+                    allow_active=_allow_active,
                 )
                 if metrics is not None:
                     metrics["preCommitSidecarBytes"] = {
@@ -1003,6 +1370,18 @@ def apply_candidate_update(
                 committed = True
                 if fault_hook:
                     fault_hook("sqlite-committed")
+                if _allow_active:
+                    journal["state"] = "RESEALING"
+                    _write_journal(transaction_dir, journal)
+                    _reseal_active_release(
+                        root,
+                        candidate,
+                        transaction_dir,
+                        journal,
+                        minimum_free_bytes=minimum_free_bytes,
+                        fault_hook=fault_hook,
+                    )
+                    journal["sealVerified"] = True
                 journal["state"] = "COMMITTED"
                 _write_journal(transaction_dir, journal)
                 _fsync_directory(candidate)
@@ -1043,6 +1422,41 @@ def apply_candidate_update(
         raise
 
 
+def apply_active_update(
+    data_root: Path | str,
+    active_release: Path | str,
+    operation_id: str,
+    mutations: Sequence[SQLMutation],
+    replacements: Sequence[ArtifactReplacement] = (),
+    *,
+    estimated_journal_bytes: int,
+    metrics: dict | None = None,
+    apply_rows: Callable[[sqlite3.Connection], None] | None = None,
+    minimum_free_bytes: int = MIN_FREE_BYTES,
+    fault_hook: Callable[[str], None] | None = None,
+    reseal_evidence: dict[str, object] | None = None,
+    expected_active_baseline: dict[str, object] | None = None,
+) -> Path:
+    """Update only the release selected by current-release under the shared writer gate."""
+
+    return apply_candidate_update(
+        data_root,
+        active_release,
+        operation_id,
+        mutations,
+        replacements,
+        estimated_journal_bytes=estimated_journal_bytes,
+        metrics=metrics,
+        apply_rows=apply_rows,
+        minimum_free_bytes=minimum_free_bytes,
+        fault_hook=fault_hook,
+        _allow_active=True,
+        reseal_release=True,
+        reseal_evidence=reseal_evidence,
+        expected_active_baseline=expected_active_baseline,
+    )
+
+
 def _marker_state(database: Path, key: str) -> str | None:
     connection = sqlite3.connect(database, isolation_level=None)
     try:
@@ -1054,6 +1468,94 @@ def _marker_state(database: Path, key: str) -> str | None:
         return _metadata_value(connection, key)
     finally:
         connection.close()
+
+
+def _rollback_committed_transaction(
+    root: Path,
+    directory: Path,
+    candidate: Path,
+    database: Path,
+    journal: dict[str, object],
+    *,
+    active_target: bool,
+    minimum_free_bytes: int,
+    fault_hook: Callable[[str], None] | None,
+) -> None:
+    journal["state"] = "ROLLING_BACK"
+    _write_journal(directory, journal)
+    connection = sqlite3.connect(database, isolation_level=None)
+    try:
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute("BEGIN IMMEDIATE")
+        _undo_changes(connection, directory, journal)
+        _set_metadata(connection, HEAD_KEY, journal["previousHead"])
+        _set_metadata(connection, str(journal["markerKey"]), "ROLLED_BACK")
+        if fault_hook:
+            fault_hook("rollback-mutated")
+        connection.commit()
+        if fault_hook:
+            fault_hook("rollback-committed")
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+    _restore_artifacts(candidate, directory, journal)
+    if active_target:
+        journal["artifacts"] = []
+        journal["sealVerified"] = False
+        journal["state"] = "RESEALING"
+        journal["recoveryAction"] = "rollback"
+        # The published release files were restored from their journaled
+        # before-images. New-input evidence must not be applied to that old
+        # database state while repairing its derived integrity seals.
+        journal["resealEvidence"] = {}
+        _write_journal(directory, journal)
+        _reseal_active_release(
+            root,
+            candidate,
+            directory,
+            journal,
+            minimum_free_bytes=minimum_free_bytes,
+            fault_hook=fault_hook,
+        )
+        journal["sealVerified"] = True
+    journal["state"] = "ROLLED_BACK"
+    _write_journal(directory, journal)
+
+
+def _verify_active_commit(release: Path, journal: dict[str, object]) -> None:
+    from scripts.artifact_reuse_evidence import verify_output_seals
+    from scripts.release_state import (
+        STATE_FILE_NAME,
+        _verify_candidate_integrity,
+        read_state,
+    )
+    from scripts.validate_release_consistency import validate_release
+
+    evidence = journal.get("sealEvidence")
+    if journal.get("resealRequired") is not True or journal.get("sealVerified") is not True:
+        raise NativeTransactionError("active transaction lacks verified metadata reseal")
+    if not isinstance(evidence, dict):
+        raise NativeTransactionError("active transaction seal evidence is missing")
+    for name in ("release.json", "release-metadata.json", STATE_FILE_NAME):
+        expected = evidence.get(name)
+        path = release / name
+        if (
+            not isinstance(expected, dict)
+            or not path.is_file()
+            or path.is_symlink()
+            or _sha256(path) != (expected.get("sha256"), expected.get("size"))
+        ):
+            raise NativeTransactionError("active transaction seal evidence changed")
+    state = read_state(release, release.name)
+    stage = str(state["completedStage"])
+    _verify_candidate_integrity(release, stage, state)
+    metadata = json.loads((release / "release-metadata.json").read_text(encoding="utf-8"))
+    validate_release(release)
+    verify_output_seals(release, metadata)
 
 
 def recover_transaction(data_root: Path | str, transaction_dir: Path | str) -> str:
@@ -1082,34 +1584,58 @@ def recover_transaction(data_root: Path | str, transaction_dir: Path | str) -> s
     journal = _read_journal(directory)
     candidate = Path(str(journal["databasePath"])).parent.resolve(strict=True)
     database = candidate / "departures.sqlite"
-    _assert_candidate(root, candidate, database, allow_recovery_journal=True)
+    active_target = journal.get("targetMode", "candidate") == "active"
+    _assert_candidate(
+        root,
+        candidate,
+        database,
+        allow_recovery_journal=True,
+        allow_active=active_target,
+    )
     with _exclusive_operation(root):
-        _assert_candidate(root, candidate, database, allow_recovery_journal=True)
+        _assert_candidate(
+            root,
+            candidate,
+            database,
+            allow_recovery_journal=True,
+            allow_active=active_target,
+        )
         journal = _read_journal(directory)
         marker = _marker_state(database, str(journal["markerKey"]))
         if marker in {"COMMITTED", "ROLLED_BACK"} and marker == journal["state"]:
+            if active_target and marker == "COMMITTED":
+                try:
+                    _verify_active_commit(candidate, journal)
+                except (OSError, ValueError, KeyError, TypeError, NativeTransactionError):
+                    _rollback_committed_transaction(
+                        root,
+                        directory,
+                        candidate,
+                        database,
+                        journal,
+                        active_target=True,
+                        minimum_free_bytes=MIN_FREE_BYTES,
+                        fault_hook=None,
+                    )
+                    return "ROLLED_BACK"
             return marker
         if marker == "COMMITTED" and _marker_state(database, HEAD_KEY) != directory.name:
             raise NativeTransactionError("recovery requires latest transaction")
         if marker == "COMMITTED":
-            if journal.get("state") == "ROLLING_BACK":
-                connection = sqlite3.connect(database, isolation_level=None)
-                try:
-                    connection.execute("PRAGMA journal_mode=DELETE")
-                    connection.execute("PRAGMA synchronous=FULL")
-                    connection.execute("BEGIN IMMEDIATE")
-                    _undo_changes(connection, directory, journal)
-                    _set_metadata(connection, HEAD_KEY, journal["previousHead"])
-                    _set_metadata(connection, str(journal["markerKey"]), "ROLLED_BACK")
-                    connection.commit()
-                except BaseException:
-                    connection.rollback()
-                    raise
-                finally:
-                    connection.close()
-                _restore_artifacts(candidate, directory, journal)
-                journal["state"] = "ROLLED_BACK"
-                _write_journal(directory, journal)
+            if journal.get("state") == "ROLLING_BACK" or (
+                active_target
+                and (journal.get("state") != "COMMITTED" or journal.get("sealVerified") is not True)
+            ):
+                _rollback_committed_transaction(
+                    root,
+                    directory,
+                    candidate,
+                    database,
+                    journal,
+                    active_target=active_target,
+                    minimum_free_bytes=MIN_FREE_BYTES,
+                    fault_hook=None,
+                )
                 return "ROLLED_BACK"
             _publish_artifacts(candidate, directory, journal)
             journal["state"] = "COMMITTED"
@@ -1117,6 +1643,19 @@ def recover_transaction(data_root: Path | str, transaction_dir: Path | str) -> s
             return "COMMITTED"
         if marker == "ROLLED_BACK":
             _restore_artifacts(candidate, directory, journal)
+            if active_target:
+                journal["artifacts"] = []
+                journal["sealVerified"] = False
+                journal["state"] = "RESEALING"
+                _write_journal(directory, journal)
+                _reseal_active_release(
+                    root,
+                    candidate,
+                    directory,
+                    journal,
+                    minimum_free_bytes=MIN_FREE_BYTES,
+                    fault_hook=None,
+                )
             journal["state"] = "ROLLED_BACK"
             _write_journal(directory, journal)
             return "ROLLED_BACK"
@@ -1146,9 +1685,10 @@ def rollback_candidate_update(
     journal = _read_journal(directory)
     candidate = Path(str(journal["databasePath"])).parent.resolve(strict=True)
     database = candidate / "departures.sqlite"
-    _assert_candidate(root, candidate, database)
+    active_target = journal.get("targetMode", "candidate") == "active"
+    _assert_candidate(root, candidate, database, allow_active=active_target)
     with _exclusive_operation(root):
-        _assert_candidate(root, candidate, database)
+        _assert_candidate(root, candidate, database, allow_active=active_target)
         journal = _read_journal(directory)
         marker_key = str(journal["markerKey"])
         marker = _marker_state(database, marker_key)
@@ -1160,37 +1700,41 @@ def rollback_candidate_update(
             raise NativeTransactionError(
                 "only a committed candidate transaction can be rolled back"
             )
-        journal["state"] = "ROLLING_BACK"
-        _write_journal(directory, journal)
-        connection = sqlite3.connect(database, isolation_level=None)
-        try:
-            if (
-                connection.execute("PRAGMA journal_mode=DELETE")
-                .fetchone()[0]
-                .casefold()
-                != "delete"
-            ):
-                raise NativeTransactionError(
-                    "rollback requires SQLite rollback-journal mode"
-                )
-            connection.execute("PRAGMA synchronous=FULL")
-            connection.execute("BEGIN IMMEDIATE")
-            _undo_changes(connection, directory, journal)
-            _set_metadata(connection, HEAD_KEY, journal["previousHead"])
-            _set_metadata(connection, marker_key, "ROLLED_BACK")
-            if fault_hook:
-                fault_hook("rollback-mutated")
-            connection.commit()
-            if fault_hook:
-                fault_hook("rollback-committed")
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
-        _restore_artifacts(candidate, directory, journal)
-        journal["state"] = "ROLLED_BACK"
-        _write_journal(directory, journal)
+        _rollback_committed_transaction(
+            root,
+            directory,
+            candidate,
+            database,
+            journal,
+            active_target=active_target,
+            minimum_free_bytes=MIN_FREE_BYTES,
+            fault_hook=fault_hook,
+        )
+
+
+def finalize_transaction(data_root: Path | str, transaction_dir: Path | str) -> None:
+    """Discard an owned undo journal only after its committed release is verified."""
+
+    root = Path(data_root).resolve(strict=True)
+    directory = Path(transaction_dir).resolve(strict=True)
+    if directory.parent != root / TRANSACTION_ROOT or not directory.is_dir():
+        raise NativeTransactionError("finalization journal is outside the transaction root")
+    journal = _read_journal(directory)
+    candidate = Path(str(journal["databasePath"])).parent.resolve(strict=True)
+    database = candidate / "departures.sqlite"
+    active_target = journal.get("targetMode", "candidate") == "active"
+    with _exclusive_operation(root):
+        _assert_candidate(root, candidate, database, allow_active=active_target)
+        journal = _read_journal(directory)
+        if journal.get("state") != "COMMITTED":
+            raise NativeTransactionError("only a committed transaction can be finalized")
+        if _marker_state(database, str(journal["markerKey"])) != "COMMITTED":
+            raise NativeTransactionError("SQLite commit marker does not match the journal")
+        if _marker_state(database, HEAD_KEY) != directory.name:
+            raise NativeTransactionError("only the latest native transaction can be finalized")
+        if active_target:
+            _verify_active_commit(candidate, journal)
+        _remove_owned_transaction(directory, root)
 
 
 def recover_all(data_root: Path | str) -> list[tuple[str, str]]:
@@ -1218,3 +1762,31 @@ def recover_all(data_root: Path | str) -> list[tuple[str, str]]:
         state = recover_transaction(root, directory)
         results.append((directory.name, state))
     return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="action", required=True)
+    for action in ("rollback", "finalize"):
+        command = subparsers.add_parser(action)
+        command.add_argument("--data-root", type=Path, required=True)
+        command.add_argument("--journal", type=Path, required=True)
+    recovery = subparsers.add_parser("recover-all")
+    recovery.add_argument("--data-root", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "rollback":
+            rollback_candidate_update(args.data_root, args.journal)
+        elif args.action == "finalize":
+            finalize_transaction(args.data_root, args.journal)
+        else:
+            recover_all(args.data_root)
+    except Exception as error:
+        print(f"[NativeTransaction] action={args.action} status=FAIL reason={type(error).__name__}", file=sys.stderr)
+        return 1
+    print(f"[NativeTransaction] action={args.action} status=PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1302,10 +1302,23 @@ def apply_geometry_evidence(plan: dict, geometry_report: dict | None) -> None:
         plan["candidateReadiness"] = plan["geometryCandidateReadiness"]
 
 
-def disk_plan(plan: dict, estimates: dict, active_database: int, available: int, minimum_gib: int) -> dict:
+def disk_plan(
+    plan: dict,
+    estimates: dict,
+    active_database: int,
+    available: int,
+    minimum_gib: int,
+    *,
+    native_writer: bool = False,
+) -> dict:
     threshold = guard_threshold_bytes(minimum_gib)
-    required_fields = {"candidateDatabaseBytes", "artifactsBytes", "workspaceBytes", "beforeCloneWorkspaceBytes"}
-    if estimates.keys() - required_fields:
+    required_fields = {"artifactsBytes", "workspaceBytes", "beforeCloneWorkspaceBytes"}
+    allowed_fields = required_fields | {"candidateDatabaseBytes", "sqliteJournalBytes"}
+    if native_writer:
+        required_fields.add("sqliteJournalBytes")
+    else:
+        required_fields.add("candidateDatabaseBytes")
+    if estimates.keys() - allowed_fields:
         raise ValueError("unknown disk estimate field")
     values = {key: byte_count(value, key) for key, value in estimates.items()}
     needs_build = plan["operation"] != Operation.NOOP or (
@@ -1313,20 +1326,21 @@ def disk_plan(plan: dict, estimates: dict, active_database: int, available: int,
         and plan.get("artifactOperation") in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}
     )
     missing = sorted(required_fields - values.keys()) if needs_build else []
-    staging = values.get("candidateDatabaseBytes", 0) if needs_build else 0
-    if needs_build and plan["operation"] != Operation.FULL_REBUILD:
+    staging = values.get("candidateDatabaseBytes", 0) if needs_build and not native_writer else 0
+    if needs_build and not native_writer and plan["operation"] != Operation.FULL_REBUILD:
         staging = max(staging, active_database)
     artifacts = values.get("artifactsBytes", 0) if needs_build else 0
     workspace = values.get("workspaceBytes", 0) if needs_build else 0
     preparation = values.get("beforeCloneWorkspaceBytes", 0) if needs_build else 0
+    sqlite_journal = values.get("sqliteJournalBytes", 0) if needs_build and native_writer else 0
     additional = disposable_staging_peak_bytes(
         database=staging, retained_artifacts=artifacts, preparation=preparation, staging_workspace=workspace,
-    )
+    ) + sqlite_journal
     reserve = minimum_gib * GIB
     effective = effective_budget_bytes(available, minimum_gib) if needs_build else 0
     runtime_budget = max(0, min(MAX_INCREMENTAL_ADDITIONAL_BYTES, available - threshold)) if needs_build else 0
     required = (additional + threshold) if needs_build else 0
-    if needs_build and staging == 0 and "candidateDatabaseBytes" not in missing:
+    if needs_build and not native_writer and staging == 0 and "candidateDatabaseBytes" not in missing:
         raise ValueError("a writing plan needs a nonzero candidate database estimate")
     if not needs_build:
         status = "PASS"
@@ -1346,9 +1360,9 @@ def disk_plan(plan: dict, estimates: dict, active_database: int, available: int,
         "missingEstimates": missing,
         "activeDatabaseBytes": active_database,
         "rollbackAdditionalBytes": 0,
-        "stagingPolicy": "disposable-journal-off" if needs_build else None,
+        "stagingPolicy": ("journaled-in-place" if native_writer else "disposable-journal-off") if needs_build else None,
         "stagingDatabaseBytes": staging,
-        "sqliteJournalBytes": 0,
+        "sqliteJournalBytes": sqlite_journal,
         "artifactsBytes": artifacts,
         "beforeCloneWorkspaceBytes": preparation,
         "workspaceBytes": workspace,

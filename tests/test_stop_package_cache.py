@@ -1,8 +1,17 @@
+import io
+import json
 import tempfile
 import unittest
+import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
-from scripts.build_stop_packages import build_stop_packages, german_stop_package_generator_fingerprint
+from scripts.build_stop_packages import (
+    build_stop_packages,
+    german_stop_package_generator_fingerprint,
+    main as build_stop_packages_main,
+)
 from scripts.stop_package_cache import GermanStopPackageCache
 
 
@@ -139,6 +148,102 @@ class GermanStopPackageCacheTests(unittest.TestCase):
                 [{"id": "city"}],
                 [{"code": "001"}],
             )
+
+    def test_pipeline_second_identical_run_skips_heavy_german_package_builder(self):
+        archive_path = self.root / "german.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr(
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\n"
+                "stop-1,Town Center,0.0,0.0\n",
+            )
+        cities_path = self.root / "cities.json"
+        cities_path.write_text(json.dumps([{
+            "id": "town",
+            "name": "Town",
+            "latitude": 0.0,
+            "longitude": 0.0,
+            "radiusMeters": 1000,
+            "packageMode": "german",
+        }]), encoding="utf-8")
+        municipalities = [{
+            "code": "001",
+            "name": "Town",
+            "state": "Test",
+            "bbox": [-1.0, -1.0, 1.0, 1.0],
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]]],
+            },
+        }]
+
+        def arguments(output: Path) -> list[str]:
+            return [
+                "--gtfs-url", str(archive_path),
+                "--cities", str(cities_path),
+                "--output", str(output),
+                "--gtfs-cache-root", str(self.root / "cache" / "gtfs"),
+                "--municipalities-url", "local-test-fixture",
+                "--rnv-gtfs-url", str(archive_path),
+                "--vbb-gtfs-url", str(archive_path),
+            ]
+
+        generator_fingerprint = german_stop_package_generator_fingerprint()
+
+        first_output = self.root / "first" / "stop-data"
+        first_output.mkdir(parents=True)
+        first_log = io.StringIO()
+        with mock.patch(
+            "scripts.build_stop_packages.load_municipalities",
+            return_value=municipalities,
+        ), mock.patch(
+            "scripts.build_stop_packages.german_stop_package_generator_fingerprint",
+            return_value=generator_fingerprint,
+        ), mock.patch(
+            "scripts.external_gtfs.process_external_gtfs_sources",
+            return_value=([], [], {}, {}),
+        ), mock.patch(
+            "scripts.build_stop_packages.build_rnv_assets",
+            return_value=([], set()),
+        ), mock.patch(
+            "scripts.build_stop_packages.build_vbb_network_indexes",
+            return_value=None,
+        ), redirect_stdout(first_log):
+            build_stop_packages_main(arguments(first_output))
+
+        self.assertIn("source=germany status=MISS", first_log.getvalue())
+        first_package = first_output / "stops" / "town.json"
+        self.assertTrue(first_package.is_file())
+        self.assertTrue((self.root / "cache" / "stop-packages").is_dir())
+
+        second_output = self.root / "second" / "stop-data"
+        second_output.mkdir(parents=True)
+        second_log = io.StringIO()
+        with mock.patch(
+            "scripts.build_stop_packages.load_municipalities",
+            return_value=municipalities,
+        ), mock.patch(
+            "scripts.build_stop_packages.german_stop_package_generator_fingerprint",
+            return_value=generator_fingerprint,
+        ), mock.patch(
+            "scripts.external_gtfs.process_external_gtfs_sources",
+            return_value=([], [], {}, {}),
+        ), mock.patch(
+            "scripts.build_stop_packages.build_rnv_assets",
+            return_value=([], set()),
+        ), mock.patch(
+            "scripts.build_stop_packages.build_vbb_network_indexes",
+            return_value=None,
+        ), mock.patch(
+            "scripts.build_stop_packages.build_stop_packages",
+            side_effect=AssertionError("warm run executed the expensive package builder"),
+        ), redirect_stdout(second_log):
+            build_stop_packages_main(arguments(second_output))
+
+        self.assertIn("source=germany status=HIT", second_log.getvalue())
+        second_package = second_output / "stops" / "town.json"
+        self.assertTrue(second_package.samefile(first_package))
+        self.assertEqual(second_package.read_bytes(), first_package.read_bytes())
 
 
 if __name__ == "__main__":

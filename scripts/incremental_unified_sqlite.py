@@ -992,6 +992,17 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
          ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
          (("releaseID", job["releaseID"]), ("databaseVersion", job["databaseVersion"]),
           ("generatedAt", datetime.now(timezone.utc).isoformat())))
+    database_window = job.get("databaseWindow")
+    if database_window is not None:
+        if (
+            not isinstance(database_window, dict)
+            or set(database_window) != {"validFrom", "validThrough"}
+        ):
+            raise BuildBlocked("database calendar window is malformed")
+        connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (("validFrom", database_window["validFrom"]),
+             ("validThrough", database_window["validThrough"])))
     if job.get("releaseManifest"):
         connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
@@ -1008,9 +1019,20 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
 
 
 
-def execute_native_candidate(root, candidate, job, operation_id, replacements=()):
-    """Apply a prepared job only to a fenced unpublished release."""
-    from scripts.native_incremental_transaction import apply_candidate_update
+def execute_native_candidate(
+    root,
+    candidate,
+    job,
+    operation_id,
+    replacements=(),
+    *,
+    allow_active: bool = False,
+):
+    """Apply a prepared job through the journaled SQLite writer."""
+    from scripts.native_incremental_transaction import (
+        apply_active_update,
+        apply_candidate_update,
+    )
 
     work = job["work"]
     changes = {key for key, op in work.items() if op == Operation.SCOPED_UPDATE}
@@ -1041,6 +1063,25 @@ def execute_native_candidate(root, candidate, job, operation_id, replacements=()
             raise BuildBlocked("native candidate ownership unavailable")
         _apply_provider_changes(connection, database, database, job, metrics, expected)
         validate_candidate(connection, expected)
+
+    if allow_active:
+        expected_identity = job.get("baselineIdentity")
+        expected_metadata = job.get("baselineManifestRecord")
+        if not isinstance(expected_identity, (list, tuple)) or not isinstance(expected_metadata, dict):
+            raise BuildBlocked("active native update lacks pinned baseline evidence")
+        if job.get("baselineReleaseID") != candidate.name:
+            raise BuildBlocked("active native update release identity changed")
+        expected = {
+            "databaseIdentity": list(expected_identity),
+            "releaseMetadata": expected_metadata,
+        }
+        journal = apply_active_update(
+            root, candidate, operation_id, [], replacements,
+            estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
+            metrics=metrics, reseal_evidence=job.get("resealEvidence"),
+            expected_active_baseline=expected,
+        )
+        return {"status": "ACTIVE_UPDATED", "journal": str(journal), "metrics": metrics}
 
     journal = apply_candidate_update(
         root, candidate, operation_id, [], replacements,

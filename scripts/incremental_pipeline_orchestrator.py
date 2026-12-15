@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import uuid
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -25,8 +26,13 @@ from scripts.incremental_build_planner import (
     load_baseline,
     read_object,
 )
-from scripts.incremental_unified_sqlite import execute as execute_sqlite_plan
+from scripts.incremental_unified_sqlite import (
+    execute as execute_sqlite_plan,
+    execute_native_candidate,
+    inspect_plan as inspect_sqlite_plan,
+)
 from scripts.incremental_workspace import workspace
+from scripts.native_reader_coordination import ReaderCoordinationError, verify_native_readers
 from scripts.provider_release_assembler import validate_candidate_release
 from scripts.run_incremental_provider_pipeline import (
     build_incremental_candidate,
@@ -94,6 +100,8 @@ def result(status: str, reason: str, *, plan: dict | None = None, **extra) -> di
         "artifactOperation": plan.get("artifactOperation") if plan else None,
         "providerOperationCounts": operations,
         "candidateReleaseDirectory": extra.get("candidateReleaseDirectory"),
+        "activeReleaseID": extra.get("activeReleaseID"),
+        "transactionJournal": extra.get("transactionJournal"),
         "disk": extra.get("disk"),
     }
 
@@ -442,13 +450,102 @@ def forecast_calendar_artifacts(repository: Path, stop_data: Path, gtfs_artifact
 def run(args) -> dict:
     root = args.data_root.resolve(strict=True)
     from scripts.native_incremental_transaction import (
-        LOCK_NAME, TRANSACTION_ROOT, reader_lease,
+        LOCK_NAME, TRANSACTION_ROOT, reader_lease, recover_all,
     )
-    if any((root / name).exists() or (root / name).is_symlink()
-           for name in (LOCK_NAME, TRANSACTION_ROOT)):
+    transaction_root = root / TRANSACTION_ROOT
+    if transaction_root.exists() or transaction_root.is_symlink():
+        recover_all(root)
+    lock_path = root / LOCK_NAME
+    if lock_path.exists() or lock_path.is_symlink():
         with reader_lease(root):
-            return _run_with_stable_baseline(args)
+            pass
     return _run_with_stable_baseline(args)
+
+
+def _native_calendar_only_safe(plan: dict, inspected: dict) -> tuple[bool, str]:
+    if plan.get("operation") != Operation.CALENDAR_ONLY:
+        return False, "not-calendar-only"
+    if plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE", None}:
+        return False, "artifact-operation-requires-release-assembly"
+    if plan.get("artifactBlockers") or plan.get("geometryBlockers"):
+        return False, "artifact-or-geometry-evidence-is-incomplete"
+    if any(
+        decision.get("operation") not in {"REUSE", "NOT_APPLICABLE"}
+        for decision in plan.get("artifactSources", {}).values()
+        if isinstance(decision, dict)
+    ):
+        return False, "provider-artifact-operation-requires-release-assembly"
+    work = inspected.get("work", {})
+    if not work or set(work.values()) - {Operation.REUSE, Operation.CALENDAR_ONLY}:
+        return False, "sqlite-work-is-not-calendar-only"
+    calendar_providers = [
+        provider for provider, operation in work.items()
+        if operation == Operation.CALENDAR_ONLY
+    ]
+    if not calendar_providers:
+        return False, "calendar-update-has-no-provider-scope"
+    candidate = inspected["candidate"]
+    baseline = inspected.get("baseline")
+    if baseline is None:
+        return False, "published-provider-baseline-is-missing"
+    for provider in calendar_providers:
+        current = candidate.sources.get(provider)
+        previous = baseline.sources.get(provider)
+        if (
+            current is None or previous is None
+            or not current.content_matches(previous)
+            or not isinstance(current.archive.sha256, str)
+        ):
+            return False, f"{provider}:calendar-input-is-not-identical-to-published-baseline"
+    return True, "verified-calendar-only-inputs"
+
+
+def _native_calendar_journal_estimate(provider_count: int) -> int:
+    # This is a conservative reservation estimate. The transaction's runtime
+    # progress handler remains authoritative and aborts before the reserve.
+    return min(30 * 1024**3, max(16 * 1024**2, provider_count * 64 * 1024**2))
+
+
+def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict) -> tuple[bool, str]:
+    """Only reuse sealed outputs when all changed SQLite inputs can be pinned."""
+    if not eligible_for_scoped_update(plan)[0]:
+        return False, "scoped-plan-not-eligible"
+    if plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE", None}:
+        return False, "scoped-artifacts-require-rebuild"
+    if any(isinstance(row, dict) and row.get("operation") not in {"REUSE", "NOT_APPLICABLE"}
+           for row in plan.get("artifactSources", {}).values()):
+        return False, "scoped-artifacts-require-rebuild"
+    freshness = release_manifest.get("sourceFreshness")
+    if not isinstance(freshness, dict) or freshness.get("path") != "gtfs-artifacts.json":
+        return False, "scoped-source-freshness-not-sealed"
+    work = inspected.get("work", {})
+    if not work or set(work.values()) - {Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}:
+        return False, "scoped-work-is-not-closed"
+    if Operation.SCOPED_UPDATE not in work.values():
+        return False, "scoped-work-is-empty"
+    baseline = inspected.get("baseline")
+    candidate = inspected.get("candidate")
+    if baseline is None or candidate is None:
+        return False, "scoped-baseline-is-missing"
+    for provider, operation in work.items():
+        if operation not in {Operation.SCOPED_UPDATE, Operation.CALENDAR_ONLY}:
+            continue
+        previous = baseline.sources.get(provider)
+        current = candidate.sources.get(provider)
+        if (previous is None or current is None or previous.components or current.components
+                or previous.dependencies != current.dependencies
+                or not isinstance(current.archive.sha256, str)):
+            return False, f"{provider}:scoped-input-contract-is-incomplete"
+        if operation == Operation.CALENDAR_ONLY and not current.content_matches(previous):
+            return False, f"{provider}:mixed-calendar-input-changed"
+        if operation == Operation.SCOPED_UPDATE:
+            semantic = current.semantic_fingerprints or {}
+            raw = inspected.get("payload", {}).get("sources", {}).get(provider, {})
+            calendar = raw.get("calendarEvidence") or {}
+            if (semantic.get("status") != "verified" or raw.get("validation") != "passed"
+                    or calendar.get("rawSHA256") != current.archive.sha256):
+                return False, f"{provider}:scoped-input-evidence-is-unverified"
+    return True, "verified-scoped-inputs-and-reusable-artifacts"
 
 
 def _run_with_stable_baseline(args) -> dict:
@@ -539,6 +636,145 @@ def _run_with_stable_baseline(args) -> dict:
             return result("FULL_FALLBACK", "verified-upstream-artifact-manifest-missing", plan=plan)
         if baseline_state.get("adopted"):
             return result("BLOCKED", "native-publication-requires-coordinated-readers", plan=plan)
+
+        sqlite_inspection = None
+        native_safe = False
+        native_reason = "operation-does-not-qualify-for-native-update"
+        if (
+            operation in {Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}
+            and plan.get("artifactOperation") in {"REUSE", "NOT_APPLICABLE", None}
+        ):
+            try:
+                sqlite_inspection = inspect_sqlite_plan(data_root, inputs_path)
+                if operation == Operation.CALENDAR_ONLY:
+                    native_safe, native_reason = _native_calendar_only_safe(plan, sqlite_inspection)
+                else:
+                    native_safe, native_reason = _native_scoped_safe(
+                        plan, sqlite_inspection, baseline_state["releaseManifest"],
+                    )
+            except Exception as error:
+                # The detached candidate path remains the safe fallback when
+                # a baseline cannot satisfy the narrower active-writer contract.
+                native_reason = f"native-writer-preflight-failed:{type(error).__name__}"
+        if os.environ.get("HALTEWECKER_ACTIVATION_DRY_RUN") == "1":
+            native_safe = False
+            native_reason = "activation-dry-run"
+        if native_safe:
+            assert sqlite_inspection is not None
+            try:
+                verify_native_readers(data_root)
+            except (ReaderCoordinationError, OSError, KeyError) as error:
+                return result("BLOCKED", f"native-reader-coordination-unverified:{type(error).__name__}", plan=plan)
+            required_window = payload.get("requiredCalendarWindow")
+            if not isinstance(required_window, dict):
+                return result("FULL_FALLBACK", "native-calendar-update-window-is-missing", plan=plan)
+            calendar_providers = sorted(
+                provider for provider, operation in sqlite_inspection["work"].items()
+                if operation == Operation.CALENDAR_ONLY
+            )
+            scoped_providers = sorted(
+                provider for provider, work in sqlite_inspection["work"].items()
+                if work == Operation.SCOPED_UPDATE
+            )
+            journal_estimate = (30 * 1024**3 if scoped_providers else
+                                _native_calendar_journal_estimate(len(calendar_providers)))
+            workspace_bytes = allocated_bytes(work_root)
+            native_estimates = {
+                "sqliteJournalBytes": journal_estimate,
+                "artifactsBytes": 0,
+                "workspaceBytes": workspace_bytes,
+                "beforeCloneWorkspaceBytes": 0,
+            }
+            native_budget = disk_plan(
+                plan,
+                native_estimates,
+                sqlite_inspection["database"].stat().st_blocks * 512,
+                free_bytes(data_root) + workspace_bytes,
+                args.minimum_free_gib,
+                native_writer=True,
+            )
+            if native_budget.get("status") != "PASS":
+                return result(
+                    "FULL_FALLBACK",
+                    "incremental-native-disk-budget-" + str(native_budget.get("status")),
+                    plan=plan,
+                    disk=native_budget,
+                )
+
+            source_checksums = {
+                provider: sqlite_inspection["candidate"].sources[provider].archive.sha256
+                for provider in calendar_providers
+            }
+            replacements = []
+            source_updates = {}
+            freshness_sha = None
+            if scoped_providers:
+                from scripts.native_incremental_transaction import ArtifactReplacement
+
+                freshness_path = work_root / "source-freshness.json"
+                freshness_path.write_text(json.dumps(
+                    source_freshness_payload(payload, read_object(artifact_manifest)),
+                    ensure_ascii=False, sort_keys=True,
+                ) + "\n", encoding="utf-8")
+                import hashlib
+                freshness_sha = hashlib.sha256(freshness_path.read_bytes()).hexdigest()
+                replacements.append(ArtifactReplacement(freshness_path, "gtfs-artifacts.json"))
+                source_updates = {
+                    provider: {
+                        "previousSHA256": sqlite_inspection["baseline"].sources[provider].archive.sha256,
+                        "inputSHA256": sqlite_inspection["candidate"].sources[provider].archive.sha256,
+                    } for provider in scoped_providers
+                }
+            job = {
+                "releaseID": active_release.name,
+                "baselineReleaseID": sqlite_inspection["releaseID"],
+                "baselineIdentity": sqlite_inspection["baselineIdentity"],
+                "baselineManifestRecord": sqlite_inspection["manifestRecord"],
+                "databaseVersion": uuid.uuid4().hex,
+                "databaseWindow": required_window,
+                "estimatedJournalBytes": journal_estimate,
+                "work": sqlite_inspection["work"],
+                "adapters": sqlite_inspection["adapters"],
+                "calendarAdapters": sqlite_inspection["calendarAdapters"],
+                "windows": sqlite_inspection["windows"],
+                "calendarEvidence": sqlite_inspection["calendarEvidence"],
+                "resealEvidence": {
+                    "calendarProviders": calendar_providers,
+                    "expectedInputSHA256": source_checksums,
+                    "databaseWindow": required_window,
+                    "scopedSources": source_updates,
+                    "freshnessSHA256": freshness_sha,
+                },
+            }
+            operation_id = ("scoped-" if scoped_providers else "calendar-") + uuid.uuid4().hex
+            native_result = execute_native_candidate(
+                data_root,
+                active_release,
+                job,
+                operation_id,
+                replacements,
+                allow_active=True,
+            )
+            if native_result.get("status") != "ACTIVE_UPDATED":
+                raise RuntimeError("native writer did not update the active release")
+            if pointer.resolve(strict=True) != active_release:
+                raise RuntimeError("active release changed during native calendar update")
+            return result(
+                "ACTIVE_UPDATED",
+                native_reason,
+                plan=plan,
+                activeReleaseID=active_release.name,
+                transactionJournal=native_result["journal"],
+                disk={
+                    "planner": native_budget,
+                    "nativeWriter": native_result.get("metrics"),
+                    "activeSQLiteCopied": False,
+                },
+            )
+
+        if operation == Operation.SCOPED_UPDATE:
+            return result("FULL_FALLBACK", native_reason, plan=plan)
+
         stop_manifest = read_object(baseline_state["stopData"] / "manifest.json")
         release_manifest = baseline_state["releaseManifest"]
         pinned_stop_reference = release_manifest.get("stopData", {})

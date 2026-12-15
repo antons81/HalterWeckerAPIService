@@ -270,27 +270,17 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(os.environ, original_environment)
         self.assertEqual(tempfile.tempdir, original_tempdir)
 
-    def test_scoped_update_assembles_a_verified_candidate(self):
-        def build_candidate(**kwargs):
-            candidate = kwargs["releases_root"] / kwargs["release_id"]
-            candidate.mkdir(parents=True)
-            return {"releaseDirectory": candidate, "status": "PASS"}
-
+    def test_scoped_update_without_native_evidence_does_not_copy_database(self):
         report = self.run_with_plan(
             self.plan(Operation.SCOPED_UPDATE),
             extra_patches=(
-                mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}),
-                mock.patch.object(orchestrator, "forecast_calendar_artifacts", return_value={"additionalBytes": 0}),
-                mock.patch.object(orchestrator, "execute_sqlite_plan", return_value={
-                    "status": "DETACHED_READY", "metrics": {"bytes": 1},
-                }),
-                mock.patch.object(orchestrator, "build_incremental_candidate", side_effect=build_candidate),
-                mock.patch.object(orchestrator, "validate_candidate_release", return_value={}),
+                mock.patch.object(orchestrator, "inspect_sqlite_plan", side_effect=ValueError("missing evidence")),
+                mock.patch.object(orchestrator, "execute_sqlite_plan", side_effect=AssertionError("SQLite copy ran")),
+                mock.patch.object(orchestrator, "build_incremental_candidate", side_effect=AssertionError("assembly ran")),
             ),
         )
-        self.assertEqual(report["status"], "CANDIDATE_READY")
-        self.assertEqual(report["reason"], "verified-scoped-update-candidate-assembled")
-        self.assertTrue(Path(report["candidateReleaseDirectory"]).is_dir())
+        self.assertEqual(report["status"], "FULL_FALLBACK")
+        self.assertEqual(report["reason"], "native-writer-preflight-failed:ValueError")
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
 
     def test_scoped_update_with_unresolved_or_geometry_blockers_fails_closed(self):
@@ -347,6 +337,85 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(report["status"], "CANDIDATE_READY")
         self.assertTrue(Path(report["candidateReleaseDirectory"]).is_dir())
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
+
+    def test_scoped_update_uses_native_writer_and_sealed_freshness(self):
+        self.baseline_state["releaseManifest"]["sourceFreshness"] = {"path": "gtfs-artifacts.json"}
+        previous = SimpleNamespace(archive=SimpleNamespace(sha256="a" * 64), components={}, dependencies={})
+        current = SimpleNamespace(archive=SimpleNamespace(sha256="b" * 64), components={}, dependencies={},
+                                  semantic_fingerprints={"status": "verified"})
+        inspected = {
+            "work": {"germany": Operation.SCOPED_UPDATE},
+            "baseline": SimpleNamespace(sources={"germany": previous}),
+            "candidate": SimpleNamespace(sources={"germany": current}),
+            "payload": {"sources": {"germany": {"validation": "passed", "calendarEvidence": {"rawSHA256": "b" * 64}}}},
+            "database": self.active / "departures.sqlite", "releaseID": "baseline",
+            "baselineIdentity": [1, 2, 3, 4, 5], "manifestRecord": {"sha256": "a" * 64, "size": 1},
+            "adapters": {"germany": object()}, "calendarAdapters": {},
+            "windows": {"germany": {"validFrom": "2026-12-11", "validThrough": "2026-12-25"}},
+            "calendarEvidence": {},
+        }
+        with mock.patch.dict(os.environ, {"HALTEWECKER_ACTIVATION_DRY_RUN": "0"}), \
+             mock.patch.object(orchestrator, "inspect_sqlite_plan", return_value=inspected), \
+             mock.patch.object(orchestrator, "verify_native_readers"), \
+             mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}), \
+             mock.patch.object(orchestrator, "execute_native_candidate", return_value={
+                 "status": "ACTIVE_UPDATED", "journal": "/journal", "metrics": {},
+             }) as writer, \
+             mock.patch.object(orchestrator, "execute_sqlite_plan", side_effect=AssertionError("SQLite copy ran")):
+            report = self.run_with_plan(self.plan(Operation.SCOPED_UPDATE))
+        self.assertEqual(report["status"], "ACTIVE_UPDATED")
+        job = writer.call_args.args[2]
+        self.assertEqual(job["resealEvidence"]["scopedSources"]["germany"],
+                         {"previousSHA256": "a" * 64, "inputSHA256": "b" * 64})
+        self.assertEqual(writer.call_args.args[4][0].target_relative_path, "gtfs-artifacts.json")
+
+    def test_calendar_only_uses_native_writer_without_sqlite_copy_or_candidate_assembly(self):
+        plan = self.plan(Operation.CALENDAR_ONLY)
+        current_source = SimpleNamespace(
+            archive=SimpleNamespace(sha256="b" * 64),
+            content_matches=lambda previous: True,
+        )
+        baseline_source = SimpleNamespace(archive=SimpleNamespace(sha256="b" * 64))
+        inspected = {
+            "work": {"germany": Operation.CALENDAR_ONLY},
+            "candidate": SimpleNamespace(sources={"germany": current_source}),
+            "baseline": SimpleNamespace(sources={"germany": baseline_source}),
+            "database": self.active / "departures.sqlite",
+            "releaseID": "baseline",
+            "baselineIdentity": [1, 2, 3, 4, 5],
+            "manifestRecord": {"sha256": "a" * 64, "size": 1},
+            "adapters": {},
+            "calendarAdapters": {"germany": object()},
+            "windows": {"germany": {"validFrom": "2026-12-11", "validThrough": "2026-12-25"}},
+            "calendarEvidence": {},
+        }
+        native_result = {
+            "status": "ACTIVE_UPDATED",
+            "journal": "/data/.native-incremental-transactions/calendar-test",
+            "metrics": {"exclusiveSeconds": 0.1},
+        }
+        with mock.patch.dict(os.environ, {"HALTEWECKER_ACTIVATION_DRY_RUN": "0"}), mock.patch.object(
+            orchestrator, "inspect_sqlite_plan", return_value=inspected,
+        ) as inspect, mock.patch.object(
+            orchestrator, "verify_native_readers",
+        ), mock.patch.object(
+            orchestrator, "disk_plan", return_value={"status": "PASS"},
+        ) as budget, mock.patch.object(
+            orchestrator, "execute_native_candidate", return_value=native_result,
+        ) as native_writer, mock.patch.object(
+            orchestrator, "execute_sqlite_plan", side_effect=AssertionError("SQLite copy path ran"),
+        ), mock.patch.object(
+            orchestrator, "build_incremental_candidate", side_effect=AssertionError("release assembly ran"),
+        ):
+            report = self.run_with_plan(plan)
+
+        self.assertEqual(report["status"], "ACTIVE_UPDATED")
+        self.assertEqual(report["activeReleaseID"], "baseline")
+        self.assertFalse(report["disk"]["activeSQLiteCopied"])
+        inspect.assert_called_once()
+        self.assertTrue(budget.call_args.kwargs["native_writer"])
+        self.assertEqual(native_writer.call_args.kwargs["allow_active"], True)
+        self.assertEqual(native_writer.call_args.args[2]["resealEvidence"]["calendarProviders"], ["germany"])
 
 
 if __name__ == "__main__":
