@@ -219,12 +219,20 @@ def baseline_compatibility(data_root: Path, pointer: Path, repository: Path) -> 
             if stop_data_link.is_symlink() or not stop_data_link.is_dir():
                 return None, {}, "unsafe-legacy-stop-data"
             fingerprint = adopt_committed_release(release, metadata, baseline)
+            from scripts.artifact_provenance import file_artifact_provenance
+
+            freshness_path = release / "gtfs-artifacts.json"
+            freshness = None
+            if freshness_path.is_file() and not freshness_path.is_symlink():
+                sha, size = file_artifact_provenance(freshness_path)
+                if evidence.get("artifactDigests", {}).get("gtfs-artifacts.json") == {"sha256": sha, "size": size}:
+                    freshness = {"sha256": sha, "size": size}
             if pointer.resolve(strict=True) != release:
                 raise ValueError("active pointer changed during adoption")
             return release, {
                 "inventory": inventory, "baseline": baseline, "releaseID": release_id,
                 "database": active_database, "stopData": stop_data_link,
-                "sealedStopTreeSHA256": fingerprint, "adopted": True,
+                "sealedStopTreeSHA256": fingerprint, "adopted": True, "legacyFreshness": freshness,
             }, "adopted-committed-release"
         if legacy:
             return None, {}, "semantic-fingerprint-baseline-incompatible"
@@ -506,7 +514,8 @@ def _native_calendar_journal_estimate(provider_count: int) -> int:
     return min(30 * 1024**3, max(16 * 1024**2, provider_count * 64 * 1024**2))
 
 
-def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict) -> tuple[bool, str]:
+def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
+                        legacy_freshness: dict | None = None) -> tuple[bool, str]:
     """Only reuse sealed outputs when all changed SQLite inputs can be pinned."""
     if not eligible_for_scoped_update(plan)[0]:
         return False, "scoped-plan-not-eligible"
@@ -516,7 +525,10 @@ def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict) -> 
            for row in plan.get("artifactSources", {}).values()):
         return False, "scoped-artifacts-require-rebuild"
     freshness = release_manifest.get("sourceFreshness")
-    if not isinstance(freshness, dict) or freshness.get("path") != "gtfs-artifacts.json":
+    if not (isinstance(freshness, dict) and freshness.get("path") == "gtfs-artifacts.json") and not (
+        isinstance(legacy_freshness, dict) and isinstance(legacy_freshness.get("sha256"), str)
+        and len(legacy_freshness["sha256"]) == 64 and legacy_freshness.get("size", 0) > 0
+    ):
         return False, "scoped-source-freshness-not-sealed"
     work = inspected.get("work", {})
     if not work or set(work.values()) - {Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}:
@@ -634,9 +646,6 @@ def _run_with_stable_baseline(args) -> dict:
         artifact_manifest = work_root / "inputs" / "gtfs-artifacts.json"
         if not artifact_manifest.is_file():
             return result("FULL_FALLBACK", "verified-upstream-artifact-manifest-missing", plan=plan)
-        if baseline_state.get("adopted"):
-            return result("BLOCKED", "native-publication-requires-coordinated-readers", plan=plan)
-
         sqlite_inspection = None
         native_safe = False
         native_reason = "operation-does-not-qualify-for-native-update"
@@ -650,7 +659,8 @@ def _run_with_stable_baseline(args) -> dict:
                     native_safe, native_reason = _native_calendar_only_safe(plan, sqlite_inspection)
                 else:
                     native_safe, native_reason = _native_scoped_safe(
-                        plan, sqlite_inspection, baseline_state["releaseManifest"],
+                        plan, sqlite_inspection, baseline_state.get("releaseManifest", {}),
+                        baseline_state.get("legacyFreshness") if baseline_state.get("adopted") else None,
                     )
             except Exception as error:
                 # The detached candidate path remains the safe fallback when
@@ -730,6 +740,7 @@ def _run_with_stable_baseline(args) -> dict:
                 "baselineReleaseID": sqlite_inspection["releaseID"],
                 "baselineIdentity": sqlite_inspection["baselineIdentity"],
                 "baselineManifestRecord": sqlite_inspection["manifestRecord"],
+                "legacyFreshness": baseline_state.get("legacyFreshness") if baseline_state.get("adopted") else None,
                 "databaseVersion": uuid.uuid4().hex,
                 "databaseWindow": required_window,
                 "estimatedJournalBytes": journal_estimate,
@@ -744,6 +755,7 @@ def _run_with_stable_baseline(args) -> dict:
                     "databaseWindow": required_window,
                     "scopedSources": source_updates,
                     "freshnessSHA256": freshness_sha,
+                    "legacyCommittedRelease": bool(baseline_state.get("adopted")),
                 },
             }
             operation_id = ("scoped-" if scoped_providers else "calendar-") + uuid.uuid4().hex

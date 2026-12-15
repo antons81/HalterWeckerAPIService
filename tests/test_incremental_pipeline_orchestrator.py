@@ -387,11 +387,16 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             orchestrator, "build_incremental_candidate", side_effect=AssertionError("release assembly ran"),
         ):
             report = self.run_with_plan(plan)
+            self.baseline_state["adopted"] = True
+            legacy_report = self.run_with_plan(plan)
+            legacy_job = native_writer.call_args.args[2]
 
         self.assertEqual(report["status"], "ACTIVE_UPDATED")
+        self.assertEqual(legacy_report["status"], "ACTIVE_UPDATED")
+        self.assertTrue(legacy_job["resealEvidence"]["legacyCommittedRelease"])
         self.assertEqual(report["activeReleaseID"], "baseline")
         self.assertFalse(report["disk"]["activeSQLiteCopied"])
-        inspect.assert_called_once()
+        self.assertEqual(inspect.call_count, 2)
         self.assertTrue(budget.call_args.kwargs["native_writer"])
         self.assertEqual(native_writer.call_args.kwargs["allow_active"], True)
         self.assertEqual(native_writer.call_args.args[2]["resealEvidence"]["calendarProviders"], ["germany"])

@@ -19,6 +19,7 @@ from scripts.incremental_build_planner import (
     apply_geometry_evidence,
     build_plan,
     disk_plan,
+    _verify_scoped_provenance,
 )
 from scripts.artifact_provenance import canonical_content_provenance
 
@@ -109,6 +110,36 @@ def evidence(sources, **options):
 
 
 class IncrementalBuildPlannerTests(unittest.TestCase):
+    def test_scoped_provenance_requires_sealed_freshness_and_original_output(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old, new, stop = sha("old"), sha("new"), sha("stop")
+            semantic = {"status": "verified"}
+            freshness = root / "gtfs-artifacts.json"
+            freshness.write_text(json.dumps({"verifiedSources": {"provider": {
+                "sha256": new, "validation": "passed", "semanticFingerprints": semantic,
+            }}}))
+            digest = hashlib.sha256(freshness.read_bytes()).hexdigest()
+            evidence = {
+                "artifactDigests": {
+                    "gtfs-artifacts.json": {"sha256": digest, "size": freshness.stat().st_size},
+                    "stop-data": {"sha256": stop},
+                },
+                "sources": {"provider": {
+                    "semanticFingerprints": semantic,
+                    "scopedInputEvidence": {"artifactInputSHA256": old, "acceptedInputSHA256": new,
+                                            "freshnessSHA256": digest},
+                    "scopedOperationEvidence": {"acceptedInputSHA256": new, "stopDataSHA256": stop,
+                                                "stopDataSealed": True, "ownership": {"verified": True}},
+                }},
+            }
+            _verify_scoped_provenance(root, evidence, {"provider": new}, {"provider": old})
+            with self.assertRaises(ValueError):
+                _verify_scoped_provenance(root, evidence, {"provider": new}, {"provider": sha("other")})
+            freshness.write_text("{}")
+            with self.assertRaises(ValueError):
+                _verify_scoped_provenance(root, evidence, {"provider": new}, {"provider": old})
+
     def plan(self, current, previous=None, *, removed=(), old_evidence=None, **evidence_options):
         if previous is None:
             previous = {"vienna": source(baseline=True)}

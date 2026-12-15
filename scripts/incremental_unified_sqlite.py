@@ -1075,6 +1075,8 @@ def execute_native_candidate(
             "databaseIdentity": list(expected_identity),
             "releaseMetadata": expected_metadata,
         }
+        if job.get("legacyFreshness") is not None:
+            expected["legacyFreshness"] = job["legacyFreshness"]
         journal = apply_active_update(
             root, candidate, operation_id, [], replacements,
             estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
@@ -1250,6 +1252,11 @@ def inspect_plan(data_root: Path, inputs: Path) -> dict:
         from scripts.artifact_reuse_evidence import verified_baseline
 
         baseline = verified_baseline(release, baseline, candidate, REPO)
+        metadata = read_object(manifest)
+        if "semanticFingerprintSchemaVersion" not in metadata.get("incrementalBuild", {}):
+            from scripts.incremental_pipeline_orchestrator import recover_identical_inputs
+
+            baseline = recover_identical_inputs(baseline, candidate)
     removal_list = payload.get("removedSources", [])
     if not isinstance(removal_list, list):
         raise BuildBlocked("invalid removal inventory")

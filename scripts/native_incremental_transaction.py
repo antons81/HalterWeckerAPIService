@@ -448,6 +448,12 @@ def _assert_active_baseline(
         expected_metadata.get("sha256"), expected_metadata.get("size")
     ):
         raise NativeTransactionError("active release metadata changed after incremental planning")
+    freshness = evidence.get("legacyFreshness")
+    if freshness is not None:
+        path = release / "gtfs-artifacts.json"
+        if (not isinstance(freshness, dict) or path.is_symlink() or not path.is_file()
+                or _sha256(path) != (freshness.get("sha256"), freshness.get("size"))):
+            raise NativeTransactionError("active freshness changed after incremental planning")
 
 
 def _safe_relative_path(raw: str) -> Path:
@@ -851,10 +857,18 @@ def _reseal_scoped_sources(connection, release, incremental, updates, freshness,
         )
         for key in ("etag", "lastModified"):
             source.pop(key, None)
+        prior_binding = source.get("scopedInputEvidence") or {}
+        freshness_digest = incremental.get("artifactDigests", {}).get("gtfs-artifacts.json", {}).get("sha256")
+        if not isinstance(prior_binding, dict) or not freshness_digest:
+            raise NativeTransactionError(f"{provider}: scoped freshness seal is missing")
         source.update({
             "sha256": sha, "status": "verified", "semanticFingerprints": semantic,
             "calendarEvidence": calendar, "publishedServiceDates": dates,
             "publishedWindow": published, "scopedOperationEvidence": capability,
+            "scopedInputEvidence": {
+                "artifactInputSHA256": prior_binding.get("artifactInputSHA256", update.get("previousSHA256")),
+                "acceptedInputSHA256": sha, "freshnessSHA256": freshness_digest,
+            },
             "operations": ["REUSE"] + (["CALENDAR_ONLY", "SCOPED_UPDATE"] if capability["supported"] else []),
             "calendarOnlyEvidence": {
                 "supported": bool(capability["supported"] and receipt_sha == sha),
@@ -862,6 +876,22 @@ def _reseal_scoped_sources(connection, release, incremental, updates, freshness,
                 "publishedWindow": published, "stopDataSHA256": stop_digest,
             },
         })
+
+
+def _assert_legacy_release_contract(release: Path) -> None:
+    """Accept only the original committed full-release layout."""
+    from scripts.release_state import read_state
+
+    manifest = release / "release.json"
+    if manifest.exists() or manifest.is_symlink():
+        raise NativeTransactionError("legacy release unexpectedly has a release manifest")
+    metadata = json.loads((release / "release-metadata.json").read_text(encoding="utf-8"))
+    incremental = metadata.get("incrementalBuild")
+    if (metadata.get("releaseID") != release.name or not isinstance(incremental, dict)
+            or "semanticFingerprintSchemaVersion" in incremental
+            or incremental.get("ownershipVerified") is not True
+            or read_state(release, release.name).get("completedStage") != "commit"):
+        raise NativeTransactionError("legacy committed release evidence is incomplete")
 
 
 def _reseal_active_release(
@@ -889,6 +919,9 @@ def _reseal_active_release(
     reseal = journal.get("resealEvidence", {})
     if not isinstance(reseal, dict):
         raise NativeTransactionError("active release reseal evidence is invalid")
+    legacy = reseal.get("legacyCommittedRelease") is True
+    if legacy:
+        _assert_legacy_release_contract(release)
     scoped_sources = reseal.get("scopedSources", {})
     if not isinstance(scoped_sources, dict):
         raise NativeTransactionError("scoped source evidence is invalid")
@@ -951,7 +984,7 @@ def _reseal_active_release(
             release_manifest["sourceFreshness"] = {**reference, **freshness_record}
         if isinstance(fallback, dict) and fallback.get("path") == "departures.sqlite" or freshness_record:
             publish_json("release.json", release_manifest, "release-manifest-published")
-    elif scoped_sources:
+    elif not legacy:
         raise NativeTransactionError("scoped release manifest is missing")
 
     metadata_path = release / "release-metadata.json"
@@ -1190,6 +1223,10 @@ def apply_candidate_update(
         raise NativeTransactionError("release reseal evidence is only valid for active updates")
     if reseal_evidence is not None and not isinstance(reseal_evidence, dict):
         raise NativeTransactionError("release reseal evidence must be an object")
+    if reseal_evidence and reseal_evidence.get("legacyCommittedRelease") is True:
+        if not _allow_active:
+            raise NativeTransactionError("legacy release requires an active transaction")
+        _assert_legacy_release_contract(candidate)
     if not _allow_active and expected_active_baseline is not None:
         raise NativeTransactionError("active baseline evidence is only valid for active updates")
     if not operation_id or any(
@@ -1511,7 +1548,8 @@ def _rollback_committed_transaction(
         # The published release files were restored from their journaled
         # before-images. New-input evidence must not be applied to that old
         # database state while repairing its derived integrity seals.
-        journal["resealEvidence"] = {}
+        legacy = journal.get("resealEvidence", {}).get("legacyCommittedRelease") is True
+        journal["resealEvidence"] = {"legacyCommittedRelease": True} if legacy else {}
         _write_journal(directory, journal)
         _reseal_active_release(
             root,
@@ -1540,7 +1578,13 @@ def _verify_active_commit(release: Path, journal: dict[str, object]) -> None:
         raise NativeTransactionError("active transaction lacks verified metadata reseal")
     if not isinstance(evidence, dict):
         raise NativeTransactionError("active transaction seal evidence is missing")
-    for name in ("release.json", "release-metadata.json", STATE_FILE_NAME):
+    legacy = journal.get("resealEvidence", {}).get("legacyCommittedRelease") is True
+    if legacy:
+        _assert_legacy_release_contract(release)
+    names = ("release-metadata.json", STATE_FILE_NAME) if legacy else (
+        "release.json", "release-metadata.json", STATE_FILE_NAME,
+    )
+    for name in names:
         expected = evidence.get(name)
         path = release / name
         if (

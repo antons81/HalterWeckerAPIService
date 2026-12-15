@@ -16,13 +16,13 @@ from enum import Enum
 from pathlib import Path
 
 if __package__:
-    from .artifact_provenance import canonical_content_provenance
+    from .artifact_provenance import canonical_content_provenance, file_artifact_provenance
     from .normalized_provider_artifact import (
         SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
         classify_semantic_change,
     )
 else:
-    from artifact_provenance import canonical_content_provenance
+    from artifact_provenance import canonical_content_provenance, file_artifact_provenance
     from normalized_provider_artifact import (
         SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
         classify_semantic_change,
@@ -488,9 +488,41 @@ def load_baseline(release: Path) -> tuple[str, set[str], Manifest | None]:
     baseline = Manifest.parse(object_value(evidence, "baseline evidence"), baseline=True)
     if metadata.get("skippedSources", {}) != evidence.get("skippedSources", {}):
         raise ValueError("incremental baseline differs from release source availability")
-    if {key: source.archive.sha256 for key, source in baseline.sources.items()} != provenance:
-        raise ValueError("incremental baseline differs from active release provenance")
+    actual = {key: source.archive.sha256 for key, source in baseline.sources.items()}
+    if actual != provenance:
+        _verify_scoped_provenance(release, evidence, actual, provenance)
     return release_id, set(provenance), baseline
+
+
+def _verify_scoped_provenance(release: Path, evidence: dict, actual: dict, published: dict) -> None:
+    """Verify SQLite inputs separately from the original immutable output provenance."""
+    if set(actual) != set(published):
+        raise ValueError("incremental baseline source inventory differs from release provenance")
+    path = release / "gtfs-artifacts.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("scoped freshness manifest is missing")
+    digest, size = file_artifact_provenance(path)
+    digests = evidence.get("artifactDigests", {})
+    if digests.get("gtfs-artifacts.json") != {"sha256": digest, "size": size}:
+        raise ValueError("scoped freshness manifest is not sealed")
+    fresh = read_object(path).get("verifiedSources", {})
+    stop_digest = digests.get("stop-data", {}).get("sha256")
+    for provider, sha in actual.items():
+        if sha == published[provider]:
+            continue
+        source = evidence["sources"].get(provider, {})
+        binding = source.get("scopedInputEvidence", {})
+        capability = source.get("scopedOperationEvidence", {})
+        incoming = fresh.get(provider, {})
+        if (binding.get("artifactInputSHA256") != published[provider]
+                or binding.get("acceptedInputSHA256") != sha or binding.get("freshnessSHA256") != digest
+                or capability.get("acceptedInputSHA256") != sha
+                or capability.get("stopDataSHA256") != stop_digest or not stop_digest
+                or capability.get("stopDataSealed") is not True
+                or not capability.get("ownership", {}).get("verified")
+                or incoming.get("sha256") != sha or incoming.get("validation") != "passed"
+                or incoming.get("semanticFingerprints") != source.get("semanticFingerprints")):
+            raise ValueError(f"{provider}: scoped baseline provenance is unverified")
 
 
 SEMANTIC_GROUPS = ("structure", "schedule", "calendar", "geometry", "metadata", "providerSpecific")

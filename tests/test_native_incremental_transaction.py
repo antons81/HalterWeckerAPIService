@@ -192,6 +192,29 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
                 "SELECT value FROM rows WHERE id='one'"
             ).fetchone()[0]
 
+    def test_legacy_committed_release_reseals_and_rolls_back_without_new_manifest(self):
+        metadata_path = self.active / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata["incrementalBuild"]["ownershipVerified"] = True
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        (self.active / "release.json").unlink()
+        state = release_state.read_state(self.active, "active")
+        state["candidateIntegrity"] = release_state._candidate_integrity_evidence(self.active, "commit")
+        (self.active / release_state.STATE_FILE_NAME).write_text(json.dumps(state), encoding="utf-8")
+        journal = self.apply_active(reseal_evidence={"legacyCommittedRelease": True})
+        self.assertEqual(self.active_row_value(), "new")
+        self.assertFalse((self.active / "release.json").exists())
+        native._verify_active_commit(self.active, native._read_journal(journal))
+        native.rollback_candidate_update(self.root, journal)
+        self.assertEqual(self.active_row_value(), "old")
+        self.assertFalse((self.active / "release.json").exists())
+        native._verify_active_commit(self.active, native._read_journal(journal))
+
+    def test_legacy_release_rejects_missing_ownership_evidence(self):
+        (self.active / "release.json").unlink()
+        with self.assertRaisesRegex(native.NativeTransactionError, "legacy committed release evidence"):
+            self.apply_active(reseal_evidence={"legacyCommittedRelease": True})
+
     def test_active_update_mutates_only_current_release_and_rolls_back(self):
         original_inode = self.active_database.stat().st_ino
 
