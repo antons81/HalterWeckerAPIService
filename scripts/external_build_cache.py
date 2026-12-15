@@ -98,6 +98,12 @@ COMPATIBLE_LEGACY_BUILDER_FINGERPRINTS = {
 # input, configuration and all output hashes must still match. Bind both ends
 # so a later generator change cannot silently inherit this permission.
 REVIEWED_BUILDER_MIGRATIONS = {
+    # MVO credential refresh changes source resolution only. Verified raw input,
+    # configuration and output hashes remain mandatory for this migration.
+    "0cc06ff005e63566f2052ed0c8f6ea2f4e519cad7f9b84cdaff0c881535df3d7": {
+        "7b6379416ac453ad0cf3ed67b4acf9c6ab57fd072793add1478011b3a7c4d494":
+            "a039b7d29e483b3c0d5fe313274ed83d2681a5382519865e6f0f8ddc65df9760",
+    },
     "4817e92df006be3d63401054297ba3c72c35a215b76e2507f338cb7bebee1163": {
         "7b6379416ac453ad0cf3ed67b4acf9c6ab57fd072793add1478011b3a7c4d494":
             "a039b7d29e483b3c0d5fe313274ed83d2681a5382519865e6f0f8ddc65df9760",
