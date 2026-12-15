@@ -62,9 +62,16 @@ def verify_native_readers(root: Path) -> None:
     found = set()
     for container in containers:
         name = container["Name"].lstrip("/")
-        mounts = [m for m in container.get("Mounts", []) if m.get("Source") and
-                  (Path(m["Source"]) == database or Path(m["Source"]) in database.parents
-                   or Path(m["Source"]) == lock or Path(m["Source"]) in lock.parents)]
+        mounts = []
+        for mount in container.get("Mounts", []):
+            if not mount.get("Source"):
+                continue
+            try:
+                source = Path(mount["Source"]).resolve()
+            except (OSError, RuntimeError) as error:
+                raise ReaderCoordinationError(f"{name}: unresolved mount") from error
+            if source == database or source in database.parents or source == lock or source in lock.parents:
+                mounts.append((mount, source))
         if not mounts:
             continue
         image = container.get("Config", {}).get("Image", "")
@@ -72,14 +79,14 @@ def verify_native_readers(root: Path) -> None:
             name == "netdata" and image.startswith("netdata/netdata:")
         )
         if infrastructure:
-            if any(m.get("RW") for m in mounts):
+            if any(mount.get("RW") for mount, _source in mounts):
                 raise ReaderCoordinationError(f"{name}: writable infrastructure mount")
             continue
         kind = "static" if name == "static-departures-api" else "route" if (
             name == "routerecall-api" or name.startswith("routerecall-geometry-")) else None
-        if kind is None or len(mounts) != 1 or Path(mounts[0]["Source"]) != root:
+        if kind is None or len(mounts) != 1 or mounts[0][1] != root:
             raise ReaderCoordinationError(f"{name}: unverified database mount")
-        destination = mounts[0]["Destination"]
+        destination = mounts[0][0]["Destination"]
         _command("docker", "exec", name, "python3", "-B", "-c", _PROBE,
                  destination, str(identity.st_dev), str(identity.st_ino), kind)
         found.add(name)

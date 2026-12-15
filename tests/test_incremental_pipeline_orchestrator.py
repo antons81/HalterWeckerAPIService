@@ -12,6 +12,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from scripts import incremental_pipeline_orchestrator as orchestrator  # noqa: E402
+from scripts import native_reader_coordination as reader_coordination  # noqa: E402
 from scripts.incremental_build_planner import Operation  # noqa: E402
 from scripts.incremental_workspace import workspace  # noqa: E402
 
@@ -394,6 +395,24 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertTrue(budget.call_args.kwargs["native_writer"])
         self.assertEqual(native_writer.call_args.kwargs["allow_active"], True)
         self.assertEqual(native_writer.call_args.args[2]["resealEvidence"]["calendarProviders"], ["germany"])
+
+
+class NativeReaderMountTests(unittest.TestCase):
+    def test_unknown_reader_mounted_through_release_symlink_is_blocked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            release = root / "releases" / "active"
+            release.mkdir(parents=True)
+            (release / "departures.sqlite").touch()
+            (root / ".native-incremental-update.lock").touch()
+            alias = root / "current-release"
+            alias.symlink_to(release, target_is_directory=True)
+            inventory = [{"Name": "/unknown-reader", "Mounts": [
+                {"Source": str(alias), "Destination": "/data", "RW": False},
+            ]}]
+            with mock.patch.object(reader_coordination, "_command", side_effect=["abc", json.dumps(inventory)]):
+                with self.assertRaisesRegex(reader_coordination.ReaderCoordinationError, "unverified database mount"):
+                    reader_coordination.verify_native_readers(root)
 
 
 if __name__ == "__main__":
