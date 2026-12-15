@@ -339,6 +339,31 @@ class VerifiedUpstreamTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "calendar evidence does not partition its requested window"):
             Manifest.parse(payload, baseline=False)
 
+    def test_required_calendar_failure_reports_provider_without_input_details(self):
+        configs = {"cta-chicago": {"kind": "external", "source": {"classification": "required"}}}
+        previous = SimpleNamespace(database_schema=sha("schema"), sources={}, skipped_sources={})
+        args = SimpleNamespace(baseline=self.root, offline_inputs=None, valid_from="2026-12-03",
+                               valid_through="2026-12-04")
+        records = {"cta-chicago": {"path": "https://example.test/?secret=hidden"}}
+        cases = (
+            ({"requiredWindow": {"validFrom": args.valid_from}, "coverage": None,
+              "calendarEvidence": {"coverageStatus": "partial"}}, None, "partial"),
+            (None, builder.CalendarCoverageUnproven("expired", {}, "secret=hidden"), "expired"),
+        )
+        for result, error, status in cases:
+            with self.subTest(status=status), patch.object(builder, "configured_inputs", return_value=configs), \
+                    patch.object(builder, "load_baseline", return_value=("baseline", set(), previous)), \
+                    patch.object(builder, "source_dependencies", return_value=self.dependencies), \
+                    patch.object(builder, "verify_source", return_value=result, side_effect=error), \
+                    patch.object(builder, "emit_event") as event:
+                with self.assertRaisesRegex(ValueError, "cta-chicago"):
+                    builder.build_manifest(args, self.root, records=records)
+                failures = [call for call in event.call_args_list if call.args[0] == "FAIL"]
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0].kwargs["provider_id"], "cta-chicago")
+                self.assertEqual(failures[0].kwargs["details"]["coverageStatus"], status)
+                self.assertNotIn("hidden", repr(failures))
+
     def test_expired_optional_pila_and_suwalki_become_skipped_without_full_rebuild(self):
         inputs = self.root / "inputs"
         inputs.mkdir()

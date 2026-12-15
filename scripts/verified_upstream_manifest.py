@@ -765,6 +765,10 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
                 verified = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
         except CalendarCoverageUnproven as error:
             if not optional:
+                emit_event("FAIL", operation="verify-required-calendar-coverage", stage="incremental-preflight",
+                           provider_id=key, details={"reason": "calendar-coverage-unproven",
+                                                     "coverageStatus": error.coverage_status if error.coverage_status in
+                                                     {"partial", "expired", "future", "unknown"} else "unknown"})
                 raise ValueError(f"{key}: calendar coverage {error.coverage_status}") from None
             prefix = "preserved-stale-calendar" if entry.get("status") == "preserved-stale" else "optional-calendar"
             skipped[key] = {
@@ -799,6 +803,10 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
         if verified.get("requiredWindow") is not None and verified.get("coverage") is None:
             status = (calendar_evidence or {}).get("coverageStatus", "unknown")
             if not optional:
+                safe_status = status if status in {"partial", "expired", "future", "unknown"} else "unknown"
+                emit_event("FAIL", operation="verify-required-calendar-coverage", stage="incremental-preflight",
+                           provider_id=key, details={"reason": "calendar-coverage-unproven",
+                                                     "coverageStatus": safe_status})
                 raise ValueError(f"{key}: required calendar coverage is {status}")
             skipped[key] = {
                 "sourceID": key, "sourceRole": verified["sourceRole"],

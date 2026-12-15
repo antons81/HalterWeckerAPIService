@@ -517,6 +517,31 @@ def _native_calendar_journal_estimate(provider_count: int) -> int:
     return min(30 * 1024**3, max(16 * 1024**2, provider_count * 64 * 1024**2))
 
 
+def _scoped_static_outputs_match(previous, current) -> bool:
+    """Prove that a changed feed cannot alter the retained external static outputs."""
+    if current.archive.sha256 == previous.archive.sha256:
+        return True
+    if previous.source_role != "external" or current.source_role != "external":
+        return False
+    from scripts.incremental_build_planner import _semantic_evidence_errors
+    from scripts.external_build_cache import (
+        EXTERNAL_STATIC_OUTPUT_CONTRACT, EXTERNAL_STATIC_OUTPUT_GROUPS, semantic_group_fingerprint,
+    )
+
+    fingerprints = []
+    for source in (previous, current):
+        if _semantic_evidence_errors(source):
+            return False
+        semantic = source.semantic_fingerprints or {}
+        if semantic.get("rawZipSHA256", semantic.get("rawArtifactSHA256")) != source.archive.sha256:
+            return False
+        fingerprints.append(semantic_group_fingerprint(
+            semantic, groups=EXTERNAL_STATIC_OUTPUT_GROUPS,
+            dependency_contract=EXTERNAL_STATIC_OUTPUT_CONTRACT,
+        ))
+    return fingerprints[0] is not None and fingerprints[0] == fingerprints[1]
+
+
 def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
                         legacy_freshness: dict | None = None) -> tuple[bool, str]:
     """Only reuse sealed outputs when all changed SQLite inputs can be pinned."""
@@ -560,6 +585,8 @@ def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
             if (semantic.get("status") != "verified" or raw.get("validation") != "passed"
                     or calendar.get("rawSHA256") != current.archive.sha256):
                 return False, f"{provider}:scoped-input-evidence-is-unverified"
+            if not _scoped_static_outputs_match(previous, current):
+                return False, f"{provider}:scoped-static-output-rebuild-required"
     return True, "verified-scoped-inputs-and-reusable-artifacts"
 
 

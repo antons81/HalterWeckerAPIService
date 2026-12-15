@@ -335,6 +335,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, {"HALTEWECKER_ACTIVATION_DRY_RUN": "0"}), \
              mock.patch.object(orchestrator, "inspect_sqlite_plan", return_value=inspected), \
+             mock.patch.object(orchestrator, "_scoped_static_outputs_match", return_value=True), \
              mock.patch.object(orchestrator, "verify_native_readers"), \
              mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}), \
              mock.patch.object(orchestrator, "execute_native_candidate", return_value={
@@ -347,6 +348,29 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(job["resealEvidence"]["scopedSources"]["germany"],
                          {"previousSHA256": "a" * 64, "inputSHA256": "b" * 64})
         self.assertEqual(writer.call_args.args[4][0].target_relative_path, "gtfs-artifacts.json")
+
+    def test_scoped_static_outputs_require_matching_verified_projection(self):
+        from dataclasses import replace
+        from scripts.incremental_build_planner import Source
+        from tests.test_incremental_build_planner import sha, source, with_semantics
+
+        def make_source(raw, **changes):
+            payload = with_semantics(source(raw, sourceRole="external"), changes=changes)
+            return Source.parse(payload, baseline=False)
+
+        previous = make_source("old")
+        self.assertTrue(orchestrator._scoped_static_outputs_match(
+            previous, make_source("new", calendar=sha("new calendar")),
+        ))
+        self.assertFalse(orchestrator._scoped_static_outputs_match(
+            previous, make_source("new", schedule=sha("new schedule")),
+        ))
+        current = make_source("new")
+        self.assertFalse(orchestrator._scoped_static_outputs_match(
+            previous, replace(current, semantic_fingerprints={**current.semantic_fingerprints, "rawZipSHA256": sha("old")}),
+        ))
+        unknown = replace(current, source_role="austria")
+        self.assertFalse(orchestrator._scoped_static_outputs_match(previous, unknown))
 
     def test_calendar_only_uses_native_writer_without_sqlite_copy_or_candidate_assembly(self):
         plan = self.plan(Operation.CALENDAR_ONLY)
