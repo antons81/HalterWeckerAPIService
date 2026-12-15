@@ -133,7 +133,11 @@ class UnifiedSQLiteTests(unittest.TestCase):
             job = {name: inspected[name] for name in (
                 "work", "adapters", "windows", "calendarEvidence", "calendarAdapters")}
             job.update(releaseID="private", databaseVersion="fixture", estimatedJournalBytes=1048576)
-            return stage.execute_native_candidate(self.data, candidate, job, key)
+            with patch.object(stage, "validate_candidate", wraps=stage.validate_candidate) as validation:
+                report = stage.execute_native_candidate(self.data, candidate, job, key)
+            if report["status"] != "NOOP":
+                self.assertTrue(validation.call_args.kwargs["defer_sqlite_checks"])
+            return report
 
         self.assertEqual(cycle("none")["status"], "NOOP")
         self.sources["cta-chicago"]["requiredWindow"] = window("2026-12-01", "2026-12-16")

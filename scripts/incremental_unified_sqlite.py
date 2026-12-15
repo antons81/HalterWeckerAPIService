@@ -691,13 +691,17 @@ def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict
                                adapter.get("publicIdentifierPrefix", ""))
 
 
-def validate_candidate(connection: sqlite3.Connection, expected_schema: list[tuple]) -> None:
+def validate_candidate(
+    connection: sqlite3.Connection, expected_schema: list[tuple], *, defer_sqlite_checks: bool = False,
+) -> None:
     if schema(connection) != expected_schema:
         raise BuildBlocked("SQLite schema changed in an incremental update")
-    if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-        raise BuildBlocked("SQLite integrity_check failed")
-    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-        raise BuildBlocked("SQLite foreign_key_check failed")
+    # The native writer performs both checks under its exclusive lock before commit.
+    if not defer_sqlite_checks:
+        if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise BuildBlocked("SQLite integrity_check failed")
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise BuildBlocked("SQLite foreign_key_check failed")
     for name, sql in (
         ("stop_times.trip_id", "SELECT 1 FROM stop_times s WHERE NOT EXISTS(SELECT 1 FROM trips t WHERE t.trip_id=s.trip_id)"),
         ("stop_times.raw_stop_id", "SELECT 1 FROM stop_times s WHERE NOT EXISTS(SELECT 1 FROM raw_stops r WHERE r.stop_id=s.raw_stop_id)"),
@@ -1062,7 +1066,7 @@ def execute_native_candidate(
         ).fetchone() != (OWNERSHIP_SCHEMA_VERSION,):
             raise BuildBlocked("native candidate ownership unavailable")
         _apply_provider_changes(connection, database, database, job, metrics, expected)
-        validate_candidate(connection, expected)
+        validate_candidate(connection, expected, defer_sqlite_checks=True)
 
     if allow_active:
         expected_identity = job.get("baselineIdentity")

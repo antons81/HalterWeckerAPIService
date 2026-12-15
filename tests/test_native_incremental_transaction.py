@@ -540,6 +540,19 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             self.artifact.read_text(encoding="utf-8"), '{"version":"old"}\n'
         )
 
+    def test_writer_rejects_foreign_key_violations_before_commit(self):
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.executescript("""
+                CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                CREATE TABLE child(parent_id INTEGER REFERENCES parent(id));
+                INSERT INTO child VALUES(42);
+            """)
+        with self.assertRaisesRegex(native.NativeTransactionError, "foreign_key_check failed"):
+            self.apply()
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute("SELECT value FROM rows").fetchone(), ("old",))
+            self.assertIsNotNone(connection.execute("PRAGMA foreign_key_check").fetchone())
+
     def test_shared_reader_lease_blocks_candidate_writer(self):
         with (
             native.reader_lease(self.root),
