@@ -3,6 +3,7 @@
 import hashlib
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -10,10 +11,39 @@ from unittest.mock import patch
 from scripts import artifact_reuse_evidence as reuse
 from scripts.incremental_build_planner import Manifest, Operation, build_plan
 from scripts.artifact_only_operations import output_inventory
+from scripts.bootstrap_incremental_baseline import digest, source_dependencies
 from tests.test_incremental_build_planner import evidence, source, window, with_semantics
 
 
 class ArtifactReuseEvidenceTests(unittest.TestCase):
+    def test_legacy_namespace_requires_matching_configuration_and_ownership(self):
+        config = {
+            "kind": "external", "identifierPrefix": "feed:", "stopPrefix": "feed:",
+            "preserveNativeIDs": True, "source": {"preserveNativeIDs": True},
+        }
+        old_config = {key: value for key, value in config.items() if key != "preserveNativeIDs"}
+        old_deps = source_dependencies(old_config, self.release, {}, {}, "schema", source_id="feed")
+        old_deps["namespace"] = digest(["feed:", "feed:"], "namespace")
+        new_deps = source_dependencies(config, self.release, {}, {}, "schema", source_id="feed")
+        baseline = Manifest.parse(evidence({"feed": source(baseline=True)}), baseline=True)
+        candidate = Manifest.parse(evidence({"feed": source()}), baseline=False)
+        previous = replace(baseline.sources["feed"], dependencies=old_deps,
+                           namespace={"identifierPrefix": "feed:", "stopPrefix": "feed:"})
+        current = replace(candidate.sources["feed"], dependencies=new_deps)
+        baseline = replace(baseline, sources={"feed": previous})
+        candidate = replace(candidate, sources={"feed": current})
+        with patch("scripts.verified_upstream_manifest.configured_inputs", return_value={"feed": config}):
+            recovered = reuse.recover_legacy_namespace_fingerprints(baseline, candidate, self.release)
+            self.assertEqual(recovered.sources["feed"].dependencies["namespace"], new_deps["namespace"])
+            for bad in (
+                replace(previous, namespace={"identifierPrefix": "other:", "stopPrefix": "feed:"}),
+                replace(previous, dependencies=old_deps | {"config": "0" * 64}),
+                replace(previous, dependencies=old_deps | {"ownership": "0" * 64}),
+            ):
+                unsafe = replace(baseline, sources={"feed": bad})
+                result = reuse.recover_legacy_namespace_fingerprints(unsafe, candidate, self.release)
+                self.assertEqual(result.sources["feed"].dependencies["namespace"], bad.dependencies["namespace"])
+
     def setUp(self):
         workspace = TemporaryDirectory()
         self.addCleanup(workspace.cleanup)

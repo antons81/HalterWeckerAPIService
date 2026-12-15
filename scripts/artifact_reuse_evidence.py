@@ -172,6 +172,51 @@ def validate_kyiv_systems_provenance(root: Path, checksum: str) -> None:
     # declare effective dates or provide a dated holiday/exception authority.
 
 
+def recover_legacy_namespace_fingerprints(baseline, candidate, repository: Path):
+    """Translate the two-field namespace digest only with matching legacy evidence."""
+    from scripts.bootstrap_incremental_baseline import digest, source_dependencies
+    from scripts.verified_upstream_manifest import configured_inputs
+
+    try:
+        configs = configured_inputs(repository)
+    except (OSError, ValueError, KeyError, TypeError):
+        return baseline
+    sources = dict(baseline.sources)
+    for key, previous in baseline.sources.items():
+        current = candidate.sources.get(key)
+        config = configs.get(key)
+        namespace = previous.namespace
+        if not current or not config or not isinstance(namespace, dict):
+            continue
+        prefix = config.get("identifierPrefix")
+        stop_prefix = config.get("stopPrefix")
+        native = config.get("preserveNativeIDs")
+        old_digest = digest([prefix, stop_prefix], "namespace")
+        new_digest = digest([prefix, stop_prefix, native], "namespace")
+        if (previous.dependencies.get("namespace") != old_digest
+                or current.dependencies.get("namespace") != new_digest
+                or namespace.get("identifierPrefix") != prefix
+                or namespace.get("stopPrefix") != stop_prefix
+                or previous.dependencies.get("ownership") != current.dependencies.get("ownership")):
+            continue
+        if config.get("kind") == "external":
+            # The old registry omitted the top-level flag but retained the source
+            # configuration. Verify that complete legacy configuration.
+            legacy_config = dict(config)
+            legacy_config.pop("preserveNativeIDs", None)
+            legacy = source_dependencies(
+                legacy_config, repository, {}, {}, baseline.database_schema, source_id=key,
+            )
+            if previous.dependencies.get("config") != legacy["config"]:
+                continue
+        elif native is not None:
+            continue
+        sources[key] = replace(
+            previous, dependencies=previous.dependencies | {"namespace": new_digest},
+        )
+    return replace(baseline, sources=sources)
+
+
 def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, repository: Path) -> Manifest:
     """Recover REUSE evidence without changing the published manifest or granting write operations."""
 
@@ -179,6 +224,9 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
 
     metadata = read_object(release / "release-metadata.json")
     verify_output_seals(release, metadata)
+    if (isinstance(metadata.get("incrementalBuild"), dict)
+            and "semanticFingerprintSchemaVersion" not in metadata["incrementalBuild"]):
+        baseline = recover_legacy_namespace_fingerprints(baseline, candidate, repository)
     sources = dict(baseline.sources)
     for key, previous in tuple(sources.items()):
         if previous.artifact_adapter is None:
