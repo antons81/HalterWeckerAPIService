@@ -262,6 +262,60 @@ def recover_legacy_namespace_fingerprints(baseline, candidate, repository: Path)
     return replace(baseline, sources=sources)
 
 
+def recover_published_sql_operations(
+    release: Path, baseline: Manifest, candidate: Manifest, repository: Path,
+) -> Manifest:
+    """Recover operations from sealed legacy ownership and input receipts.
+
+    The caller must verify the release checkpoint and output seals first.
+    Shared groups retain their published capabilities until group evidence exists.
+    """
+    from scripts.bootstrap_incremental_baseline import accepted_records
+    from scripts.incremental_unified_sqlite import source_registry
+    from scripts.scoped_provider_operations import classify_sql_adapter
+
+    stop_data = baseline.artifact_digests.get("stop-data")
+    if (not baseline.ownership_verified or baseline.database_schema != candidate.database_schema
+            or not isinstance(stop_data, dict)
+            or not isinstance(stop_data.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", stop_data["sha256"])
+            or type(stop_data.get("size")) is not int or stop_data["size"] <= 0):
+        return baseline
+    receipt_path = release / "stop-data/provenance/input-artifacts.json"
+    if not receipt_path.is_file():
+        return baseline
+    receipts = read_object(receipt_path).get("sources", {})
+    accepted = accepted_records(release)
+    try:
+        registry = source_registry(repository)
+    except FileNotFoundError:
+        # Incomplete repositories cannot establish current provider capabilities.
+        return baseline
+    sources = dict(baseline.sources)
+    for key, previous in baseline.sources.items():
+        current = candidate.sources.get(key)
+        if (current is None or previous.expects_sql_trip_ownership is not True
+                or previous.sql_ownership_witness is not True
+                or previous.source_role != current.source_role
+                or any(previous.dependencies.get(name) != current.dependencies.get(name)
+                       for name in ("namespace", "ownership"))
+                or accepted.get(key, {}).get("sha256") != previous.archive.sha256
+                or receipts.get(key, {}).get("sha256") != previous.archive.sha256):
+            continue
+        config = registry.get(key, {})
+        capability = classify_sql_adapter(config, previous.source_role)
+        if not capability["implementationSupported"] or not capability["localEquivalenceVerified"]:
+            continue
+        operations = set(previous.operations or ())
+        if previous.dependencies == current.dependencies and current.content_matches(previous):
+            operations.add(Operation.REUSE)
+        if (previous.window is not None and not previous.merge_group and not current.merge_group
+                and not config.get("mergeGroup")):
+            operations.update((Operation.SCOPED_UPDATE, Operation.CALENDAR_ONLY))
+        sources[key] = replace(previous, operations=frozenset(operations))
+    return replace(baseline, sources=sources)
+
+
 def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, repository: Path) -> Manifest:
     """Recover REUSE evidence without changing the published manifest or granting write operations."""
 
@@ -272,6 +326,7 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
     if (isinstance(metadata.get("incrementalBuild"), dict)
             and "semanticFingerprintSchemaVersion" not in metadata["incrementalBuild"]):
         baseline = recover_legacy_namespace_fingerprints(baseline, candidate, repository)
+    baseline = recover_published_sql_operations(release, baseline, candidate, repository)
     sources = dict(baseline.sources)
     for key, previous in tuple(sources.items()):
         if previous.artifact_adapter is None:

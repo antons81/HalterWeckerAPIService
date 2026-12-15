@@ -17,6 +17,46 @@ from tests.test_incremental_build_planner import evidence, source, window, with_
 
 
 class ArtifactReuseEvidenceTests(unittest.TestCase):
+    def test_legacy_sql_operations_require_sealed_witness_and_matching_receipt(self):
+        old = source(baseline=True, operations=[], sourceRole="external",
+                     expectsSqlTripOwnership=True, sqlOwnershipWitness=True)
+        baseline = Manifest.parse(evidence({"feed": old}), baseline=True)
+        baseline = replace(baseline, artifact_digests={"stop-data": {"sha256": "a" * 64, "size": 1}})
+        candidate = Manifest.parse(evidence({"feed": source("second", sourceRole="external")}), baseline=False)
+        checksum = old["sha256"]
+        self.write_generator_receipts({"feed": checksum})
+        (self.release / "gtfs-artifacts.json").write_text(json.dumps({
+            "sources": {"feed": {"sha256": checksum}},
+        }))
+        config = {"kind": "external", "sqlEnabled": True, "mode": "canonical",
+                  "identifierPrefix": "feed:", "stopPrefix": "feed:"}
+        with patch("scripts.incremental_unified_sqlite.source_registry", return_value={"feed": config}):
+            recovered = reuse.recover_published_sql_operations(self.release, baseline, candidate, self.release)
+            self.assertIn(Operation.SCOPED_UPDATE, recovered.sources["feed"].operations)
+            self.assertNotIn(Operation.REUSE, recovered.sources["feed"].operations)
+            current = candidate.sources["feed"]
+            changed = replace(candidate, sources={"feed": replace(
+                current, dependencies=current.dependencies | {"calendar": "1" * 64},
+            )})
+            scoped = reuse.recover_published_sql_operations(self.release, baseline, changed, self.release)
+            self.assertIn(Operation.CALENDAR_ONLY, scoped.sources["feed"].operations)
+            self.assertNotIn(Operation.REUSE, scoped.sources["feed"].operations)
+            changed_namespace = replace(candidate, sources={"feed": replace(
+                current, dependencies=current.dependencies | {"namespace": "2" * 64},
+            )})
+            blocked = reuse.recover_published_sql_operations(self.release, baseline, changed_namespace, self.release)
+            self.assertNotIn(Operation.SCOPED_UPDATE, blocked.sources["feed"].operations)
+            unsealed = replace(baseline, artifact_digests={})
+            blocked = reuse.recover_published_sql_operations(self.release, unsealed, candidate, self.release)
+            self.assertNotIn(Operation.SCOPED_UPDATE, blocked.sources["feed"].operations)
+            previous = baseline.sources["feed"]
+            grouped = replace(baseline, sources={"feed": replace(previous, merge_group="group")})
+            blocked = reuse.recover_published_sql_operations(self.release, grouped, candidate, self.release)
+            self.assertNotIn(Operation.SCOPED_UPDATE, blocked.sources["feed"].operations)
+            self.write_generator_receipts({"feed": "0" * 64})
+            blocked = reuse.recover_published_sql_operations(self.release, baseline, candidate, self.release)
+            self.assertNotIn(Operation.SCOPED_UPDATE, blocked.sources["feed"].operations)
+
     def test_database_seal_is_scoped_and_rejects_changes(self):
         database = self.release / "departures.sqlite"
         database.write_bytes(b"database")

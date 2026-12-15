@@ -123,3 +123,135 @@ All 115 online resolutions were recorded. Per-source verification ran to complet
 | wmata-rail | required | preserved-stale | no | possible | yes | SCOPED_UPDATE / FULL_REBUILD | operation-not-proven-by-bootstrap |
 
 The seven required sources with metadata gaps are CTA Chicago, Finland Salo, MTA Bus, NYCT Bus, Translink, TTC Subway and TTC Surface. Six of these also returned incomplete coverage in the linked-timetable validator; Translink requires full linked-timetable verification. Optional sources retain their existing skip policy. No production data was changed.
+
+## Phase 6 — offline planning after TTC checks, 2026-12-15
+
+This inventory is diagnostic and is not authorization to run the pipeline. It uses the published metadata and cache-head metadata, not fresh online verification or a new checksum of the production files. The requested window is 2026-12-15 through 2026-12-29. Cache equality is based on recorded SHA-256 and file size only. The planner is deliberately supplied with unverified current ownership and calendar evidence.
+
+Active release: `20261211T003504CET-335844`. Result: **FULL_REBUILD / NO-GO**. No pipeline or timer was started. Global blockers include changed importer and shared-input fingerprints. Current ownership was not revalidated in this offline diagnostic. The recovery path was exercised against copied receipt metadata only; actual release seals must still be verified by production preflight. Published operation recovery is conditional on verifying the real release seals, matching receipts, schema, namespace and ownership. It does not modify the published baseline.
+
+TTC: the official Surface archive ends on 2026-12-19. The newer official combined feed starts on 2026-12-20. Of the trip IDs used in these disjoint windows, 91 occur in both feeds and all 91 refer to different routes. A direct union cannot preserve the public trip-to-route relationship. The configured Subway feed also contains Surface routes. The local route partition and stable stop-code handling prevent this double import, but do not establish a safe temporal splice. Four explicit Not In Service trips without stop_times are omitted only when unreferenced. The real isolated import of the two older feeds passed integrity with 102,102 trips, 3,294,170 stop_times and zero duplicate trip/sequence keys, untimed trips or shared raw stop IDs. Public route IDs 1, 2 and 4 are reused for distinct shuttle bus and subway routes; the existing provider namespaces keep them separate.
+
+Evidence SHA-256: Surface `e084e87dafa81a9bc954dbc991480d209d637b623d1c13189e1d6c8975b94821`; published Subway cache `d198496b0e71bb1bb56be81cac854c76edd99651b33fccea050590b6d5cf4818`; newer combined TTC feed `70374b5a2312301729c6db97be5856d9012c9204e11918b83c25dd066e3db4bb`. The captured realtime feed matched 2,375 trip/route pairs in the older Surface feed and none in the newer combined feed. This is a point-in-time observation.
+
+The paired pytest run used Python 3.13, SQLite 3.50.4 and pytest 9.2.0. Baseline 74dce8d had 1,650 passed, 104 failed and 6 skipped. The working changes had 1,655 passed, 104 failed and 6 skipped. All 98 distinct failure-summary IDs and normalized error lines matched. The count of failures includes subtests.
+
+| Source | Cache metadata | Proposed | Permitted in offline diagnostic | Blockers |
+|---|---|---|---|---|
+| 511-bay-area | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-adelaide | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-nt-alice-springs | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-nt-darwin | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-tasmania | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-translink-bowen | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-translink-cairns | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-translink-fraser-coast | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-translink-innisfail | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-translink-seq | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-transperth | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-transport-canberra | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| australia-transport-nsw | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| cta-chicago | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| finland-digitraffic | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-foli | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-hameenlinna | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-harma | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-hsl | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-joensuu | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-kajaani | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-korsisaari | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-kotka | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-kouvola | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-kuopio | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-lahti | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-lappeenranta | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-linkki | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-mikkeli | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-oulu | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-pahkakankaanliikenne | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-pohjolanmatka | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-pori | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-raasepori | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-rauma | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-rovaniemi | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-salo | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-tampere | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-vaasa | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| finland-varely | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| germany | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| ireland | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| kaernten | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| king-county-metro | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| kyiv | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| kyiv-systems | not-established | REUSE | REUSE |  |
+| kyiv:supplemental-stop-catalog | not-established | REUSE | REUSE |  |
+| linz-ag | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| mbta-boston | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| mta-ny-mta-bus | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| mta-ny-nyct-bus | not-established | SCOPED_UPDATE | FULL_REBUILD | verified-archive-unavailable, required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| mta-ny-subway | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| netherlands | different | REUSE | REUSE |  |
+| norway | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| ooevv | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| poland-bialystok | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-bydgoszcz | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-czestochowa | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-elblag | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-elk | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-gdansk | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-gdynia | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-gorzow | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-gzm | same-as-published | FULL_REBUILD | FULL_REBUILD | required-calendar-coverage-unproven, namespace-changed |
+| poland-kalisz | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-kielce | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-kolobrzeg | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-konin | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-koszalin | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-krakow-a | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| poland-krakow-m | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| poland-krakow-t | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| poland-krosno | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-kutno | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-legnica | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-leszno | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-lodz | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-lublin | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-mielec | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-olsztyn | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-opole | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-oswiecim | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-pila | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-poznan | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-przemysl | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-radom | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-rybnik | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-rzeszow | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-sanok | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-siedlce | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-starachowice | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-suwalki | not-established | — | SKIPPED_UNAVAILABLE |  |
+| poland-swinoujscie | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-szczecin | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-tarnow | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-torun | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-walbrzych | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| poland-warsaw | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| poland-wkd | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| poland-wroclaw | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| rnv | same-as-published | REUSE | REUSE |  |
+| salzburg | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| steiermark | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| stm-montreal | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| sweden | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| swiss | different | REUSE | REUSE |  |
+| tirol | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| translink | different | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven |
+| ttc-subway | same-as-published | FULL_REBUILD | FULL_REBUILD | required-calendar-coverage-unproven, namespace-changed |
+| ttc-surface | same-as-published | FULL_REBUILD | FULL_REBUILD | required-calendar-coverage-unproven, namespace-changed |
+| vbb | different | REUSE | REUSE |  |
+| vor | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| vorarlberg | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| wmata-bus | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+| wmata-rail | same-as-published | SCOPED_UPDATE | FULL_REBUILD | required-calendar-coverage-unproven, operation-not-proven-by-bootstrap |
+
+A permitted per-source operation in this diagnostic does not override the global plan, merge-group closure, calendar checks or geometry gates. A preserved-stale cache is not a fresh upstream verification. Recheck the upstream inputs and resolve the TTC temporal identity conflict before any manual production run.
