@@ -93,6 +93,16 @@ COMPATIBLE_LEGACY_BUILDER_FINGERPRINTS = {
         }
     ),
 }
+# Reviewed migration from the December 13 builder. The output symbol closure is
+# unchanged; resolver and cache-state changes affect input selection only. Raw
+# input, configuration and all output hashes must still match. Bind both ends
+# so a later generator change cannot silently inherit this permission.
+REVIEWED_BUILDER_MIGRATIONS = {
+    "4817e92df006be3d63401054297ba3c72c35a215b76e2507f338cb7bebee1163": {
+        "7b6379416ac453ad0cf3ed67b4acf9c6ab57fd072793add1478011b3a7c4d494":
+            "a039b7d29e483b3c0d5fe313274ed83d2681a5382519865e6f0f8ddc65df9760",
+    },
+}
 BUILDER_INPUTS = (
     "scripts/external_gtfs.py",
     "scripts/external_staging.py",
@@ -712,6 +722,14 @@ def _defined_names(node: ast.AST) -> set[str]:
     return set()
 
 
+def _stable_ast_dump(node: ast.AST) -> str:
+    """Keep the Python 3.12 fingerprint representation on Python 3.13+ too."""
+    try:
+        return ast.dump(node, annotate_fields=True, include_attributes=False, show_empty=True)
+    except TypeError:
+        return ast.dump(node, annotate_fields=True, include_attributes=False)
+
+
 def _symbol_dependency_payload(
     path: Path,
     entrypoints: tuple[str, ...],
@@ -765,7 +783,7 @@ def _symbol_dependency_payload(
     return [
         {
             "name": name,
-            "ast": ast.dump(included[name], annotate_fields=True, include_attributes=False),
+            "ast": _stable_ast_dump(included[name]),
         }
         for name in sorted(included)
     ]
@@ -811,14 +829,14 @@ def _callsite_dependency_payload(
         parent = parent_by_node.get(node)
         while parent is not None and parent is not process:
             if isinstance(parent, ast.If):
-                controls.append(ast.dump(parent.test, annotate_fields=True, include_attributes=False))
+                controls.append(_stable_ast_dump(parent.test))
             elif isinstance(parent, (ast.For, ast.AsyncFor, ast.While)):
                 expression = parent.iter if isinstance(parent, (ast.For, ast.AsyncFor)) else parent.test
-                controls.append(ast.dump(expression, annotate_fields=True, include_attributes=False))
+                controls.append(_stable_ast_dump(expression))
             parent = parent_by_node.get(parent)
         calls.append({
             "builders": matched,
-            "call": ast.dump(node, annotate_fields=True, include_attributes=False),
+            "call": _stable_ast_dump(node),
             "controls": controls,
         })
     if not calls:
@@ -1051,9 +1069,9 @@ def cache_key(
                 _sha256_json(payload_for(provider_fingerprint, compatible_builder)),
                 compatible_builder,
             )
-            for compatible_builder in COMPATIBLE_LEGACY_BUILDER_FINGERPRINTS.get(
-                SEMANTIC_FINGERPRINT_SCHEMA,
-                (),
+            for compatible_builder in (
+                set(COMPATIBLE_LEGACY_BUILDER_FINGERPRINTS.get(SEMANTIC_FINGERPRINT_SCHEMA, ()))
+                | set(REVIEWED_BUILDER_MIGRATIONS.get(semantic_fingerprint, ()))
             )
             if compatible_builder != semantic_fingerprint
         ),
@@ -1276,6 +1294,14 @@ class ExternalBuildCache:
                 try:
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError, TypeError):
+                    continue
+                reviewed_code = REVIEWED_BUILDER_MIGRATIONS.get(
+                    key.builder_fingerprint, {}
+                ).get(compatible_builder)
+                if reviewed_code is not None and (
+                    not isinstance(manifest, dict)
+                    or manifest.get("codeFingerprint") != reviewed_code
+                ):
                     continue
                 valid, reason = _manifest_matches(
                     manifest,

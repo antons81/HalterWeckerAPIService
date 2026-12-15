@@ -1176,6 +1176,38 @@ class ExternalBuildCacheTests(unittest.TestCase):
             self.assertEqual(lookup.status, "HIT_COMPATIBLE")
             self.assertEqual(lookup.key.builder_fingerprint, compatible)
 
+    def test_reviewed_builder_migration_requires_matching_code_and_outputs(self) -> None:
+        from external_build_cache import REVIEWED_BUILDER_MIGRATIONS
+
+        current, migrations = next(iter(REVIEWED_BUILDER_MIGRATIONS.items()))
+        previous, previous_code = next(iter(migrations.items()))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "cta.zip"
+            _write_feed(feed)
+            source = self._source(feed)
+            with mock.patch("external_build_cache.builder_fingerprint", return_value=previous), mock.patch(
+                "external_build_cache.code_fingerprint", return_value=previous_code
+            ):
+                self._build_once(root, feed)
+            with mock.patch("external_build_cache.builder_fingerprint", return_value=current):
+                key = _semantic_cache_key(root, feed, source, provider_id="cta-chicago", city_id="chicago")
+            cache = ExternalBuildCache(
+                root / "gtfs-cache" / "external-build", provider_id="cta-chicago", city_id="chicago",
+                include_trip_index=bool(source.get("buildTripIndex", True)),
+            )
+            self.assertEqual(cache.probe(key).status, "HIT_COMPATIBLE")
+            directory = cache.root / dict((builder, value) for value, builder in key.compatibility_values)[previous]
+            manifest_path = directory / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["codeFingerprint"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(cache.probe(key).status, "MISS")
+            manifest["codeFingerprint"] = previous_code
+            manifest["cachedOutputs"][0]["sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(cache.probe(key).status, "MISS")
+
     def test_exact_probe_rejects_922847_fingerprint_and_hits_current_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
