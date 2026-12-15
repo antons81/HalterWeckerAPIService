@@ -8,11 +8,17 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.build_stop_packages import (
+    build_nl_departure_index,
+    build_nl_route_index,
+    build_nl_stop_packages,
     build_stop_packages,
     german_stop_package_generator_fingerprint,
     main as build_stop_packages_main,
 )
 from scripts.stop_package_cache import GermanStopPackageCache
+from scripts.regional_stop_package_cache import cached_regional_packages, regional_package_cache_key
+from scripts.cached_build_stop_packages import main as cached_build_main
+from scripts import build_stop_packages as builders
 
 
 class GermanStopPackageCacheTests(unittest.TestCase):
@@ -23,6 +29,98 @@ class GermanStopPackageCacheTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_regional_cache_reuses_complete_outputs_without_shared_inodes(self):
+        archive_path = self.root / "netherlands.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            for name, content in {
+                "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\ns1,Town Center,0,0\n",
+                "routes.txt": "route_id,route_short_name,route_type\nr1,1,3\n",
+                "trips.txt": "route_id,service_id,trip_id,trip_headsign\nr1,svc,t1,Town\n",
+                "stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nt1,10:00:00,10:00:00,s1,1\n",
+                "calendar_dates.txt": "service_id,date,exception_type\n",
+            }.items():
+                archive.writestr(name, content)
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            day = datetime.now(ZoneInfo("Europe/Amsterdam")).strftime("%Y%m%d")
+            archive.writestr("calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                f"svc,1,1,1,1,1,1,1,{day},{day}\n")
+        cities = [{"id": "town", "name": "Town", "latitude": 0.0, "longitude": 0.0,
+                   "radiusMeters": 1000, "transitRadar": {"adapter": "netherlands"}}]
+        calls = []
+
+        def run(output, configured_cities):
+            with zipfile.ZipFile(archive_path) as archive:
+                def build(target):
+                    calls.append(True)
+                    result = build_nl_stop_packages(archive, configured_cities, target)
+                    build_nl_route_index(archive, configured_cities, target)
+                    build_nl_departure_index(archive, configured_cities, target)
+                    return result
+                return cached_regional_packages(
+                    "netherlands", [("netherlands", archive)], configured_cities, {},
+                    output, self.root / "cache", build, include_departures=True)
+
+        cold, warm = self.root / "cold", self.root / "warm"
+        self.assertEqual(run(cold, cities), run(warm, cities))
+        self.assertEqual(len(calls), 1)
+        for directory in ("stops", "routes", "departures"):
+            first, second = cold / directory / "town.json", warm / directory / "town.json"
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            self.assertFalse(first.samefile(second))
+        (warm / "routes" / "town.json").write_text("changed")
+        third = self.root / "third"
+        run(third, cities)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((cold / "routes" / "town.json").read_bytes(),
+                         (third / "routes" / "town.json").read_bytes())
+        run(self.root / "different", [{**cities[0], "radiusMeters": 1200}])
+        self.assertEqual(len(calls), 2)
+
+    def test_cached_entrypoint_runs_dutch_stages_once(self):
+        archive_path = self.root / "feed.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\ns1,Town,0,0\n")
+        cities = [{"id": "town", "name": "Town", "latitude": 0.0, "longitude": 0.0,
+                   "radiusMeters": 1000, "transitRadar": {"adapter": "netherlands"}}]
+        stages = []
+
+        def standard_entrypoint(_argv):
+            output = self.root / f"output-{len(stages)}"
+            with zipfile.ZipFile(archive_path) as archive:
+                result = builders.build_nl_stop_packages(archive, cities, output)
+                builders.build_nl_route_index(archive, cities, output)
+                builders.build_nl_departure_index(archive, cities, output)
+                return result
+
+        original_stops = builders.build_nl_stop_packages
+        def build_stops(*args):
+            stages.append("stops")
+            return original_stops(*args)
+
+        arguments = ["--gtfs-url", str(archive_path), "--gtfs-cache-root", str(self.root / "cache" / "gtfs")]
+        with mock.patch.object(builders, "main", side_effect=standard_entrypoint), \
+                mock.patch.object(builders, "build_nl_stop_packages", side_effect=build_stops), \
+                mock.patch.object(builders, "build_nl_route_index", side_effect=lambda *_: stages.append("routes")), \
+                mock.patch.object(builders, "build_nl_departure_index", side_effect=lambda *_: stages.append("departures")):
+            cached_build_main(arguments)
+            cached_build_main(arguments)
+        self.assertEqual(stages, ["stops", "routes", "departures"])
+
+    def test_stop_only_keys_ignore_schedule_but_detect_stop_changes(self):
+        def key(name, stops, schedule):
+            path = self.root / name
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("stops.txt", stops)
+                archive.writestr("trips.txt", schedule)
+            with zipfile.ZipFile(path) as archive:
+                return regional_package_cache_key("swiss", [("swiss", archive)], [], {})
+
+        original = key("original.zip", "stop_id,stop_name\ns1,One\n", "old schedule")
+        self.assertEqual(original, key("schedule.zip", "stop_id,stop_name\ns1,One\n", "new schedule"))
+        self.assertNotEqual(original, key("stops.zip", "stop_id,stop_name\ns1,Two\n", "old schedule"))
 
     def test_key_ignores_row_order_and_depends_on_generator_and_inputs(self):
         stops = [{"id": "b", "name": "B"}, {"id": "a", "name": "A"}]

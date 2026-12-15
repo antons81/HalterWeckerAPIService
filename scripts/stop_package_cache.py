@@ -40,8 +40,13 @@ def _canonical_digest(stops, cities, municipalities, generator_fingerprint: str)
 
 
 class GermanStopPackageCache:
-    def __init__(self, root: Path, generator_fingerprint: str) -> None:
+    def __init__(self, root: Path, generator_fingerprint: str, *, artifact_directories=("stops",),
+                 copy_on_restore=False) -> None:
         self.root = root / "stop-packages"
+        self.copy_on_restore = copy_on_restore
+        self.artifact_directories = frozenset(artifact_directories)
+        if "stops" not in self.artifact_directories or not self.artifact_directories <= {"stops", "routes", "departures"}:
+            raise ValueError("invalid package cache directories")
         if len(generator_fingerprint) != 64:
             raise ValueError("stop package generator fingerprint must be a SHA-256 digest")
         int(generator_fingerprint, 16)
@@ -119,16 +124,26 @@ class GermanStopPackageCache:
             for relative, expected in files.items():
                 source = entry / relative
                 target = output / relative
-                if Path(relative).is_absolute() or ".." in Path(relative).parts or not relative.startswith("stops/"):
+                parts = Path(relative).parts
+                if (len(parts) != 2 or parts[0] not in self.artifact_directories
+                        or Path(relative).is_absolute() or ".." in parts or not relative.endswith(".json")):
                     raise ValueError("unsafe stop package path")
+                if target.parent.is_symlink():
+                    raise ValueError("unsafe package output directory")
+                target.parent.mkdir(parents=True, exist_ok=True)
                 if source.is_symlink() or not source.is_file() or self._digest(source) != expected:
                     raise ValueError("cached package checksum mismatch")
                 if target.exists() or target.is_symlink():
                     raise ValueError("stop package target already exists")
-                if source.stat().st_dev != target.parent.stat().st_dev:
-                    raise OSError("stop package cache is on another filesystem")
-                os.link(source, target)
-                linked.append(target)
+                if self.copy_on_restore:
+                    with source.open("rb") as src, target.open("xb") as dst:
+                        linked.append(target)
+                        shutil.copyfileobj(src, dst)
+                else:
+                    if source.stat().st_dev != target.parent.stat().st_dev:
+                        raise OSError("stop package cache is on another filesystem")
+                    os.link(source, target)
+                    linked.append(target)
             return (manifest, skipped, package_stops), "hit"
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             for target in locals().get("linked", []):
@@ -145,8 +160,14 @@ class GermanStopPackageCache:
         package_directory = output / "stops"
         if package_directory.is_symlink() or not package_directory.is_dir():
             return "unsafe-package-directory"
-        sources = sorted(package_directory.glob("*.json"))
-        if not sources:
+        sources = []
+        for directory in sorted(self.artifact_directories):
+            folder = output / directory
+            if folder.is_symlink():
+                return "unsafe-package-directory"
+            if folder.is_dir():
+                sources.extend(sorted(folder.glob("*.json")))
+        if not sources or not any(source.parent == package_directory for source in sources):
             return "empty-package-set"
         if any(source.is_symlink() or not source.is_file() for source in sources):
             return "unsafe-package-file"

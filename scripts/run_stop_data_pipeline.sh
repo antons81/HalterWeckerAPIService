@@ -2172,7 +2172,7 @@ run_build_stop_packages() {
   local nl_url="${1-}"
   local -a cmd
   cmd=(
-    python3 "$REPO/scripts/build_stop_packages.py"
+    python3 "$REPO/scripts/cached_build_stop_packages.py"
     --gtfs-url "$GTFS_URL"
     --swiss-gtfs-url "$SWISS_GTFS_URL"
     --austrian-sources "$REPO/config/austrian-sources.json"

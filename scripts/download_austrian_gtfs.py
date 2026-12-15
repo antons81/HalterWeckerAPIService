@@ -298,7 +298,9 @@ def _resolve_mvo_component(
             result = cache.resolve(
                 f"{source['id']}-{metadata['year']}", url,
                 headers={"Authorization": f"Bearer {active_token}", "Accept": "application/zip"},
+                # Let the caller refresh an expired token before considering stale data.
                 source_version=metadata, allow_stale=True,
+                defer_stale_http_statuses=(401,) if token_state is not None and attempt == 0 else (),
                 force_download=force_download,
                 seed_path=seed_path,
                 seed_state=seed_state,

@@ -1146,6 +1146,61 @@ class AustrianRolloverTests(unittest.TestCase):
         self.assertEqual(requested_years, [2025, 2026, 2027])
         self.assertTrue(cache.state("fixture-2025")["validated"])
 
+    def test_expired_token_refreshes_before_preserving_a_cached_component(self):
+        old = self.archive("cached-auth", "20261101", "20261212")
+        new = self.archive("fresh-auth", "20261213", "20271231")
+        cache = GTFSArtifactCache(self.root / "cached-auth-refresh")
+        metadata = {"year": 2026, "datasetId": 55}
+        cache.resolve("fixture-2026", str(old), source_version=metadata)
+        requests = []
+        environment = {"MVO_TOKEN_URL": "https://auth.example.test/token"}
+
+        def response(request, **_kwargs):
+            authorization = request.get_header("Authorization")
+            requests.append(authorization)
+            if authorization == "Bearer expired-token":
+                raise urllib.error.HTTPError(request.full_url, 401, "expired", {}, io.BytesIO())
+            result = io.BytesIO(new.read_bytes())
+            result.status = 200
+            result.headers = {}
+            return result
+
+        tokens = {"value": "expired-token"}
+        with mock.patch.object(urllib.request, "urlopen", side_effect=response), \
+                mock.patch.object(downloader, "token", return_value="fresh-token") as refresh, \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = downloader._resolve_mvo_component(
+                {"id": "fixture", "datasetId": 55}, metadata, "https://example.test/file",
+                environment, cache, token_value="expired-token", token_state=tokens,
+                archive_version="fixture.zip", force_download=True,
+            )
+
+        self.assertEqual(requests, ["Bearer expired-token", "Bearer fresh-token"])
+        refresh.assert_called_once_with(environment)
+        self.assertEqual(result.status, "updated")
+        self.assertEqual(result.path.read_bytes(), new.read_bytes())
+        self.assertEqual(tokens["value"], "fresh-token")
+
+    def test_mvo_outage_preserves_verified_cache_after_auth_retry(self):
+        old = self.archive("cached-outage", "20261213", "20271231")
+        for status, expected_refreshes in ((503, 0), (401, 1)):
+            with self.subTest(status=status):
+                cache = GTFSArtifactCache(self.root / f"outage-{status}")
+                metadata = {"year": 2026, "datasetId": 55}
+                cache.resolve("fixture-2026", str(old), source_version=metadata)
+                error = urllib.error.HTTPError("https://example.test/file", status, "unavailable", {}, io.BytesIO())
+                with mock.patch.object(urllib.request, "urlopen", side_effect=error), \
+                        mock.patch.object(downloader, "token", return_value="fresh") as refresh, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    result = downloader._resolve_mvo_component(
+                        {"id": "fixture", "datasetId": 55}, metadata, "https://example.test/file",
+                        {}, cache, token_value="old", token_state={"value": "old"},
+                        archive_version="fixture.zip", force_download=True,
+                    )
+                self.assertEqual(result.status, "preserved-stale")
+                self.assertEqual(result.path.read_bytes(), old.read_bytes())
+                self.assertEqual(refresh.call_count, expected_refreshes)
+
     def test_expired_token_refreshes_only_the_failed_annual_component_and_logs_safely(self):
         old = self.archive("2026-auth", "20261101", "20261212")
         new = self.archive("2027-auth", "20261213", "20271231")

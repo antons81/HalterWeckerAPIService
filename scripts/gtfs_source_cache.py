@@ -737,6 +737,7 @@ class GTFSArtifactCache:
         headers: Mapping[str, str] | None = None,
         source_version: Mapping[str, object] | None = None,
         allow_stale: bool = False,
+        defer_stale_http_statuses: tuple[int, ...] = (),
         seed_path: Path | None = None,
         seed_state: Mapping[str, object] | None = None,
         state_url: str | None = None,
@@ -796,7 +797,11 @@ class GTFSArtifactCache:
                     source_id, candidate_sha=digest,
                     cache_sha=(state or {}).get("sha256") if (state or {}).get("validated") is True else None,
                     reason=reason,
-                    fallback="preserved-stale" if valid_cache and allow_stale else "unavailable",
+                    fallback="preserved-stale" if (
+                        valid_cache and allow_stale
+                        and not (isinstance(error, urllib.error.HTTPError)
+                                 and error.code in defer_stale_http_statuses)
+                    ) else "unavailable",
                     coverage=cache_coverage,
                 )
 
@@ -1031,7 +1036,11 @@ class GTFSArtifactCache:
                             f"failed: {_error_summary(error)}"
                         )
                         time.sleep(min(0.5 * attempt, 2.0))
-                if valid_cache and allow_stale:
+                defer_stale = (
+                    isinstance(last_error, urllib.error.HTTPError)
+                    and last_error.code in defer_stale_http_statuses
+                )
+                if valid_cache and allow_stale and not defer_stale:
                     reason = _error_summary(last_error) if last_error else "download failure"
                     return self._checked_result(source_id, artifact, "preserved-stale", reason, state)
                 if last_error is not None:
