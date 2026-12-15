@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -30,6 +32,18 @@ from scripts.artifact_only_operations import (
     validate_rnv_dependency_evidence,
 )
 
+_database_seals: ContextVar[dict | None] = ContextVar("database_seals", default=None)
+
+
+@contextmanager
+def reuse_database_seals():
+    """Reuse a verified database digest only within one preflight."""
+    token = _database_seals.set({})
+    try:
+        yield
+    finally:
+        _database_seals.reset(token)
+
 
 def file_record(path: Path) -> dict:
     if path.is_symlink() or not path.is_file():
@@ -43,6 +57,18 @@ def verify_output_seals(
 ) -> None:
     digests = metadata["incrementalBuild"].get("artifactDigests", {})
     database = release / "departures.sqlite"
+    seals = _database_seals.get()
+    if database_seal is None and seals is not None:
+        from scripts.transaction_file_seal import TransactionFileSeal
+        from scripts.pipeline_observability import ProgressReporter
+
+        key = database.absolute()
+        database_seal = seals.get(key)
+        if database_seal is None:
+            database_seal = TransactionFileSeal.capture(database, ProgressReporter(
+                "verify-published-database", release_id=release.name, artifact=database.name,
+            ))
+            seals[key] = database_seal
     record = database_seal.record(database) if database_seal is not None else file_record(database)
     if record != digests.get("departures.sqlite"):
         raise ValueError("published departures.sqlite checksum or size mismatch")

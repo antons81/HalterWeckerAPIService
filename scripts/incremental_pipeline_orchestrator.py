@@ -467,7 +467,10 @@ def run(args) -> dict:
     if lock_path.exists() or lock_path.is_symlink():
         with reader_lease(root):
             pass
-    return _run_with_stable_baseline(args)
+    from scripts.artifact_reuse_evidence import reuse_database_seals
+
+    with reuse_database_seals():
+        return _run_with_stable_baseline(args)
 
 
 def _native_calendar_only_safe(plan: dict, inspected: dict) -> tuple[bool, str]:

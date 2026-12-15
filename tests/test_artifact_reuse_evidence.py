@@ -12,10 +12,39 @@ from scripts import artifact_reuse_evidence as reuse
 from scripts.incremental_build_planner import Manifest, Operation, build_plan
 from scripts.artifact_only_operations import output_inventory
 from scripts.bootstrap_incremental_baseline import digest, source_dependencies
+from scripts.transaction_file_seal import TransactionFileSeal
 from tests.test_incremental_build_planner import evidence, source, window, with_semantics
 
 
 class ArtifactReuseEvidenceTests(unittest.TestCase):
+    def test_database_seal_is_scoped_and_rejects_changes(self):
+        database = self.release / "departures.sqlite"
+        database.write_bytes(b"database")
+        metadata_record = {"sha256": "metadata", "size": 1}
+        metadata = {"incrementalBuild": {"artifactDigests": {
+            "departures.sqlite": {
+                "sha256": hashlib.sha256(b"database").hexdigest(), "size": 8,
+            },
+        }}}
+        state = {"completedStage": "commit", "candidateIntegrity": {
+            "files": {"release-metadata.json": metadata_record},
+        }}
+        with patch.object(reuse, "read_state", return_value=state), \
+                patch.object(reuse, "file_record", return_value=metadata_record), \
+                patch.object(reuse, "verify_candidate_stop_data"), \
+                patch.object(TransactionFileSeal, "capture", wraps=TransactionFileSeal.capture) as capture:
+            with reuse.reuse_database_seals():
+                reuse.verify_output_seals(self.release, metadata)
+                reuse.verify_output_seals(self.release, metadata)
+                self.assertEqual(capture.call_count, 1)
+                database.write_bytes(b"modified")
+                with self.assertRaises(ValueError):
+                    reuse.verify_output_seals(self.release, metadata)
+            database.write_bytes(b"database")
+            with reuse.reuse_database_seals():
+                reuse.verify_output_seals(self.release, metadata)
+            self.assertEqual(capture.call_count, 2)
+
     def test_legacy_namespace_requires_matching_configuration_and_ownership(self):
         config = {
             "kind": "external", "identifierPrefix": "feed:", "stopPrefix": "feed:",
