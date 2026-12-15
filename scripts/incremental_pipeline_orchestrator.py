@@ -828,7 +828,7 @@ def parse_args(argv=None):
     parser.add_argument("--seed-cache", type=Path, required=True)
     parser.add_argument("--seed-kyiv-cache", type=Path, required=True)
     parser.add_argument("--mvo-env", type=Path, required=True)
-    parser.add_argument("--window-days", type=int, default=21)
+    parser.add_argument("--window-days", type=int, default=15)
     parser.add_argument("--provider-ids", required=True)
     parser.add_argument("--runtime-provider-ids", required=True)
     parser.add_argument("--normalized-cache-root", type=Path, required=True)
