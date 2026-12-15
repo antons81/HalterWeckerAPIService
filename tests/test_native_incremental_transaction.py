@@ -282,6 +282,24 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             '{"version":"old"}\n',
         )
 
+    def test_readers_are_blocked_after_interrupted_reseal(self):
+        def interrupt(stage):
+            if stage == "sqlite-committed":
+                raise RuntimeError("interrupted")
+
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.apply_active(fault_hook=interrupt)
+        directory = next((self.root / native.TRANSACTION_ROOT).iterdir())
+        journal = native._read_journal(directory)
+        journal["state"] = "RESEALING"
+        native._write_journal(directory, journal)
+        with self.assertRaisesRegex(native.NativeTransactionError, "requires recovery"):
+            with native.reader_lease(self.root):
+                pass
+        self.assertEqual(native.recover_transaction(self.root, directory), "ROLLED_BACK")
+        with native.reader_lease(self.root):
+            pass
+
     def test_active_transaction_recovery_rolls_back_before_metadata_reseal(self):
         def fail_after_database_commit(stage):
             if stage == "sqlite-committed":

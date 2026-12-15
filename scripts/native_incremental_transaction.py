@@ -286,6 +286,7 @@ def reader_lease(data_root: Path | str) -> Iterator[None]:
                 journal = _read_journal(directory)
                 if journal.get("state") in {
                     "PUBLISHING",
+                    "RESEALING",
                     "ROLLING_BACK",
                     "RECOVERY_REQUIRED",
                 }:
