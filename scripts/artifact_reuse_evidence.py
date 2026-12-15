@@ -231,6 +231,19 @@ def recover_legacy_namespace_fingerprints(baseline, candidate, repository: Path)
             # configuration. Verify that complete legacy configuration.
             legacy_config = dict(config)
             legacy_config.pop("preserveNativeIDs", None)
+            if key == "kyiv" and native is False:
+                # The published registry predates the artifact adapter labels.
+                # Keep the actual supplemental source settings in the digest.
+                old_source = dict(config.get("source", {}))
+                catalog = old_source.get("supplementalStopCatalog")
+                if isinstance(catalog, dict):
+                    old_source["supplementalStopCatalog"] = {
+                        name: value for name, value in catalog.items()
+                        if name not in {"sourceID", "artifactAdapter", "artifactGroup", "inputFile"}
+                    }
+                for name in ("artifactAdapter", "artifactGroup"):
+                    old_source.pop(name, None)
+                legacy_config["source"] = old_source
             legacy = source_dependencies(
                 legacy_config, repository, {}, {}, baseline.database_schema, source_id=key,
             )
