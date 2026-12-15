@@ -987,11 +987,12 @@ class GTFSArtifactCache:
                                 _copy_http_body(response, output, response_headers)
                             output.flush()
                             os.fsync(output.fileno())
-                        digest, size = validate_gtfs_archive(candidate, validator=check_input)
-                        if minimum_size is not None and size < max(1024, minimum_size // 2):
+                        if minimum_size is not None and candidate.stat().st_size < max(1024, minimum_size // 2):
                             raise ValueError(f"GTFS artifact is smaller than expected for {source_id}")
                         if admit_download is not None and not admit_download(candidate):
                             raise OutsideRequestedWindow(source_id)
+                        # Rejected windows are never published; validate admitted archives fully.
+                        digest, size = validate_gtfs_archive(candidate, validator=check_input)
                         if valid_cache and digest == state.get("sha256") and size == int(state.get("size", -1)):
                             state = self._mark_source_checked(
                                 state_path,

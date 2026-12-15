@@ -16,7 +16,7 @@ from unittest.mock import patch
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from gtfs_source_cache import GTFSArtifactCache, default_cache_root
+from gtfs_source_cache import GTFSArtifactCache, OutsideRequestedWindow, default_cache_root
 from gtfs_source_cache import ArtifactResult
 import normalized_provider_artifact
 from external_gtfs import validate_kyiv_gtfs_archive
@@ -137,6 +137,22 @@ class GTFSCacheRootTests(unittest.TestCase):
 
 
 class GTFSArtifactCacheTests(unittest.TestCase):
+    def test_outside_window_skips_full_validation_without_publishing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.zip"
+            write_gtfs(source)
+            cache = GTFSArtifactCache(root / "cache")
+            with patch("gtfs_source_cache.urllib.request.urlopen",
+                       return_value=FakeResponse(source.read_bytes())), \
+                    patch("gtfs_source_cache.validate_gtfs_archive") as validate:
+                with self.assertRaises(OutsideRequestedWindow):
+                    cache.resolve("fixture", "https://example.test/feed.zip",
+                                  admit_download=lambda _path: False)
+            validate.assert_not_called()
+            self.assertFalse((root / "cache/fixture/current.zip").exists())
+            self.assertEqual(list((root / "cache/fixture").glob(".download-*")), [])
+
     def test_http_response_observer_reports_download_status_and_redacted_headers(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
