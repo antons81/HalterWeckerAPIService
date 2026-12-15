@@ -843,6 +843,8 @@ def source_decision(
 
     if not has_sql_ownership:
         proposed, permitted, reason = Operation.REUSE, Operation.REUSE, "artifact-source-has-no-unified-sqlite-rows"
+        # Artifact-only sources have their own dependency and output checks.
+        result["fullRebuildReasons"].clear()
     else:
         permitted = proposed
     capability = False

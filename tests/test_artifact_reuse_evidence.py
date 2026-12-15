@@ -35,6 +35,7 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         with patch("scripts.verified_upstream_manifest.configured_inputs", return_value={"feed": config}):
             recovered = reuse.recover_legacy_namespace_fingerprints(baseline, candidate, self.release)
             self.assertEqual(recovered.sources["feed"].dependencies["namespace"], new_deps["namespace"])
+            self.assertEqual(recovered.sources["feed"].dependencies["config"], new_deps["config"])
             for bad in (
                 replace(previous, namespace={"identifierPrefix": "other:", "stopPrefix": "feed:"}),
                 replace(previous, dependencies=old_deps | {"config": "0" * 64}),

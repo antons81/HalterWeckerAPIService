@@ -19,6 +19,7 @@ from scripts.incremental_build_planner import (
     apply_geometry_evidence,
     build_plan,
     disk_plan,
+    source_decision,
     _verify_scoped_provenance,
 )
 from scripts.artifact_provenance import canonical_content_provenance
@@ -110,6 +111,16 @@ def evidence(sources, **options):
 
 
 class IncrementalBuildPlannerTests(unittest.TestCase):
+    def test_artifact_only_namespace_change_does_not_require_sqlite_rebuild(self):
+        previous = source(baseline=True, expectsSqlTripOwnership=False)
+        current = source(expectsSqlTripOwnership=False)
+        current["dependencies"]["namespace"] = sha("new namespace")
+        old = Manifest.parse(evidence({"artifact": previous}), baseline=True).sources["artifact"]
+        new = Manifest.parse(evidence({"artifact": current}), baseline=False).sources["artifact"]
+        decision = source_decision(new, old, already_present=True)
+        self.assertEqual(decision["work"], Operation.REUSE)
+        self.assertEqual(decision["fullRebuildReasons"], [])
+
     def test_scoped_provenance_requires_sealed_freshness_and_original_output(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

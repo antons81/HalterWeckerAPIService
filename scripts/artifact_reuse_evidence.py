@@ -199,6 +199,7 @@ def recover_legacy_namespace_fingerprints(baseline, candidate, repository: Path)
                 or namespace.get("stopPrefix") != stop_prefix
                 or previous.dependencies.get("ownership") != current.dependencies.get("ownership")):
             continue
+        migrated_dependencies = {"namespace": new_digest}
         if config.get("kind") == "external":
             # The old registry omitted the top-level flag but retained the source
             # configuration. Verify that complete legacy configuration.
@@ -207,12 +208,17 @@ def recover_legacy_namespace_fingerprints(baseline, candidate, repository: Path)
             legacy = source_dependencies(
                 legacy_config, repository, {}, {}, baseline.database_schema, source_id=key,
             )
-            if previous.dependencies.get("config") != legacy["config"]:
+            modern = source_dependencies(
+                config, repository, {}, {}, baseline.database_schema, source_id=key,
+            )
+            if (previous.dependencies.get("config") != legacy["config"]
+                    or current.dependencies.get("config") != modern["config"]):
                 continue
+            migrated_dependencies["config"] = modern["config"]
         elif native is not None:
             continue
         sources[key] = replace(
-            previous, dependencies=previous.dependencies | {"namespace": new_digest},
+            previous, dependencies=previous.dependencies | migrated_dependencies,
         )
     return replace(baseline, sources=sources)
 
