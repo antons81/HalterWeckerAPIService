@@ -1576,6 +1576,8 @@ def _verify_active_commit(release: Path, journal: dict[str, object]) -> None:
         read_state,
     )
     from scripts.validate_release_consistency import validate_release
+    from scripts.transaction_file_seal import TransactionFileSeal
+    from scripts.pipeline_observability import OperationMonitor, ProgressReporter
 
     evidence = journal.get("sealEvidence")
     if journal.get("resealRequired") is not True or journal.get("sealVerified") is not True:
@@ -1600,10 +1602,15 @@ def _verify_active_commit(release: Path, journal: dict[str, object]) -> None:
             raise NativeTransactionError("active transaction seal evidence changed")
     state = read_state(release, release.name)
     stage = str(state["completedStage"])
-    _verify_candidate_integrity(release, stage, state)
+    database = release / "departures.sqlite"
+    with OperationMonitor("native-final-database-seal", release_id=release.name):
+        database_seal = TransactionFileSeal.capture(database, ProgressReporter(
+            "native-final-database-seal", release_id=release.name, artifact=database.name,
+        ))
+    _verify_candidate_integrity(release, stage, state, database_seal=database_seal)
     metadata = json.loads((release / "release-metadata.json").read_text(encoding="utf-8"))
     validate_release(release)
-    verify_output_seals(release, metadata)
+    verify_output_seals(release, metadata, database_seal=database_seal)
 
 
 def recover_transaction(data_root: Path | str, transaction_dir: Path | str) -> str:

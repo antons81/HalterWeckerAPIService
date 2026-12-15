@@ -204,7 +204,14 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         journal = self.apply_active(reseal_evidence={"legacyCommittedRelease": True})
         self.assertEqual(self.active_row_value(), "new")
         self.assertFalse((self.active / "release.json").exists())
-        native._verify_active_commit(self.active, native._read_journal(journal))
+        from scripts import artifact_reuse_evidence
+        from scripts.transaction_file_seal import TransactionFileSeal
+
+        with mock.patch.object(TransactionFileSeal, "capture", wraps=TransactionFileSeal.capture) as capture, \
+             mock.patch.object(artifact_reuse_evidence, "file_record", wraps=artifact_reuse_evidence.file_record) as records:
+            native._verify_active_commit(self.active, native._read_journal(journal))
+        capture.assert_called_once_with(self.active_database, mock.ANY)
+        self.assertNotIn(self.active_database, [call.args[0] for call in records.call_args_list])
         native.rollback_candidate_update(self.root, journal)
         self.assertEqual(self.active_row_value(), "old")
         self.assertFalse((self.active / "release.json").exists())
