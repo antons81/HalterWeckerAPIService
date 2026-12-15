@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 from pathlib import Path
@@ -23,9 +24,15 @@ try:
     fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
 finally:
     os.close(fd)
+required_states = {"PUBLISHING", "RESEALING", "ROLLING_BACK", "RECOVERY_REQUIRED"}
 if kind == "static":
+    from native_incremental_transaction import BLOCKING_READER_STATES
+    assert required_states <= BLOCKING_READER_STATES
     path, required = "/app/static_departures_api.py", {"do_GET": "_database_reader_lease", "do_POST": "_database_reader_lease", "_database_reader_lease": "reader_lease"}
 else:
+    sys.path.insert(0, "/app/services")
+    from routerecall_reader_lock import BLOCKING_STATES
+    assert required_states <= BLOCKING_STATES
     assert os.environ.get("ROUTERECALL_PROVIDER_RUNTIME", "0") == "0"
     path, required = "/app/services/routerecall_api.py", {"do_GET": "_native_reader", "_native_reader": "reader_lease"}
 tree = ast.parse(open(path, encoding="utf-8").read())
@@ -99,3 +106,17 @@ def verify_native_readers(root: Path) -> None:
         raise ReaderCoordinationError("geometry updater coordination is unverified") from error
     if "with reader_lease(" not in source or "with pipeline_operation_lease(" not in source:
         raise ReaderCoordinationError("geometry updater lacks the shared lease")
+    try:
+        tree = ast.parse(updater.parent.parent.joinpath("services/routerecall_reader_lock.py").read_text())
+        states = next(
+            ast.literal_eval(node.value.args[0])
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "BLOCKING_STATES"
+                    for target in node.targets)
+            and isinstance(node.value, ast.Call) and node.value.args
+        )
+        if not {"PUBLISHING", "RESEALING", "ROLLING_BACK", "RECOVERY_REQUIRED"} <= states:
+            raise ValueError("incomplete reader states")
+    except (OSError, ValueError, SyntaxError, StopIteration, TypeError) as error:
+        raise ReaderCoordinationError("geometry updater recovery gate is unverified") from error

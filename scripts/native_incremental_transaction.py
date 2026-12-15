@@ -29,6 +29,7 @@ LOCK_NAME = ".native-incremental-update.lock"
 HEAD_KEY = "nativeIncrementalHead"
 MARKER_PREFIX = "nativeIncrementalOperation:"
 JOURNAL_VERSION = 1
+BLOCKING_READER_STATES = frozenset({"PUBLISHING", "RESEALING", "ROLLING_BACK", "RECOVERY_REQUIRED"})
 
 
 class NativeTransactionError(RuntimeError):
@@ -284,12 +285,7 @@ def reader_lease(data_root: Path | str) -> Iterator[None]:
                         "pending native transaction requires recovery"
                     )
                 journal = _read_journal(directory)
-                if journal.get("state") in {
-                    "PUBLISHING",
-                    "RESEALING",
-                    "ROLLING_BACK",
-                    "RECOVERY_REQUIRED",
-                }:
+                if journal.get("state") in BLOCKING_READER_STATES:
                     raise NativeTransactionError(
                         "pending native transaction requires recovery"
                     )
