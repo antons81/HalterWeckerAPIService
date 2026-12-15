@@ -364,6 +364,28 @@ class VerifiedUpstreamTests(unittest.TestCase):
                 self.assertEqual(failures[0].kwargs["details"]["coverageStatus"], status)
                 self.assertNotIn("hidden", repr(failures))
 
+    def test_calendar_metadata_precheck_only_rejects_proven_required_gaps(self):
+        configs = {
+            key: {"kind": "external", "source": {"classification": classification}}
+            for key, classification in (("gap", "required"), ("extended", "required"),
+                                        ("optional", "optional"), ("invalid", "required"))
+        }
+        records = {}
+        for key in ("gap", "extended", "optional"):
+            path = self.root / f"{key}.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(
+                    "calendar.txt",
+                    "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                    "S,1,1,1,1,1,1,1,20261201,20261203\n",
+                )
+                if key == "extended":
+                    archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nS,20261204,1\n")
+            records[key] = {"path": str(path)}
+        records["invalid"] = {"path": str(self.root / "missing.zip")}
+        self.assertEqual(builder.required_calendar_metadata_gaps(records, configs, self.root, self.window),
+                         {"gap": ["2026-12-04"]})
+
     def test_expired_optional_pila_and_suwalki_become_skipped_without_full_rebuild(self):
         inputs = self.root / "inputs"
         inputs.mkdir()

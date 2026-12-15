@@ -37,7 +37,9 @@ from scripts.disk_budget import free_bytes, operation_context, run_guarded, supe
 from scripts.external_gtfs import (
     load_external_cities, matching_external_cities, validate_kyiv_supplemental_catalog,
 )
-from scripts.gtfs_early_validation import CalendarCoverageUnproven, validate_timetable
+from scripts.gtfs_early_validation import (
+    CalendarCoverageUnproven, feed_info_window, service_date_masks, validate_timetable,
+)
 from scripts.gtfs_source_cache import validate_gtfs_archive
 from scripts.pipeline_observability import OperationMonitor, emit_event
 from scripts.incremental_build_planner import Manifest, Window, load_baseline, read_object
@@ -698,6 +700,47 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
     }
 
 
+def required_calendar_metadata_gaps(records: dict, configs: dict, root: Path, window: Window) -> dict:
+    """Find impossible coverage before scanning large timetable tables.
+
+    A missing gap is not proof of coverage. Complex or oversized calendars are
+    left to the full validator.
+    """
+    days = [window.start + timedelta(days=i) for i in range((window.end - window.start).days + 1)]
+    gaps = {}
+    for key, entry in sorted(records.items()):
+        config = configs[key]
+        options = config.get("source", {})
+        adapter = adapter_for_source(key, config)
+        if (config.get("kind") != "external" or options.get("classification") == "optional"
+                or adapter and adapter.calendar_mode in {"STATIC_CATALOG", "RECURRING_SCHEDULE"}
+                or entry.get("componentSources") or entry.get("status") == "skipped-unavailable"):
+            continue
+        try:
+            path = Path(entry["path"])
+            if not path.is_absolute():
+                path = root / path
+            with zipfile.ZipFile(path) as archive:
+                if any(archive.getinfo(name).file_size > 8 * 1024**2
+                       for name in ("calendar.txt", "calendar_dates.txt", "feed_info.txt")
+                       if name in archive.namelist()):
+                    continue
+                periods, service_ids = {}, set()
+                service_date_masks(archive, days, periods=periods, calendar_service_ids=service_ids)
+                feed_window = feed_info_window(archive)
+                mask = 0
+                for period in periods.values():
+                    mask |= period
+                missing = [day.isoformat() for i, day in enumerate(days) if not mask & (1 << i)
+                           and not (service_ids and feed_window and feed_window[0] <= day <= feed_window[1])]
+                if missing:
+                    gaps[key] = missing
+        except (KeyError, OSError, ValueError, zipfile.BadZipFile):
+            # The full validator handles malformed or unavailable inputs.
+            continue
+    return gaps
+
+
 def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dict:
     release_id, _, previous = load_baseline(args.baseline)
     if previous is None:
@@ -721,6 +764,12 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
     missing = configs.keys() - records.keys()
     if extra or missing:
         raise ValueError(f"upstream inventory mismatch: unexpected={sorted(extra)} missing={sorted(missing)}")
+    calendar_gaps = required_calendar_metadata_gaps(records, configs, root, window)
+    if calendar_gaps:
+        for key, dates in calendar_gaps.items():
+            emit_event("FAIL", operation="verify-required-calendar-coverage", stage="incremental-preflight",
+                       provider_id=key, details={"reason": "calendar-metadata-gap", "uncoveredDates": dates})
+        raise ValueError("required calendar metadata gaps: " + ", ".join(calendar_gaps))
     generators = fingerprints(GENERATORS, REPO / "scripts")
     sql_generators = fingerprints(SQL_GENERATORS, REPO / "scripts")
     importers = fingerprints(IMPORTER, REPO / "scripts")
