@@ -158,6 +158,74 @@ class ProviderDiskForecastTests(unittest.TestCase):
             self.assertEqual(result["additionalBytes"], expected)
             self.assertEqual(result["providers"][0]["status"], "MISS")
 
+    def test_full_sqlite_forecast_skips_only_explicitly_unavailable_optional_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            raw = root / "feed.zip"
+            with zipfile.ZipFile(raw, "w") as archive:
+                archive.writestr("stops.txt", b"stop")
+            providers = ("cta-chicago", "ttc-surface", "ttc-subway")
+            sources = {
+                "cta-chicago": {"id": "cta-chicago", "classification": "required",
+                                "artifactGroup": "external", "buildTripIndex": False},
+                "ttc-surface": {"id": "ttc-surface", "classification": "optional",
+                                "artifactGroup": "external", "buildTripIndex": True},
+                "ttc-subway": {"id": "ttc-subway", "classification": "optional",
+                               "artifactGroup": "external", "buildTripIndex": True},
+            }
+            artifacts = {"external": {
+                "cta-chicago": {"path": str(raw), "sha256": "f" * 64},
+                "ttc-surface": {"status": "skipped-unavailable", "classification": "optional",
+                                "reason": "incomplete static window"},
+                "ttc-subway": {"status": "skipped-unavailable", "classification": "optional",
+                               "reason": "incomplete static window"},
+            }}
+            environment = {
+                "HALTEWECKER_INCREMENTAL_PROVIDER_IDS": ",".join(providers),
+                "HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS": ",".join(providers),
+                "HALTEWECKER_EXTERNAL_BUILD_CACHE": "1",
+                "HALTEWECKER_EXTERNAL_TRANSFORMED_BUILD_CACHE": "1",
+                "HALTEWECKER_EXTERNAL_BUILD_CACHE_ROOT": str(root / "cache"),
+            }
+            with (
+                mock.patch("scripts.run_incremental_provider_pipeline.provider_selection_plan",
+                           return_value={"selectedProviders": list(providers)}),
+                mock.patch("scripts.run_incremental_provider_pipeline._source_map",
+                           return_value=sources),
+                mock.patch("scripts.run_incremental_provider_pipeline._raw_entry",
+                           return_value=(raw, "f" * 64)) as raw_entry,
+                mock.patch("scripts.run_incremental_provider_pipeline._provider_cities",
+                           return_value=[{"id": "city"}]),
+                mock.patch("scripts.run_incremental_provider_pipeline._probe_external_build_cache",
+                           return_value=(SimpleNamespace(value="hit"),
+                                         SimpleNamespace(status="HIT", reason="reused"), ("city",))),
+            ):
+                result = forecast_full_sqlite_build_cache_misses(
+                    repository_root=root / "repo", stop_data_root=root / "stop-data",
+                    gtfs_artifacts=artifacts, normalized_cache_root=root / "provider-artifacts" / "normalized",
+                    runtime_provider_ids="", environ=environment,
+                )
+
+            self.assertEqual(result["additionalBytes"], 0)
+            self.assertEqual([item["providerID"] for item in result["providers"]], list(providers))
+            self.assertEqual(result["providers"][1]["status"], "SKIPPED_UNAVAILABLE")
+            self.assertEqual(result["providers"][2]["status"], "SKIPPED_UNAVAILABLE")
+            raw_entry.assert_called_once()
+
+            artifacts["external"]["ttc-subway"] = {
+                "status": "skipped-unavailable", "classification": "required",
+                "reason": "invalid optional evidence",
+            }
+            with mock.patch("scripts.run_incremental_provider_pipeline.provider_selection_plan",
+                            return_value={"selectedProviders": list(providers)}), \
+                 mock.patch("scripts.run_incremental_provider_pipeline._source_map", return_value=sources):
+                with self.assertRaisesRegex(ValueError, "Invalid unavailable-source evidence: ttc-subway"):
+                    forecast_full_sqlite_build_cache_misses(
+                        repository_root=root / "repo", stop_data_root=root / "stop-data",
+                        gtfs_artifacts=artifacts, normalized_cache_root=root / "provider-artifacts" / "normalized",
+                        runtime_provider_ids="", environ=environment,
+                    )
+
     def test_full_sqlite_forecast_uses_only_bound_semantics_and_separate_cache_allowlist(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

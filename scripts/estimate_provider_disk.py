@@ -191,6 +191,7 @@ def forecast_full_sqlite_build_cache_misses(
         resolve_runtime_provider_ids,
     )
     from scripts.external_build_cache import TRANSFORMED_CACHE_PROVIDER_IDS
+    from scripts.release_integrity import unavailable_sources
 
     values = dict(os.environ if environ is None else environ)
     selection = provider_selection_plan(
@@ -229,6 +230,10 @@ def forecast_full_sqlite_build_cache_misses(
             f"unknown={unknown_cache_ids} unsupported={unsupported_cache_ids}"
         )
     cache_root = _external_build_cache_root(normalized_cache_root, values)
+    external_entries = gtfs_artifacts.get("external")
+    if not isinstance(external_entries, dict):
+        raise ValueError("GTFS artifact manifest has no external section")
+    unavailable = unavailable_sources(sources.values(), external_entries)
     provider_reports = []
     total_bytes = 0
     for provider_id in cache_provider_ids:
@@ -237,6 +242,15 @@ def forecast_full_sqlite_build_cache_misses(
                 f"full-SQLite build cache provider is not allowlisted: {provider_id}"
             )
         source = sources[provider_id]
+        if provider_id in unavailable:
+            provider_reports.append({
+                "providerID": provider_id,
+                "status": "SKIPPED_UNAVAILABLE",
+                "additionalBytes": 0,
+                "baselineBytes": 0,
+                "reason": unavailable[provider_id]["reason"],
+            })
+            continue
         raw_path, raw_sha = _raw_entry(
             gtfs_artifacts,
             provider_id,
