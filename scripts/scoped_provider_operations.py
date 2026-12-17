@@ -473,14 +473,32 @@ def scoped_operation_evidence(
     group_members: tuple[str, ...] | list[str] | None = None,
     group_active_members: tuple[str, ...] | list[str] | None = None,
     verified_group_ownership: Mapping[str, object] | None = None,
+    verified_ownership: Mapping[str, object] | None = None,
+    active_group_members: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, object]:
     """Combine family, ownership, calendar, and published-output evidence."""
     result = classify_sql_adapter(config, source_role)
     members = tuple(sorted(set(group_members or (provider_id,))))
-    active_members = tuple(member for member in members if connection.execute(
-        "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
-    ).fetchone())
-    if len(members) > 1:
+    if verified_ownership is not None:
+        ownership = dict(verified_ownership)
+        if len(members) > 1:
+            expected_members = tuple(sorted(set(active_group_members or ())))
+            observed_members = tuple(sorted(set(ownership.get("members", ()))))
+            if observed_members != expected_members:
+                ownership = ownership | {
+                    "verified": False,
+                    "reasons": sorted(set(ownership.get("reasons", ())) | {
+                        "merge-group-ownership-membership-mismatch",
+                    }),
+                }
+    elif len(members) > 1:
+        active_members = (
+            tuple(sorted(set(active_group_members)))
+            if active_group_members is not None
+            else tuple(member for member in members if connection.execute(
+                "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
+            ).fetchone())
+        )
         ownership = (dict(verified_group_ownership) if verified_group_ownership is not None
                      else group_ownership_evidence(connection, active_members))
         if ownership.get("members") != list(active_members):

@@ -137,16 +137,29 @@ def _filesystem_entry_type(path: Path) -> str:
     return "special filesystem object"
 
 
-def _validate_integrity_tree(path: Path) -> None:
+def _validate_integrity_tree(path: Path) -> str:
     try:
-        entry_type = _filesystem_entry_type(path)
+        root_stat = path.lstat()
     except OSError as error:
         raise ResumeError(f"cannot inspect integrity entry {path}") from error
-    if entry_type != "directory":
+    if not stat.S_ISDIR(root_stat.st_mode):
         raise ResumeError(
-            f"unsupported filesystem entry in integrity scope: {path} ({entry_type})"
+            f"unsupported filesystem entry in integrity scope: {path} ({_filesystem_entry_type(path)})"
         )
 
+    identity = hashlib.sha256()
+
+    def record(relative: str, entry_stat: os.stat_result, entry_type: str) -> None:
+        payload = json.dumps(
+            [relative, entry_type, entry_stat.st_dev, entry_stat.st_ino,
+             entry_stat.st_size, entry_stat.st_mode, entry_stat.st_mtime_ns,
+             entry_stat.st_ctime_ns],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        identity.update(len(payload).to_bytes(8, "big"))
+        identity.update(payload)
+
+    record(".", root_stat, "directory")
     pending = [path]
     while pending:
         current = pending.pop()
@@ -156,16 +169,23 @@ def _validate_integrity_tree(path: Path) -> None:
             raise ResumeError(f"cannot inspect integrity directory {current}") from error
         for child in children:
             try:
-                child_type = _filesystem_entry_type(child)
+                child_stat = child.lstat()
             except OSError as error:
                 raise ResumeError(f"cannot inspect integrity entry {child}") from error
-            if child_type == "directory":
+            if stat.S_ISDIR(child_stat.st_mode):
+                child_type = "directory"
                 pending.append(child)
-            elif child_type != "regular file":
+            elif stat.S_ISREG(child_stat.st_mode):
+                child_type = "regular file"
+            else:
+                child_type = _filesystem_entry_type(child)
+            record(child.relative_to(path).as_posix(), child_stat, child_type)
+            if child_type not in {"directory", "regular file"}:
                 raise ResumeError(
                     "unsupported filesystem entry in integrity scope: "
                     f"{child} ({child_type})"
                 )
+    return identity.hexdigest()
 
 
 def _integrity_paths(release_dir: Path, completed_stage: str) -> tuple[str, ...]:
@@ -185,12 +205,19 @@ def _candidate_integrity_evidence(
     completed_stage: str,
     *,
     database_seal: TransactionFileSeal | None = None,
+    reuse_verified_files: Mapping[str, Mapping[str, object]] | None = None,
+    expected_stop_data_identity: str | None = None,
+    stop_data_identity_out: dict[str, str] | None = None,
 ) -> dict[str, object]:
     files: dict[str, dict[str, object]] = {}
     for relative in _integrity_paths(release_dir, completed_stage):
         path = release_dir / relative
         if relative == "stop-data":
-            _validate_integrity_tree(path)
+            tree_identity = _validate_integrity_tree(path)
+            if stop_data_identity_out is not None:
+                stop_data_identity_out[relative] = tree_identity
+            if expected_stop_data_identity is not None and tree_identity != expected_stop_data_identity:
+                raise ResumeError("candidate integrity tree changed during bootstrap")
             for directory in REQUIRED_DIRECTORIES:
                 directory_path = path / directory
                 try:
@@ -225,7 +252,21 @@ def _candidate_integrity_evidence(
                 release_id=release_dir.name,
                 artifact=relative,
             )
-            if relative == "departures.sqlite" and database_seal is not None:
+            cached = (reuse_verified_files or {}).get(relative)
+            if relative == "stop-data" and cached is not None:
+                if expected_stop_data_identity is None:
+                    raise ResumeError("stop-data checksum reuse requires a verified tree identity")
+                digest = cached.get("sha256")
+                size = cached.get("size")
+                if (
+                    not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or not isinstance(size, int)
+                    or isinstance(size, bool)
+                    or size <= 0
+                ):
+                    raise ResumeError("verified stop-data checkpoint is invalid")
+            elif relative == "departures.sqlite" and database_seal is not None:
                 record = database_seal.record(path)
                 digest, size = record["sha256"], record["size"]
             elif relative == "stop-data":
@@ -401,10 +442,15 @@ def _bootstrap_transition(
 ) -> dict[str, object]:
     from scripts.bootstrap_incremental_baseline import bootstrap
     from scripts.incremental_build_planner import Manifest
+    from scripts.pipeline_observability import ProgressReporter
+    from scripts.transaction_file_seal import TransactionFileSeal
 
     stage = "candidate-validation"
     stored = _validated_integrity_payload(previous.get("candidateIntegrity"), stage)
-    current_inputs = _candidate_integrity_evidence(release_dir, stage)
+    stop_data_identity: dict[str, str] = {}
+    current_inputs = _candidate_integrity_evidence(
+        release_dir, stage, stop_data_identity_out=stop_data_identity,
+    )
     stored = _accept_austrian_import_receipts(release_dir, stored, current_inputs)
     if stored != current_inputs:
         _ensure_integrity_compatible(stored, current_inputs)
@@ -421,11 +467,35 @@ def _bootstrap_transition(
     if not isinstance(metadata, dict) or "incrementalBuild" in metadata:
         raise ResumeError("bootstrap requires original metadata without incrementalBuild")
 
-    evidence = bootstrap(release_dir, repository)
+    database = release_dir / "departures.sqlite"
+    database_seal = TransactionFileSeal.capture(
+        database,
+        ProgressReporter(
+            "bootstrap-database-hash",
+            stage="baseline-bootstrap",
+            release_id=release_dir.name,
+            artifact=database.name,
+        ),
+    )
+    evidence = bootstrap(
+        release_dir,
+        repository,
+        verified_candidate_integrity=current_inputs,
+        reuse_cached_semantics=True,
+        database_seal=database_seal,
+    )
     Manifest.parse(evidence, baseline=True)
     metadata["incrementalBuild"] = evidence
     expected = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    current = _candidate_integrity_evidence(release_dir, "static-departures")
+    current = _candidate_integrity_evidence(
+        release_dir,
+        "static-departures",
+        database_seal=database_seal,
+        reuse_verified_files={
+            "stop-data": current_inputs["files"]["stop-data"],
+        },
+        expected_stop_data_identity=stop_data_identity.get("stop-data"),
+    )
     if current["files"]["departures.sqlite"] != evidence["artifactDigests"]["departures.sqlite"]:
         raise ResumeError("bootstrap SQLite evidence does not match the candidate database")
     expected_entry = {"sha256": hashlib.sha256(expected).hexdigest(), "size": len(expected)}

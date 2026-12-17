@@ -210,12 +210,14 @@ class ReleaseStateTests(unittest.TestCase):
         self._write_state("candidate-validation")
         metadata = self.candidate / "release-metadata.json"
         other = self.candidate / "custom-gtfs-artifacts.json"
+        stop_manifest = self.candidate / "stop-data/manifest.json"
         original_metadata = metadata.read_bytes()
         original_other = other.read_bytes()
+        original_stop_manifest = stop_manifest.read_bytes()
         original_state = (self.candidate / "release-state.json").read_bytes()
 
-        def run_then_mutate(release, repository):
-            evidence = bootstrap(release, repository)
+        def run_then_mutate(release, repository, **kwargs):
+            evidence = bootstrap(release, repository, **kwargs)
             document = json.loads(metadata.read_text())
             if mutation == "change":
                 document["buildFingerprint"] = "modified"
@@ -225,19 +227,56 @@ class ReleaseStateTests(unittest.TestCase):
                 document["unrelated"] = True
             elif mutation == "baseline":
                 document["incrementalBuild"]["ownershipVerified"] = True
-            else:
+            elif mutation == "other-artifact":
                 other.write_text("{}")
+            else:
+                stop_manifest.write_text("{}")
             metadata.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n")
             return evidence
 
-        for mutation in ("change", "delete", "addition", "baseline", "other-artifact"):
+        for mutation in ("change", "delete", "addition", "baseline", "other-artifact", "stop-data"):
             with self.subTest(mutation=mutation):
                 metadata.write_bytes(original_metadata)
                 other.write_bytes(original_other)
+                stop_manifest.write_bytes(original_stop_manifest)
                 with patch("scripts.bootstrap_incremental_baseline.bootstrap", side_effect=run_then_mutate):
-                    with self.assertRaisesRegex(ResumeError, "bootstrap changed metadata|integrity evidence mismatch"):
+                    with self.assertRaisesRegex(
+                        ResumeError,
+                        "bootstrap changed metadata|integrity evidence mismatch|tree changed during bootstrap",
+                    ):
                         self._write_bootstrap_state()
                 self.assertEqual((self.candidate / "release-state.json").read_bytes(), original_state)
+
+    def test_bootstrap_reuses_verified_stop_data_digest_and_seals_database_once(self):
+        import release_state as release_state_module
+        from scripts import bootstrap_incremental_baseline
+        from scripts.artifact_provenance import artifact_provenance as original_artifact_provenance
+        from scripts.artifact_provenance import stop_data_artifact_provenance as original_stop_provenance
+
+        self._write_state("candidate-validation")
+        database_path = self.candidate / "departures.sqlite"
+        stop_data_calls = []
+        database_artifact_calls = []
+
+        def track_stop_data(path, **kwargs):
+            stop_data_calls.append(Path(path))
+            return original_stop_provenance(path, **kwargs)
+
+        def track_artifact(path, **kwargs):
+            if Path(path).name == "departures.sqlite":
+                database_artifact_calls.append(Path(path))
+            return original_artifact_provenance(path, **kwargs)
+
+        with patch.object(release_state_module, "stop_data_artifact_provenance",
+                          side_effect=track_stop_data), \
+             patch.object(bootstrap_incremental_baseline, "stop_data_artifact_provenance",
+                          side_effect=AssertionError("bootstrap must reuse checkpoint digest")), \
+             patch.object(bootstrap_incremental_baseline, "artifact_provenance", side_effect=track_artifact):
+            self._write_bootstrap_state()
+
+        self.assertEqual(stop_data_calls, [self.candidate / "stop-data"])
+        self.assertEqual(database_artifact_calls, [])
+        self.assertTrue(database_path.is_file())
 
     def test_bootstrap_evidence_is_retained_through_commit(self):
         self._write_state("candidate-validation")

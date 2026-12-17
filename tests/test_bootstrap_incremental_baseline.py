@@ -6,7 +6,9 @@ import sqlite3
 import tempfile
 import unittest
 import zipfile
+from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts import bootstrap_incremental_baseline as bootstrap
 from scripts.artifact_provenance import directory_artifact_provenance, stop_data_artifact_provenance
@@ -54,6 +56,97 @@ class BootstrapTests(unittest.TestCase):
             )
             self.assertEqual(mismatched["status"], "unverified")
 
+    def test_baseline_reuses_verified_semantic_fingerprints_without_reopening_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            release = root / "release"
+            release.mkdir()
+            feed = root / "input.zip"
+            self._write_feed(feed)
+            checksum = hashlib.sha256(feed.read_bytes()).hexdigest()
+            entry = {"sha256": checksum, "size": feed.stat().st_size, "path": str(feed)}
+            dependencies = {key: sha(key) for key in bootstrap.DEPENDENCIES}
+            verified = bootstrap.source_semantic_evidence(
+                "sample", entry, entry, {}, dependencies, release,
+            )
+            cached_entry = entry | {"semanticFingerprints": verified}
+
+            with patch.object(
+                bootstrap,
+                "_fingerprint_published_input",
+                side_effect=AssertionError("cached evidence must avoid archive scanning"),
+            ):
+                reused = bootstrap.source_semantic_evidence(
+                    "sample", entry, cached_entry, {}, dependencies, release,
+                    reuse_cached=True,
+                )
+
+            self.assertEqual(reused["status"], "verified")
+            self.assertEqual(reused["rawZipSHA256"], checksum)
+            self.assertEqual(reused["providerDependenciesFingerprint"],
+                             bootstrap.digest(dependencies, "semantic-provider-dependencies"))
+
+    def test_baseline_does_not_reuse_semantic_evidence_for_different_archive(self):
+        dependencies = {key: sha(key) for key in bootstrap.DEPENDENCIES}
+        entry = {"sha256": sha("new archive"), "size": 14}
+        observed = {
+            "sha256": sha("old archive"),
+            "size": 14,
+            "semanticFingerprints": {
+                "schemaVersion": 1,
+                "status": "verified",
+                "unsupportedDependencies": [],
+                "rawZipSHA256": sha("old archive"),
+                **{field: sha(field) for field in bootstrap.SEMANTIC_FINGERPRINT_FIELDS},
+            },
+        }
+        with patch.object(
+            bootstrap,
+            "_fingerprint_published_input",
+            side_effect=AssertionError("reuse mode must fail closed instead of rescanning"),
+        ):
+            result = bootstrap.source_semantic_evidence(
+                "sample", entry, observed, {}, dependencies, Path("/not-used"),
+                reuse_cached=True,
+            )
+        self.assertEqual(result["status"], "unverified")
+
+    def test_baseline_semantic_cache_requires_matching_schema_size_and_dependencies(self):
+        dependencies = {key: sha(key) for key in bootstrap.DEPENDENCIES}
+        raw_sha = sha("archive")
+        entry = {"sha256": raw_sha, "size": 14}
+        fingerprints = {
+            "schemaVersion": bootstrap.SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+            "status": "verified",
+            "unsupportedDependencies": [],
+            "rawZipSHA256": raw_sha,
+            **{field: sha(field) for field in bootstrap.SEMANTIC_FINGERPRINT_FIELDS},
+        }
+        invalid_records = (
+            fingerprints | {"schemaVersion": bootstrap.SEMANTIC_FINGERPRINT_SCHEMA_VERSION + 1},
+            fingerprints | {"unsupportedDependencies": ["unknown-table"]},
+            fingerprints | {"rawZipSHA256": sha("another archive")},
+        )
+
+        with patch.object(
+            bootstrap,
+            "_fingerprint_published_input",
+            side_effect=AssertionError("invalid cached evidence must fail closed without rescanning"),
+        ):
+            for record in invalid_records:
+                with self.subTest(record=record):
+                    result = bootstrap.source_semantic_evidence(
+                        "sample", entry, entry | {"semanticFingerprints": record}, {},
+                        dependencies, Path("/not-used"), reuse_cached=True,
+                    )
+                    self.assertEqual(result["status"], "unverified")
+            size_mismatch = bootstrap.source_semantic_evidence(
+                "sample", entry, entry | {"size": entry["size"] + 1,
+                                         "semanticFingerprints": fingerprints},
+                {}, dependencies, Path("/not-used"), reuse_cached=True,
+            )
+        self.assertEqual(size_mismatch["status"], "unverified")
+
     def test_composite_baseline_fingerprints_require_all_configured_components(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -84,6 +177,21 @@ class BootstrapTests(unittest.TestCase):
             )
             self.assertEqual(complete["status"], "verified")
             self.assertEqual(set(complete["components"]), {"north", "south"})
+            cached_entry = entry | {"semanticFingerprints": complete}
+            cached_entry["componentSources"] = [
+                item | {"semanticFingerprints": complete["components"][item["componentID"]]}
+                for item in entry["componentSources"]
+            ]
+            with patch.object(
+                bootstrap,
+                "_fingerprint_published_input",
+                side_effect=AssertionError("composite cache hit must avoid archive scanning"),
+            ):
+                reused = bootstrap.source_semantic_evidence(
+                    "compound", entry, cached_entry, {"components": ["north", "south"]},
+                    dependencies, release, reuse_cached=True,
+                )
+            self.assertEqual(reused["status"], "verified")
             incomplete = bootstrap.source_semantic_evidence(
                 "compound", entry, entry | {"componentSources": entry["componentSources"][:1]},
                 {"components": ["north", "south"]}, dependencies, release,
@@ -121,7 +229,24 @@ class BootstrapTests(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         f.setUp()
         with sqlite3.connect(f.db) as sql:
+            previous_query_dates = [
+                date.fromisoformat(row[0]).isoformat()
+                for row in sql.execute("""
+                    SELECT DISTINCT a.service_date
+                    FROM provider_entities AS owned
+                    JOIN active_services AS a ON a.service_id=owned.key_1
+                    WHERE owned.provider_id=? AND owned.entity_type IN ('calendar','calendar_dates')
+                    AND EXISTS (
+                      SELECT 1 FROM trips AS t WHERE t.service_id=a.service_id
+                      AND EXISTS(SELECT 1 FROM provider_entities AS p WHERE p.provider_id=owned.provider_id
+                                 AND p.entity_type='trips' AND p.key_1=t.trip_id)
+                      AND EXISTS(SELECT 1 FROM stop_times AS st WHERE st.trip_id=t.trip_id)
+                    )
+                    ORDER BY a.service_date
+                """, ("cta-chicago",))
+            ]
             dates = bootstrap.witness_dates(sql, "cta-chicago")
+            self.assertEqual(dates, previous_query_dates)
             self.assertTrue(dates)
             window = {"validFrom": dates[0], "validThrough": dates[-1]}
             sparse_dates = [dates[0], dates[-1]]

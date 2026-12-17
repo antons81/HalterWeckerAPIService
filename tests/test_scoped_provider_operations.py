@@ -10,6 +10,7 @@ import zipfile
 import sqlite3
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.artifact_reuse_evidence import source_matrix
 from scripts.bootstrap_incremental_baseline import source_role
@@ -34,6 +35,87 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ScopedProviderOperationTests(unittest.TestCase):
+    def test_scoped_evidence_reuses_verified_provider_ownership(self):
+        from scripts.scoped_provider_operations import scoped_operation_evidence
+
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        ownership = {
+            "verified": True,
+            "reasons": [],
+            "entityCounts": {"trips": 1},
+            "cities": ["sample-city"],
+        }
+        dependencies = {key: "a" * 64 for key in (
+            "config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar",
+        )}
+        config = {
+            "kind": "external",
+            "sqlEnabled": True,
+            "identifierPrefix": "sample:",
+            "stopPrefix": "sample:",
+            "timezone": "Europe/Berlin",
+            "mode": "canonical",
+        }
+
+        with patch(
+            "scripts.scoped_provider_operations.ownership_evidence",
+            side_effect=AssertionError("ownership evidence should be reused"),
+        ):
+            evidence = scoped_operation_evidence(
+                connection,
+                "sample",
+                config,
+                "external",
+                published_window={"validFrom": "2026-01-01", "validThrough": "2026-12-31"},
+                generator_input_sha256="b" * 64,
+                accepted_input_sha256="b" * 64,
+                stop_data_sealed=True,
+                dependency_fingerprints=dependencies,
+                stop_data_sha256="c" * 64,
+                verified_ownership=ownership,
+            )
+
+        self.assertTrue(evidence["supported"])
+        self.assertEqual(evidence["ownership"], ownership)
+
+    def test_scoped_evidence_rejects_reused_ownership_for_wrong_group_members(self):
+        from scripts.scoped_provider_operations import scoped_operation_evidence
+
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        ownership = {
+            "verified": True,
+            "reasons": [],
+            "entityCounts": {"trips": 1},
+            "cities": ["sample-city"],
+            "members": ["sample-a"],
+        }
+        dependencies = {key: "a" * 64 for key in (
+            "config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar",
+        )}
+        evidence = scoped_operation_evidence(
+            connection,
+            "sample-a",
+            {"kind": "external", "sqlEnabled": True, "identifierPrefix": "a:",
+             "stopPrefix": "a:", "timezone": "Europe/Berlin", "mode": "canonical",
+             "mergeGroup": "sample-group"},
+            "external",
+            published_window={"validFrom": "2026-01-01", "validThrough": "2026-12-31"},
+            generator_input_sha256="b" * 64,
+            accepted_input_sha256="b" * 64,
+            stop_data_sealed=True,
+            dependency_fingerprints=dependencies,
+            stop_data_sha256="c" * 64,
+            group_members=("sample-a", "sample-b"),
+            group_active_members=("sample-a", "sample-b"),
+            verified_ownership=ownership,
+            active_group_members=("sample-a", "sample-b"),
+        )
+
+        self.assertFalse(evidence["supported"])
+        self.assertIn("merge-group-ownership-membership-mismatch", evidence["blockers"])
+
     def test_group_ownership_allows_shared_city_outputs_but_fails_closed_on_unsafe_edges(self):
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)

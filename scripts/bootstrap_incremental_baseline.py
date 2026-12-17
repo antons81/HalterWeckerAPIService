@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import zipfile
@@ -28,7 +29,7 @@ from scripts.gtfs_source_cache import validate_gtfs_archive
 from scripts.disk_budget import free_bytes, guard_threshold_bytes
 from scripts.incremental_workspace import workspace
 from scripts.validate_release_consistency import validate_release
-from scripts.pipeline_observability import OperationMonitor, ProgressReporter
+from scripts.pipeline_observability import OperationMonitor, ProgressReporter, emit_event
 from scripts.artifact_only_operations import (
     adapter_for_source,
     configured_artifact_sources,
@@ -46,6 +47,11 @@ SQL_GENERATORS = ("static_departures_coverage.py", "incremental_unified_sqlite.p
 GENERATORS = ("build_stop_packages.py", "external_gtfs.py", "external_staging.py",
               "build_swiss_departure_index.py", "prepare_gtfs_artifacts.py",
               "prepare_custom_gtfs_artifacts.py", "download_austrian_gtfs.py")
+SEMANTIC_FINGERPRINT_FIELDS = (
+    "memberSetFingerprint", "contentFingerprint", "structureFingerprint",
+    "scheduleFingerprint", "calendarFingerprint", "geometryFingerprint",
+    "metadataFingerprint", "providerSpecificFingerprint",
+)
 
 
 def source_role(source_id, config):
@@ -67,10 +73,21 @@ def fingerprints(paths, root):
     return {name: artifact_provenance(root / name)[0] for name in sorted(paths)}
 
 
-def source_dependencies(config, repository, generator_hashes, importer_hashes, schema_hash, *, source_id=None):
+def source_dependencies(
+    config, repository, generator_hashes, importer_hashes, schema_hash, *,
+    source_id=None, city_hash_cache=None,
+):
     configured = config.get("source", {})
     city_file = configured.get("cities")
-    city_hash = artifact_provenance(repository / city_file)[0] if city_file else None
+    city_hash = None
+    if city_file:
+        city_path = (repository / city_file).resolve()
+        if city_hash_cache is not None and city_path in city_hash_cache:
+            city_hash = city_hash_cache[city_path]
+        else:
+            city_hash = artifact_provenance(city_path)[0]
+            if city_hash_cache is not None:
+                city_hash_cache[city_path] = city_hash
     groups = {
         "config": [config, city_hash],
         "namespace": [config.get("identifierPrefix"), config.get("stopPrefix"),
@@ -114,17 +131,21 @@ def accepted_records(release):
 
 def witness_dates(connection, source):
     rows = connection.execute("""
-        SELECT DISTINCT a.service_date
-        FROM provider_entities AS owned
-        JOIN active_services AS a ON a.service_id=owned.key_1
-        WHERE owned.provider_id=? AND owned.entity_type IN ('calendar','calendar_dates')
-        AND EXISTS (
-          SELECT 1 FROM trips AS t WHERE t.service_id=a.service_id
-          AND EXISTS(SELECT 1 FROM provider_entities AS p WHERE p.provider_id=owned.provider_id
-                     AND p.entity_type='trips' AND p.key_1=t.trip_id)
-          AND EXISTS(SELECT 1 FROM stop_times AS st WHERE st.trip_id=t.trip_id)
+        WITH owned_services AS MATERIALIZED (
+          SELECT DISTINCT owned.key_1 AS service_id
+          FROM provider_entities AS owned
+          WHERE owned.provider_id=? AND owned.entity_type IN ('calendar','calendar_dates')
+          AND EXISTS (
+            SELECT 1 FROM trips AS t WHERE t.service_id=owned.key_1
+            AND EXISTS(SELECT 1 FROM provider_entities AS p WHERE p.provider_id=owned.provider_id
+                       AND p.entity_type='trips' AND p.key_1=t.trip_id)
+            AND EXISTS(SELECT 1 FROM stop_times AS st WHERE st.trip_id=t.trip_id)
+          )
         )
-        ORDER BY a.service_date
+        SELECT DISTINCT active.service_date
+        FROM owned_services AS owned
+        JOIN active_services AS active ON active.service_id=owned.service_id
+        ORDER BY active.service_date
     """, (source,))
     return [date.fromisoformat(row[0]).isoformat() for row in rows]
 
@@ -244,7 +265,35 @@ def _fingerprint_published_input(entry, source_id, release):
     return observed_sha, observed_size, semantic
 
 
-def source_semantic_evidence(source_id, entry, observed, config, dependencies, release):
+def _cached_semantic_fingerprints(entry, expected_sha, expected_size):
+    value = entry.get("semanticFingerprints")
+    if not isinstance(value, dict):
+        return None
+    if (
+        value.get("schemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA_VERSION
+        or value.get("status") != "verified"
+        or not isinstance(expected_sha, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_sha) is None
+        or value.get("rawZipSHA256") != expected_sha
+        or type(expected_size) is not int
+        or expected_size <= 0
+        or entry.get("size") != expected_size
+        or value.get("unsupportedDependencies") != []
+    ):
+        return None
+    if any(
+        not isinstance(value.get(field), str)
+        or re.fullmatch(r"[0-9a-f]{64}", value[field]) is None
+        for field in SEMANTIC_FINGERPRINT_FIELDS
+    ):
+        return None
+    return {key: value[key] for key in ("schemaVersion", "status", *SEMANTIC_FINGERPRINT_FIELDS,
+                                         "unsupportedDependencies", "rawZipSHA256")}
+
+
+def source_semantic_evidence(
+    source_id, entry, observed, config, dependencies, release, *, reuse_cached=False,
+):
     expected_sha = entry.get("sha256")
     dependency_fingerprint = digest(dependencies, "semantic-provider-dependencies")
     try:
@@ -288,12 +337,38 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
                 source_config=source_config, raw_sha256=raw_sha,
                 content_sha256=content_sha, dependencies=dependencies,
             )
-        primary = _fingerprint_published_input(observed, source_id, release)
-        if primary is None:
+        expected_size = entry.get("size")
+        cached_primary = (
+            _cached_semantic_fingerprints(observed, expected_sha, expected_size)
+            if observed.get("size") == expected_size
+            else None
+        )
+        emit_event(
+            "PROGRESS",
+            operation="bootstrap-semantic-fingerprints",
+            stage="baseline-bootstrap",
+            release_id=release.name,
+            provider_id=source_id,
+            details={
+                "cacheStatus": "verified-hit" if cached_primary is not None else "unverified-miss",
+                "state": "reusing" if cached_primary is not None else "not-recomputed",
+            },
+        )
+        if cached_primary is not None:
+            primary_semantic = cached_primary
+        elif reuse_cached:
             return unverified_semantic_fingerprints(
                 expected_sha, dependencies,
-                "published raw input is missing or does not match its provenance",
+                "verified semantic fingerprints were not produced by an earlier stage",
             )
+        else:
+            primary = _fingerprint_published_input(observed, source_id, release)
+            if primary is None:
+                return unverified_semantic_fingerprints(
+                    expected_sha, dependencies,
+                    "published raw input is missing or does not match its provenance",
+                )
+            primary_semantic = primary[2]
         components = {}
         raw_components = observed.get("componentSources", [])
         expected_components = set(config.get("components", []))
@@ -316,19 +391,32 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
         else:
             for item in raw_components:
                 component_id = item["componentID"]
-                result = _fingerprint_published_input(item, f"{source_id}-{component_id}", release)
-                if result is None:
+                component_sha = item.get("sha256")
+                component_size = item.get("size")
+                component_semantic = _cached_semantic_fingerprints(
+                    item, component_sha, component_size,
+                )
+                if component_semantic is None and not reuse_cached:
+                    result = _fingerprint_published_input(
+                        item, f"{source_id}-{component_id}", release,
+                    )
+                    if result is not None:
+                        component_sha, component_size, component_semantic = result
+                if (
+                    component_semantic is None
+                    or component_sha != item.get("sha256")
+                    or component_size != item.get("size")
+                ):
                     return unverified_semantic_fingerprints(
                         expected_sha, dependencies,
-                        "a composite input component is missing or fails provenance verification",
+                        "a composite input component has no reusable verified semantic evidence",
                     )
-                component_sha, component_size, component_semantic = result
                 components[component_id] = component_semantic | {
                     "rawZipSHA256": component_sha,
                     "size": component_size,
                 }
         semantic = combine_semantic_fingerprints(
-            primary[2], components,
+            primary_semantic, components,
             provider_dependencies_fingerprint=dependency_fingerprint,
         )
         if source_id == "rnv":
@@ -349,6 +437,18 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
                 ) | {"BKG municipality/gateway dependency receipt missing or invalid"})
         if semantic.get("status") != "verified":
             semantic["status"] = "unverified"
+        emit_event(
+            "PROGRESS",
+            operation="bootstrap-semantic-fingerprints",
+            stage="baseline-bootstrap",
+            release_id=release.name,
+            provider_id=source_id,
+            details={
+                "cacheStatus": "verified-hit" if cached_primary is not None else "unverified-miss",
+                "result": semantic["status"],
+                "state": "completed",
+            },
+        )
         return semantic
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
         return unverified_semantic_fingerprints(
@@ -357,7 +457,10 @@ def source_semantic_evidence(source_id, entry, observed, config, dependencies, r
         )
 
 
-def make_evidence(release, repository, metadata):
+def make_evidence(
+    release, repository, metadata, *, verified_candidate_integrity=None,
+    reuse_cached_semantics=False, database_seal=None,
+):
     from scripts.artifact_reuse_evidence import generator_receipt
     from scripts.scoped_provider_operations import (
         configured_group_members,
@@ -378,26 +481,87 @@ def make_evidence(release, repository, metadata):
     sql_generator_hashes = fingerprints(SQL_GENERATORS, repository / "scripts")
     importer_hashes = fingerprints(IMPORTER, repository / "scripts")
     assets = {}
+    verified_files = (
+        verified_candidate_integrity.get("files", {})
+        if isinstance(verified_candidate_integrity, dict)
+        else {}
+    )
     for name in ("stop-data", "gtfs-artifacts.json", "custom-gtfs-artifacts.json",
-                 "austrian-artifacts.json", "external-artifacts", "source-bundles"):
+                 "austrian-artifacts.json", "external-artifacts"):
         path = release / name
-        if path.is_file() or (path.is_dir() and any(item.is_file() for item in path.rglob("*"))):
-            if name == "stop-data":
-                progress = ProgressReporter("bootstrap-artifact-hash", stage="baseline-bootstrap",
-                                            release_id=release.name, artifact=name)
-                checksum, size = stop_data_artifact_provenance(path, progress=progress)
+        has_checkpoint = name in verified_files
+        if path.is_file() or (
+            path.is_dir()
+            and (has_checkpoint or any(item.is_file() for item in path.rglob("*")))
+        ):
+            checkpoint = verified_files.get(name)
+            if (
+                isinstance(checkpoint, dict)
+                and isinstance(checkpoint.get("sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", checkpoint["sha256"])
+                and isinstance(checkpoint.get("size"), int)
+                and not isinstance(checkpoint.get("size"), bool)
+                and checkpoint["size"] > 0
+            ):
+                checksum, size = checkpoint["sha256"], checkpoint["size"]
+                emit_event(
+                    "PROGRESS",
+                    operation="bootstrap-artifact-hash",
+                    stage="baseline-bootstrap",
+                    release_id=release.name,
+                    details={
+                        "artifact": name,
+                        "cacheStatus": "verified-checkpoint-hit",
+                        "processedBytes": size,
+                        "totalBytes": size,
+                        "percent": 100.0,
+                    },
+                )
             else:
-                checksum, size = artifact_provenance(path)
+                progress = ProgressReporter(
+                    "bootstrap-artifact-hash",
+                    stage="baseline-bootstrap",
+                    release_id=release.name,
+                    artifact=name,
+                )
+                if name == "stop-data":
+                    checksum, size = stop_data_artifact_provenance(path, progress=progress)
+                else:
+                    checksum, size = artifact_provenance(path, progress=progress)
             assets[name] = {"sha256": checksum, "size": size}
     if not {"stop-data", "gtfs-artifacts.json"} <= assets.keys():
         raise ValueError("missing mandatory release artifacts")
     sources = {}
     group_ownership_results = {}
+    city_hash_cache = {}
     database = release / "departures.sqlite"
     assert_sealed(database)
-    database_progress = ProgressReporter("bootstrap-artifact-hash", stage="baseline-bootstrap",
-                                          release_id=release.name, artifact="departures.sqlite")
-    database_checksum, database_size = artifact_provenance(database, progress=database_progress)
+    if database_seal is not None:
+        database_record = database_seal.record(database)
+        database_checksum, database_size = database_record["sha256"], database_record["size"]
+        emit_event(
+            "PROGRESS",
+            operation="bootstrap-artifact-hash",
+            stage="baseline-bootstrap",
+            release_id=release.name,
+            details={
+                "artifact": "departures.sqlite",
+                "cacheStatus": "verified-transaction-seal-hit",
+                "processedBytes": database_size,
+                "totalBytes": database_size,
+                "percent": 100.0,
+            },
+        )
+    else:
+        database_progress = ProgressReporter(
+            "bootstrap-artifact-hash",
+            stage="baseline-bootstrap",
+            release_id=release.name,
+            artifact="departures.sqlite",
+        )
+        database_checksum, database_size = artifact_provenance(
+            database, progress=database_progress,
+        )
     assets["departures.sqlite"] = {"sha256": database_checksum, "size": database_size}
     with closing(open_readonly(database)) as connection:
         schema_hash = digest(schema(connection), "sqlite-schema")
@@ -405,7 +569,35 @@ def make_evidence(release, repository, metadata):
         ownership = has_ownership_schema(connection) and connection.execute(
             "SELECT value FROM ownership_metadata WHERE key='schemaVersion'"
         ).fetchone() == (OWNERSHIP_SCHEMA_VERSION,)
+        provider_ids_with_trips: set[str] = set()
+        provider_ids_with_entities: set[str] = set()
+        if ownership:
+            with OperationMonitor(
+                "bootstrap-provider-index",
+                stage="baseline-bootstrap",
+                release_id=release.name,
+            ):
+                for provider_id, entity_type in connection.execute(
+                    "SELECT provider_id, entity_type FROM provider_entities "
+                    "GROUP BY provider_id, entity_type"
+                ):
+                    provider_ids_with_entities.add(str(provider_id))
+                    if entity_type == "trips":
+                        provider_ids_with_trips.add(str(provider_id))
         for key, entry in sorted(provenance.items()):
+            provider_index = len(sources) + 1
+            emit_event(
+                "PROGRESS",
+                operation="bootstrap-providers",
+                stage="baseline-bootstrap",
+                release_id=release.name,
+                provider_id=key,
+                details={
+                    "providerIndex": provider_index,
+                    "providerCount": len(provenance),
+                    "state": "running",
+                },
+            )
             observed = raw.get(key, {})
             if observed and observed["sha256"] != entry["sha256"]:
                 raise ValueError(f"accepted digest differs from release provenance for {key}")
@@ -416,28 +608,39 @@ def make_evidence(release, repository, metadata):
             group_active_members = tuple(sorted(
                 member for member in group_members if member in provenance
             )) if grouped else ()
-            has_trip_rows = bool(ownership and connection.execute(
-                "SELECT 1 FROM provider_entities WHERE provider_id=? AND entity_type='trips' LIMIT 1",
-                (key,),
-            ).fetchone())
-            if grouped and has_trip_rows:
-                ownership_members = tuple(member for member in group_members if connection.execute(
-                    "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
-                ).fetchone())
-                ownership_result = group_ownership_results.get(ownership_members)
-                if ownership_result is None:
-                    ownership_result = group_ownership_evidence(connection, ownership_members)
-                    group_ownership_results[ownership_members] = ownership_result
-            elif has_trip_rows:
-                ownership_result = ownership_evidence(connection, key)
-            else:
-                ownership_result = {
-                    "verified": False, "reasons": ["provider-trip-ownership-missing"],
-                    "entityCounts": {}, "cities": [],
-                }
+            has_trip_rows = ownership and key in provider_ids_with_trips
+            ownership_members: tuple[str, ...] = ()
+            with OperationMonitor(
+                "bootstrap-provider-ownership",
+                stage="baseline-bootstrap",
+                release_id=release.name,
+                provider_id=key,
+            ):
+                if grouped and has_trip_rows:
+                    ownership_members = tuple(
+                        member for member in group_members
+                        if member in provider_ids_with_entities
+                    )
+                    ownership_result = group_ownership_results.get(ownership_members)
+                    if ownership_result is None:
+                        ownership_result = group_ownership_evidence(connection, ownership_members)
+                        group_ownership_results[ownership_members] = ownership_result
+                elif has_trip_rows:
+                    ownership_result = ownership_evidence(connection, key)
+                else:
+                    ownership_result = {
+                        "verified": False, "reasons": ["provider-trip-ownership-missing"],
+                        "entityCounts": {}, "cities": [],
+                    }
             owned = bool(ownership_result.get("verified"))
-            dates = witness_dates(connection, key) if owned else []
-            window = published_window(connection, key, state, dates)
+            with OperationMonitor(
+                "bootstrap-provider-calendar",
+                stage="baseline-bootstrap",
+                release_id=release.name,
+                provider_id=key,
+            ):
+                dates = witness_dates(connection, key) if owned else []
+                window = published_window(connection, key, state, dates)
             components = {}
             for item in observed.get("componentSources", []):
                 component = item["componentID"]
@@ -446,43 +649,52 @@ def make_evidence(release, repository, metadata):
                 components[component] = archive_fields(item)
             configured = config.get("source", {})
             dependencies = source_dependencies(
-                config, repository, sql_generator_hashes, importer_hashes, schema_hash, source_id=key,
+                config, repository, sql_generator_hashes, importer_hashes, schema_hash,
+                source_id=key, city_hash_cache=city_hash_cache,
             )
             receipt = generator_receipt(release, key)
-            scope_evidence = scoped_operation_evidence(
-                connection,
-                key,
-                config,
-                role,
-                published_window=window,
-                generator_input_sha256=receipt.get("sha256"),
-                accepted_input_sha256=entry["sha256"],
-                stop_data_sealed="stop-data" in assets,
-                dependency_fingerprints=dependencies,
-                stop_data_sha256=assets.get("stop-data", {}).get("sha256"),
-                group_members=group_members if grouped else None,
-                group_active_members=group_active_members if grouped else None,
-                verified_group_ownership=ownership_result if grouped else None,
-            ) if has_trip_rows else {
-                "schemaVersion": 1,
-                "importerFamily": config.get("kind", "unclassified"),
-                "implementationSupported": False,
-                "localEquivalenceVerified": False,
-                "productionEvidenceVerified": False,
-                "supported": False,
-                "ownership": ownership_result,
-                "calendarWindowVerified": window is not None,
-                "generatorInputSHA256": receipt.get("sha256"),
-                "acceptedInputSHA256": entry["sha256"],
-                "dependencyFingerprints": dependencies,
-                "stopDataSealed": "stop-data" in assets,
-                "stopDataSHA256": assets.get("stop-data", {}).get("sha256"),
-                "mergeGroupMembers": list(group_members) if grouped else [],
-                "mergeGroupActiveMembers": list(group_active_members) if grouped else [],
-                "mergeGroupOwnershipMembers": [],
-                "mergeGroupOwnershipVerified": False if grouped else None,
-                "blockers": ["provider-trip-ownership-missing"],
-            }
+            with OperationMonitor(
+                "bootstrap-provider-capability",
+                stage="baseline-bootstrap",
+                release_id=release.name,
+                provider_id=key,
+            ):
+                scope_evidence = scoped_operation_evidence(
+                    connection,
+                    key,
+                    config,
+                    role,
+                    published_window=window,
+                    generator_input_sha256=receipt.get("sha256"),
+                    accepted_input_sha256=entry["sha256"],
+                    stop_data_sealed="stop-data" in assets,
+                    dependency_fingerprints=dependencies,
+                    stop_data_sha256=assets.get("stop-data", {}).get("sha256"),
+                    group_members=group_members if grouped else None,
+                    group_active_members=group_active_members if grouped else None,
+                    verified_group_ownership=ownership_result if grouped else None,
+                    verified_ownership=ownership_result,
+                    active_group_members=ownership_members if grouped else None,
+                ) if has_trip_rows else {
+                    "schemaVersion": 1,
+                    "importerFamily": config.get("kind", "unclassified"),
+                    "implementationSupported": False,
+                    "localEquivalenceVerified": False,
+                    "productionEvidenceVerified": False,
+                    "supported": False,
+                    "ownership": ownership_result,
+                    "calendarWindowVerified": window is not None,
+                    "generatorInputSHA256": receipt.get("sha256"),
+                    "acceptedInputSHA256": entry["sha256"],
+                    "dependencyFingerprints": dependencies,
+                    "stopDataSealed": "stop-data" in assets,
+                    "stopDataSHA256": assets.get("stop-data", {}).get("sha256"),
+                    "mergeGroupMembers": list(group_members) if grouped else [],
+                    "mergeGroupActiveMembers": list(group_active_members) if grouped else [],
+                    "mergeGroupOwnershipMembers": [],
+                    "mergeGroupOwnershipVerified": False if grouped else None,
+                    "blockers": ["provider-trip-ownership-missing"],
+                }
             if role == "austria" and len(components) > 1:
                 scope_evidence = scope_evidence | {
                     "supported": False, "productionEvidenceVerified": False,
@@ -516,6 +728,7 @@ def make_evidence(release, repository, metadata):
                 semantic_evidence = source_semantic_evidence(
                     key, {"sha256": entry["sha256"]} | observed,
                     raw_input, config, dependencies, release,
+                    reuse_cached=reuse_cached_semantics,
                 )
             sources[key] = archive_fields(observed | {"sha256": entry["sha256"]}) | {
                 "components": components,
@@ -546,6 +759,18 @@ def make_evidence(release, repository, metadata):
                 + (["SCOPED_UPDATE"] if scope else []),
                 "limitations": limitations,
             }
+            emit_event(
+                "PROGRESS",
+                operation="bootstrap-providers",
+                stage="baseline-bootstrap",
+                release_id=release.name,
+                provider_id=key,
+                details={
+                    "providerIndex": provider_index,
+                    "providerCount": len(provenance),
+                    "state": "completed",
+                },
+            )
             artifact_adapter = adapter_for_source(key, config)
             if artifact_adapter is not None:
                 sources[key]["artifactAdapter"] = artifact_adapter.adapter_id
@@ -647,13 +872,23 @@ def make_evidence(release, repository, metadata):
     return result
 
 
-def bootstrap(release, repository):
+def bootstrap(
+    release, repository, *, verified_candidate_integrity=None,
+    reuse_cached_semantics=False, database_seal=None,
+):
     validate_release(release)
     path = release / "release-metadata.json"
     metadata = read_object(path)
     if "incrementalBuild" in metadata:
         raise ValueError("incremental baseline already exists")
-    evidence = make_evidence(release, repository, metadata)
+    evidence = make_evidence(
+        release,
+        repository,
+        metadata,
+        verified_candidate_integrity=verified_candidate_integrity,
+        reuse_cached_semantics=reuse_cached_semantics,
+        database_seal=database_seal,
+    )
     metadata["incrementalBuild"] = evidence
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".incremental-baseline-",
                                      dir=release, delete=False) as stream:
