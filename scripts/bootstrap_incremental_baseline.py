@@ -368,7 +368,10 @@ def source_semantic_evidence(
             provider_id=source_id,
             details={
                 "cacheStatus": "verified-hit" if cached_primary is not None else "unverified-miss",
-                "state": "reusing" if cached_primary is not None else "not-recomputed",
+                "state": (
+                    "reusing" if cached_primary is not None else
+                    "not-recomputed" if reuse_cached else "recomputing"
+                ),
             },
         )
         if cached_primary is not None:
@@ -474,9 +477,24 @@ def source_semantic_evidence(
         )
 
 
+def _database_window(state):
+    valid_from = state.get("validFrom")
+    valid_through = state.get("validThrough")
+    if not isinstance(valid_from, str) or not isinstance(valid_through, str):
+        return None
+    try:
+        lower = date.fromisoformat(valid_from)
+        upper = date.fromisoformat(valid_through)
+    except ValueError:
+        return None
+    if lower > upper:
+        return None
+    return {"validFrom": lower.isoformat(), "validThrough": upper.isoformat()}
+
+
 def make_evidence(
     release, repository, metadata, *, verified_candidate_integrity=None,
-    reuse_cached_semantics=False, database_seal=None,
+    reuse_cached_semantics=False, database_seal=None, provider_ids=None,
 ):
     from scripts.artifact_reuse_evidence import generator_receipt
     from scripts.scoped_provider_operations import (
@@ -492,6 +510,19 @@ def make_evidence(
         if key in provenance and provenance[key]["sha256"] != value["sha256"]:
             raise ValueError(f"conflicting release provenance for {key}")
         provenance[key] = value
+    skipped_sources = metadata.get("skippedSources", {})
+    if not isinstance(skipped_sources, dict):
+        raise ValueError("release skipped-source evidence is invalid")
+    if provider_ids is None:
+        selected_provider_ids = None
+    else:
+        selected_provider_ids = set(provider_ids)
+        unknown_provider_ids = selected_provider_ids - provenance.keys() - skipped_sources.keys()
+        if unknown_provider_ids:
+            raise ValueError(
+                "incremental capability selection names unknown release sources: "
+                + ", ".join(sorted(unknown_provider_ids))
+            )
     registry = source_registry(repository)
     registry.update(configured_artifact_sources(repository, registry))
     generator_hashes = fingerprints(GENERATORS, repository / "scripts")
@@ -620,6 +651,7 @@ def make_evidence(
                 raise ValueError(f"accepted digest differs from release provenance for {key}")
             config = registry.get(key, {})
             role, expects_sql_trips = source_role(key, config)
+            detailed_capability = selected_provider_ids is None or key in selected_provider_ids
             group_members = configured_group_members(registry, key)
             grouped = len(group_members) > 1
             group_active_members = tuple(sorted(
@@ -633,7 +665,14 @@ def make_evidence(
                 release_id=release.name,
                 provider_id=key,
             ):
-                if grouped and has_trip_rows:
+                if not detailed_capability:
+                    ownership_result = {
+                        "verified": False,
+                        "reasons": ["provider-not-selected-for-incremental-capability"],
+                        "entityCounts": {},
+                        "cities": [],
+                    }
+                elif grouped and has_trip_rows:
                     ownership_members = tuple(
                         member for member in group_members
                         if member in provider_ids_with_entities
@@ -656,8 +695,12 @@ def make_evidence(
                 release_id=release.name,
                 provider_id=key,
             ):
-                dates = witness_dates(connection, key) if owned else []
-                window = published_window(connection, key, state, dates)
+                if detailed_capability:
+                    dates = witness_dates(connection, key) if owned else []
+                    window = published_window(connection, key, state, dates)
+                else:
+                    dates = []
+                    window = _database_window(state) if expects_sql_trips else None
             components = {}
             for item in observed.get("componentSources", []):
                 component = item["componentID"]
@@ -692,7 +735,7 @@ def make_evidence(
                     verified_group_ownership=ownership_result if grouped else None,
                     verified_ownership=ownership_result,
                     active_group_members=ownership_members if grouped else None,
-                ) if has_trip_rows else {
+                ) if has_trip_rows and detailed_capability else {
                     "schemaVersion": 1,
                     "importerFamily": config.get("kind", "unclassified"),
                     "implementationSupported": False,
@@ -700,7 +743,7 @@ def make_evidence(
                     "productionEvidenceVerified": False,
                     "supported": False,
                     "ownership": ownership_result,
-                    "calendarWindowVerified": window is not None,
+                    "calendarWindowVerified": detailed_capability and window is not None,
                     "generatorInputSHA256": receipt.get("sha256"),
                     "acceptedInputSHA256": entry["sha256"],
                     "dependencyFingerprints": dependencies,
@@ -710,7 +753,10 @@ def make_evidence(
                     "mergeGroupActiveMembers": list(group_active_members) if grouped else [],
                     "mergeGroupOwnershipMembers": [],
                     "mergeGroupOwnershipVerified": False if grouped else None,
-                    "blockers": ["provider-trip-ownership-missing"],
+                    "blockers": [
+                        "provider-trip-ownership-missing" if detailed_capability
+                        else "provider-not-selected-for-incremental-capability"
+                    ],
                 }
             if role == "austria" and len(components) > 1:
                 scope_evidence = scope_evidence | {
@@ -745,7 +791,7 @@ def make_evidence(
                 semantic_evidence = source_semantic_evidence(
                     key, {"sha256": entry["sha256"]} | observed,
                     raw_input, config, dependencies, release,
-                    reuse_cached=reuse_cached_semantics,
+                    reuse_cached=(reuse_cached_semantics or not detailed_capability),
                 )
             sources[key] = archive_fields(observed | {"sha256": entry["sha256"]}) | {
                 "components": components,
@@ -892,6 +938,7 @@ def make_evidence(
 def bootstrap(
     release, repository, *, verified_candidate_integrity=None,
     reuse_cached_semantics=False, database_seal=None, publish_metadata=True,
+    provider_ids=None,
 ):
     validate_release(release)
     path = release / "release-metadata.json"
@@ -905,6 +952,7 @@ def bootstrap(
         verified_candidate_integrity=verified_candidate_integrity,
         reuse_cached_semantics=reuse_cached_semantics,
         database_seal=database_seal,
+        provider_ids=provider_ids,
     )
     if not publish_metadata:
         return evidence

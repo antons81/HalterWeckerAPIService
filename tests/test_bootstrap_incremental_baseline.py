@@ -353,3 +353,80 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(artifact_plan["operation"], Operation.SCOPED_UPDATE)
         self.assertNotEqual(artifact_plan["sqliteOperation"], Operation.FULL_REBUILD)
         self.assertIn("kyiv:supplemental-stop-catalog", artifact_plan["artifactSources"])
+
+    def test_selective_bootstrap_only_scans_selected_provider_ownership(self):
+        f = fixtures.UnifiedSQLiteTests("test_noop_and_preserved_stale")
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        metadata_path = f.release / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata.pop("incrementalBuild")
+        metadata.update(stopManifestVersion="fixture", inputProvenance={
+            "kyiv:supplemental-stop-catalog": {"sha256": sha("catalog")},
+        })
+        metadata_path.write_text(json.dumps(metadata))
+        stop_data = f.release / "stop-data"
+        stop_data.mkdir()
+        (stop_data / "manifest.json").write_text(json.dumps(metadata | {"version": "fixture"}))
+        provenance = stop_data / "provenance"
+        provenance.mkdir()
+        (provenance / "input-artifacts.json").write_text(json.dumps({
+            "sources": {key: {"sha256": entry["sha256"]} for key, entry in f.sources.items()},
+        }))
+        (f.release / "gtfs-artifacts.json").write_text(json.dumps({"external": {
+            key: {"sha256": entry["sha256"]} for key, entry in f.sources.items()
+        }}))
+        with sqlite3.connect(f.db) as sql:
+            sql.executemany("INSERT INTO metadata VALUES(?,?)", [
+                ("releaseID", f.release.name), ("stopDataReleaseID", f.release.name),
+                ("stopDataManifestVersion", "fixture"),
+                ("validFrom", "2026-12-01"), ("validThrough", "2026-12-31"),
+            ])
+
+        from scripts import scoped_provider_operations
+
+        ownership_calls = []
+        original_ownership = scoped_provider_operations.ownership_evidence
+
+        def capture_ownership(connection, provider_id):
+            ownership_calls.append(provider_id)
+            return original_ownership(connection, provider_id)
+
+        with patch.object(scoped_provider_operations, "ownership_evidence", side_effect=capture_ownership):
+            evidence = bootstrap.bootstrap(
+                f.release,
+                Path(__file__).resolve().parents[1],
+                provider_ids={"germany"},
+                publish_metadata=False,
+            )
+
+        self.assertIn("germany", ownership_calls)
+        self.assertNotIn("cta-chicago", ownership_calls)
+        self.assertEqual(evidence["sources"]["cta-chicago"]["operations"], ["REUSE"])
+        self.assertFalse(evidence["sources"]["cta-chicago"]["sqlOwnershipWitness"])
+        self.assertFalse(evidence["sources"]["cta-chicago"]["scopedOperationEvidence"]["supported"])
+        self.assertIn(
+            "provider-not-selected-for-incremental-capability",
+            evidence["sources"]["cta-chicago"]["limitations"],
+        )
+        candidate_payload = json.loads(json.dumps(evidence))
+        candidate_payload["requiredCalendarWindow"] = candidate_payload["databaseWindow"]
+        for source in candidate_payload["sources"].values():
+            source["requiredWindow"] = source["publishedWindow"]
+            source["coverage"] = source["publishedWindow"]
+        baseline = Manifest.parse(evidence, baseline=True)
+        inventory = set(evidence["sources"])
+        unchanged_plan = build_plan(
+            Manifest.parse(candidate_payload, baseline=False), baseline, inventory, set(),
+        )
+        self.assertEqual(unchanged_plan["operation"], Operation.NOOP)
+
+        candidate_payload["sources"]["cta-chicago"]["sha256"] = sha("changed unselected input")
+        changed_plan = build_plan(
+            Manifest.parse(candidate_payload, baseline=False), baseline, inventory, set(),
+        )
+        self.assertEqual(changed_plan["operation"], Operation.FULL_REBUILD)
+        self.assertIn(
+            "cta-chicago:operation-not-proven-by-bootstrap",
+            changed_plan["fullRebuildReasons"],
+        )

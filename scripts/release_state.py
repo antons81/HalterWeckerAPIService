@@ -464,6 +464,7 @@ def _bootstrap_transition(
     reuse_cached_semantics: bool = False,
     publish_metadata: bool = True,
     metadata_bytes_out: dict[str, bytes] | None = None,
+    provider_ids: set[str] | None = None,
 ) -> dict[str, object]:
     from scripts.bootstrap_incremental_baseline import bootstrap
     from scripts.incremental_build_planner import Manifest
@@ -515,6 +516,7 @@ def _bootstrap_transition(
         reuse_cached_semantics=reuse_cached_semantics,
         database_seal=database_seal,
         publish_metadata=publish_metadata,
+        provider_ids=provider_ids,
     )
     Manifest.parse(evidence, baseline=True)
     metadata["incrementalBuild"] = evidence
@@ -541,6 +543,16 @@ def _bootstrap_transition(
     previous_files[relative] = expected_entry
     _ensure_integrity_compatible({**stored, "files": previous_files}, current)
     return current
+
+
+def _configured_incremental_provider_ids() -> set[str] | None:
+    raw = os.environ.get("HALTEWECKER_INCREMENTAL_PROVIDER_IDS")
+    if raw is None:
+        return None
+    values = [item.strip() for item in raw.split(",")]
+    if not values or any(not item for item in values) or len(set(values)) != len(values):
+        raise ResumeError("HALTEWECKER_INCREMENTAL_PROVIDER_IDS must contain unique nonempty source IDs")
+    return set(values)
 
 
 _ACTIVE_RESEAL_SCHEMA = 1
@@ -790,7 +802,13 @@ def _sqlite_identity(path: Path) -> dict[str, int]:
     }
 
 
-def bootstrap_active_release(data_root: Path, release_id: str, repository: Path) -> str:
+def bootstrap_active_release(
+    data_root: Path,
+    release_id: str,
+    repository: Path,
+    *,
+    provider_ids: set[str] | None = None,
+) -> str:
     from scripts.disk_budget import MINIMUM_FREE_GIB, operation_context
 
     _validate_release_id(release_id)
@@ -840,6 +858,7 @@ def bootstrap_active_release(data_root: Path, release_id: str, repository: Path)
                         reuse_cached_semantics=False,
                         publish_metadata=False,
                         metadata_bytes_out=prepared_metadata,
+                        provider_ids=provider_ids,
                     )
                 if _sqlite_identity(release_dir / "departures.sqlite") != sqlite_identity:
                     raise ResumeError("active SQLite changed during baseline bootstrap")
@@ -915,7 +934,12 @@ def write_state(
             stage="baseline-bootstrap",
             release_id=release_id,
         ):
-            candidate_integrity = _bootstrap_transition(release_dir, bootstrap_repository, previous)
+            candidate_integrity = _bootstrap_transition(
+                release_dir,
+                bootstrap_repository,
+                previous,
+                provider_ids=_configured_incremental_provider_ids(),
+            )
     elif STAGE_ORDER[completed_stage] >= STAGE_ORDER["candidate-validation"]:
         candidate_integrity = _candidate_integrity_evidence(release_dir, completed_stage)
         if previous is not None:
@@ -1568,6 +1592,10 @@ def _build_parser() -> argparse.ArgumentParser:
     bootstrap_active_parser.add_argument("--data-root", type=Path, required=True)
     bootstrap_active_parser.add_argument("--release-id", required=True)
     bootstrap_active_parser.add_argument("--repository", type=Path, required=True)
+    bootstrap_active_parser.add_argument(
+        "--provider-ids",
+        help="comma-separated sources that require detailed incremental capability evidence",
+    )
     return parser
 
 
@@ -1589,7 +1617,18 @@ def main() -> int:
 
         if args.command == "bootstrap-active":
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-            result = bootstrap_active_release(args.data_root, args.release_id, args.repository)
+            provider_ids = None
+            if args.provider_ids is not None:
+                values = [item.strip() for item in args.provider_ids.split(",")]
+                if not values or any(not item for item in values) or len(set(values)) != len(values):
+                    parser.error("--provider-ids must contain unique nonempty source IDs")
+                provider_ids = set(values)
+            result = bootstrap_active_release(
+                args.data_root,
+                args.release_id,
+                args.repository,
+                provider_ids=provider_ids,
+            )
             print(json.dumps({"releaseID": args.release_id, "baseline": result}, separators=(",", ":")))
             return 0
 

@@ -275,11 +275,17 @@ class ReleaseStateTests(unittest.TestCase):
                           side_effect=track_stop_data), \
              patch.object(bootstrap_incremental_baseline, "stop_data_artifact_provenance",
                           side_effect=AssertionError("bootstrap must reuse checkpoint digest")), \
-             patch.object(bootstrap_incremental_baseline, "artifact_provenance", side_effect=track_artifact):
+             patch.object(bootstrap_incremental_baseline, "artifact_provenance", side_effect=track_artifact), \
+             patch.object(bootstrap_incremental_baseline, "bootstrap",
+                          wraps=bootstrap_incremental_baseline.bootstrap) as bootstrap_call, \
+             patch.dict(os.environ, {
+                 "HALTEWECKER_INCREMENTAL_PROVIDER_IDS": "germany",
+             }):
             self._write_bootstrap_state()
 
         self.assertEqual(stop_data_calls, [self.candidate / "stop-data"])
         self.assertEqual(database_artifact_calls, [])
+        self.assertEqual(bootstrap_call.call_args.kwargs["provider_ids"], {"germany"})
         self.assertTrue(database_path.is_file())
 
     def test_bootstrap_evidence_is_retained_through_commit(self):
@@ -768,9 +774,12 @@ class ReleaseStateTests(unittest.TestCase):
         database = self.candidate / "departures.sqlite"
         original_database_bytes = database.read_bytes()
         original_database_identity = (database.stat().st_dev, database.stat().st_ino, database.stat().st_size)
+        provider_ids = {"germany"}
         with patch.object(release_state_module, "_bootstrap_transition",
                           side_effect=self._active_bootstrap_transition()):
-            result = bootstrap_active_release(self.root, self.release_id, REPOSITORY_ROOT)
+            result = bootstrap_active_release(
+                self.root, self.release_id, REPOSITORY_ROOT, provider_ids=provider_ids,
+            )
 
         self.assertEqual(result, "published")
         self.assertEqual(json.loads(state_path.read_text())["candidateIntegrity"], integrity)
@@ -790,6 +799,7 @@ class ReleaseStateTests(unittest.TestCase):
             self.assertEqual(repository, REPOSITORY_ROOT.resolve())
             self.assertEqual(previous["completedStage"], "commit")
             self.assertFalse(kwargs["publish_metadata"])
+            self.assertEqual(kwargs["provider_ids"], {"germany"})
             metadata = json.loads((release / "release-metadata.json").read_text())
             metadata["incrementalBuild"] = {"testEvidence": "verified"}
             value = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode()
@@ -826,7 +836,10 @@ class ReleaseStateTests(unittest.TestCase):
              patch.object(release_state_module, "_atomic_publish_reseal_file",
                           side_effect=publish_metadata_then_interrupt):
             with self.assertRaisesRegex(ResumeError, "active baseline bootstrap failed"):
-                bootstrap_active_release(self.root, self.release_id, REPOSITORY_ROOT)
+                bootstrap_active_release(
+                    self.root, self.release_id, REPOSITORY_ROOT,
+                    provider_ids={"germany"},
+                )
 
         self.assertIn("incrementalBuild", json.loads((self.candidate / "release-metadata.json").read_text()))
         self.assertNotEqual(json.loads(state_path.read_text())["candidateIntegrity"], integrity)
