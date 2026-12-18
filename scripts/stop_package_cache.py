@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -79,6 +81,44 @@ class GermanStopPackageCache:
                 digest.update(chunk)
         return digest.hexdigest()
 
+    @staticmethod
+    def _cache_stat(path: Path) -> dict[str, int]:
+        value = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(value.st_mode):
+            raise ValueError("cached package must be a regular file")
+        return {
+            "device": value.st_dev,
+            "inode": value.st_ino,
+            "size": value.st_size,
+            "mode": stat.S_IMODE(value.st_mode),
+            "mtimeNs": value.st_mtime_ns,
+        }
+
+    @classmethod
+    def _matches_cache_stat(cls, path: Path, expected: object) -> bool:
+        if not isinstance(expected, dict):
+            return False
+        try:
+            return cls._cache_stat(path) == expected
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _write_receipt(path: Path, receipt: dict) -> None:
+        descriptor, name = tempfile.mkstemp(prefix=".cache-receipt-", dir=path.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor = -1
+                json.dump(receipt, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            temporary.unlink(missing_ok=True)
+
     def load(self, key: str, output: Path):
         entry = self.root / key
         receipt_path = entry / RECEIPT
@@ -93,8 +133,16 @@ class GermanStopPackageCache:
                 return None, "receipt-mismatch"
             files = receipt["files"]
             package_stops_path = entry / PACKAGE_STOPS
-            if self._digest(package_stops_path) != receipt["packageStopsSHA256"]:
-                return None, "package-stops-checksum"
+            file_stats = receipt.get("fileStats")
+            stats_valid = isinstance(file_stats, dict) and self._matches_cache_stat(
+                package_stops_path, file_stats.get(PACKAGE_STOPS),
+            )
+            if not stats_valid:
+                if self._digest(package_stops_path) != receipt["packageStopsSHA256"]:
+                    return None, "package-stops-checksum"
+                file_stats = dict(file_stats) if isinstance(file_stats, dict) else {}
+                file_stats[PACKAGE_STOPS] = self._cache_stat(package_stops_path)
+                receipt["fileStats"] = file_stats
             package_stops = json.loads(gzip.decompress(package_stops_path.read_bytes()))
             manifest = receipt["manifest"]
             skipped = receipt["skippedStopCount"]
@@ -131,8 +179,14 @@ class GermanStopPackageCache:
                 if target.parent.is_symlink():
                     raise ValueError("unsafe package output directory")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if source.is_symlink() or not source.is_file() or self._digest(source) != expected:
-                    raise ValueError("cached package checksum mismatch")
+                if source.is_symlink() or not source.is_file():
+                    raise ValueError("cached package is missing or unsafe")
+                expected_stat = file_stats.get(relative) if isinstance(file_stats, dict) else None
+                if not self._matches_cache_stat(source, expected_stat):
+                    if self._digest(source) != expected:
+                        raise ValueError("cached package checksum mismatch")
+                    file_stats = dict(file_stats) if isinstance(file_stats, dict) else {}
+                    file_stats[relative] = self._cache_stat(source)
                 if target.exists() or target.is_symlink():
                     raise ValueError("stop package target already exists")
                 if self.copy_on_restore:
@@ -144,6 +198,11 @@ class GermanStopPackageCache:
                         raise OSError("stop package cache is on another filesystem")
                     os.link(source, target)
                     linked.append(target)
+                    if not self._matches_cache_stat(target, file_stats.get(relative)):
+                        raise ValueError("linked package differs from the immutable cache entry")
+            if receipt.get("fileStats") != file_stats:
+                receipt["fileStats"] = file_stats
+                self._write_receipt(receipt_path, receipt)
             return (manifest, skipped, package_stops), "hit"
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             for target in locals().get("linked", []):
@@ -180,6 +239,7 @@ class GermanStopPackageCache:
         temporary = Path(tempfile.mkdtemp(prefix=".stop-packages-", dir=self.root))
         try:
             files = {}
+            file_stats = {}
             for source in sources:
                 if source.is_symlink() or not source.is_file():
                     raise ValueError("generated stop package is not a regular file")
@@ -189,6 +249,7 @@ class GermanStopPackageCache:
                 os.chmod(source, 0o444)
                 os.link(source, target)
                 files[relative] = self._digest(target)
+                file_stats[relative] = self._cache_stat(target)
             if not files:
                 raise ValueError("German stop package generation produced no cacheable files")
             package_stops_path = temporary / PACKAGE_STOPS
@@ -196,10 +257,12 @@ class GermanStopPackageCache:
                 stream.write(compressed_stops)
                 stream.flush()
                 os.fsync(stream.fileno())
+            file_stats[PACKAGE_STOPS] = self._cache_stat(package_stops_path)
             receipt = {
                 "schemaVersion": SCHEMA_VERSION,
                 "key": key,
                 "files": files,
+                "fileStats": file_stats,
                 "manifest": manifest,
                 "skippedStopCount": skipped_stop_count,
                 "packageStopsSHA256": self._digest(package_stops_path),
@@ -219,3 +282,106 @@ class GermanStopPackageCache:
         except BaseException:
             shutil.rmtree(temporary)
             raise
+
+    def route_catalog_key(
+        self,
+        source_sha256: str,
+        included_stop_ids,
+        generator_version: int,
+    ) -> str:
+        if len(source_sha256) != 64:
+            raise ValueError("route catalog requires the verified source SHA-256")
+        int(source_sha256, 16)
+        digest = hashlib.sha256()
+        digest.update(b"haltewecker-german-route-catalog-v1\0")
+        digest.update(source_sha256.encode("ascii"))
+        digest.update(b"\0")
+        digest.update(str(generator_version).encode("ascii"))
+        for stop_id in sorted({str(value) for value in included_stop_ids}):
+            digest.update(b"\n")
+            digest.update(stop_id.encode("utf-8"))
+        return digest.hexdigest()
+
+    def load_route_catalog(
+        self,
+        source_sha256: str,
+        included_stop_ids,
+        generator_version: int,
+    ):
+        try:
+            key = self.route_catalog_key(source_sha256, included_stop_ids, generator_version)
+            path = self.root / "route-catalog" / f"{key}.json.gz"
+            if path.is_symlink() or not path.is_file():
+                return None, "not-found"
+            with gzip.open(path, "rt", encoding="utf-8") as stream:
+                payload = json.load(stream)
+            if (
+                not isinstance(payload, dict)
+                or payload.get("schemaVersion") != 1
+                or payload.get("key") != key
+                or payload.get("sourceSHA256") != source_sha256
+                or payload.get("generatorVersion") != generator_version
+                or not isinstance(payload.get("linesByStopID"), dict)
+            ):
+                return None, "receipt-mismatch"
+            lines = payload["linesByStopID"]
+            for stop_id, routes in lines.items():
+                if (
+                    not isinstance(stop_id, str)
+                    or not isinstance(routes, dict)
+                    or any(not isinstance(route_id, str) or not isinstance(line, dict)
+                           for route_id, line in routes.items())
+                ):
+                    return None, "catalog-invalid"
+            return lines, "hit"
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return None, "invalid"
+
+    def store_route_catalog(
+        self,
+        source_sha256: str,
+        included_stop_ids,
+        generator_version: int,
+        lines_by_stop_id,
+    ) -> str:
+        try:
+            key = self.route_catalog_key(source_sha256, included_stop_ids, generator_version)
+            directory = self.root / "route-catalog"
+            directory.mkdir(parents=True, exist_ok=True)
+            if directory.is_symlink():
+                return "unsafe-cache-root"
+            target = directory / f"{key}.json.gz"
+            if target.exists() or target.is_symlink():
+                return "existing-entry"
+            descriptor, name = tempfile.mkstemp(prefix=f".{key}.", suffix=".tmp", dir=directory)
+            temporary = Path(name)
+            try:
+                with os.fdopen(descriptor, "wb") as raw:
+                    descriptor = -1
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+                        with io.TextIOWrapper(compressed, encoding="utf-8") as stream:
+                            json.dump({
+                                "schemaVersion": 1,
+                                "key": key,
+                                "sourceSHA256": source_sha256,
+                                "generatorVersion": generator_version,
+                                "linesByStopID": lines_by_stop_id,
+                            }, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    raw.flush()
+                    os.fsync(raw.fileno())
+                if self._existing_bytes() > self.max_cache_bytes:
+                    return "cache-budget-exceeded"
+                os.chmod(temporary, 0o444)
+                os.replace(temporary, target)
+                directory_descriptor = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(directory_descriptor)
+                finally:
+                    os.close(directory_descriptor)
+                return "stored"
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+                temporary.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError):
+            return "cache-write-failed"

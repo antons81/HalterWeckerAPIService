@@ -183,12 +183,14 @@ class ReuseTests(unittest.TestCase):
             artifacts.execute(self.args)
         self.assertFalse(self.output.exists())
 
-    def test_incompatible_generation_requires_explicit_seed(self):
+    def test_global_manifest_fingerprint_does_not_rebuild_unchanged_sources(self):
         self.payload["sharedInputsFingerprint"] = sha("changed global dependencies")
         self.write_inputs()
         with patch.object(artifacts, "run_guarded", side_effect=AssertionError("silent rebuild")):
-            with self.assertRaisesRegex(artifacts.BuildBlocked, "explicit detached artifact seed"):
-                artifacts.execute(self.args)
+            report, status = artifacts.execute(self.args)
+        self.assertEqual(status, 0)
+        self.assertEqual(report["metrics"]["sources_reused"], len(self.payload["sources"]))
+        self.assertEqual(report["metrics"]["artifacts_rebuilt"], 0)
         self.assertFalse(self.output.exists())
 
     def test_disk_shortage_and_interrupted_renderer_leave_no_workspace(self):

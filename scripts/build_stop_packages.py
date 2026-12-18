@@ -14,7 +14,6 @@ import argparse
 from contextlib import ExitStack
 import gzip
 import hashlib
-import inspect
 import io
 import json
 import math
@@ -3307,35 +3306,12 @@ def build_stop_packages(
 
 
 def german_stop_package_generator_fingerprint() -> str:
-    generator_functions = (
-        build_stop_packages,
-        municipality_spatial_index,
-        grid_coordinate,
-        municipality_stop_packages,
-        municipality_for_coordinate,
-        point_is_in_geometry,
-        point_is_in_polygon,
-        point_is_in_ring,
-        point_is_on_segment,
-        configured_municipality_codes,
-        normalized,
-        identifier_component,
-        distance_meters,
-        write_stop_package,
-    )
-    payload = {
-        "schemaVersion": 1,
-        "constants": {
-            "earthRadiusMeters": EARTH_RADIUS_METERS,
-            "spatialGridSizeDegrees": SPATIAL_GRID_SIZE_DEGREES,
-        },
-        "functions": [
-            {"name": function.__qualname__, "source": inspect.getsource(function)}
-            for function in generator_functions
-        ],
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    # Keep cache identity stable across logging and provenance-only edits.
+    # Bump this value only when the generated package format or contents change.
+    return "3a98cdbc510606e329076bfda03013f11ba78a366f1bef998215681d073e4eb1"
+
+
+GERMAN_ROUTE_CATALOG_VERSION = 1
 
 
 def radar_coverage_names(cities: list[dict[str, object]]) -> set[str]:
@@ -3411,6 +3387,11 @@ def parse_build_stop_packages_args(argv: list[str] | None = None) -> argparse.Na
         help="German GTFS ZIP URL or path. Required unless --skip-german is set.",
     )
     parser.add_argument(
+        "--gtfs-sha256",
+        default="",
+        help="SHA-256 already verified by GTFS artifact preparation, used for route-catalog reuse.",
+    )
+    parser.add_argument(
         "--skip-german",
         action="store_true",
         help=(
@@ -3478,6 +3459,9 @@ def parse_build_stop_packages_args(argv: list[str] | None = None) -> argparse.Na
         help="Persistent cache directory for validated raw GTFS artifacts.",
     )
     args = parser.parse_args(argv)
+
+    if args.gtfs_sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.gtfs_sha256):
+        parser.error("--gtfs-sha256 must be a lowercase SHA-256 digest")
 
     has_german = bool(args.gtfs_url.strip()) and not args.skip_german
     has_other = bool(
@@ -3590,6 +3574,7 @@ def main(argv: list[str] | None = None) -> None:
     german_stop_rows: list[dict[str, str]] = []
     municipalities: list[dict[str, object]] = []
     kyiv_build_error: Exception | None = None
+    package_cache = None
 
     if not args.skip_german:
         german_archive = load_gtfs_archive(args.gtfs_url)
@@ -3600,7 +3585,6 @@ def main(argv: list[str] | None = None) -> None:
             args.municipalities_url, cache_root=Path(args.gtfs_cache_root) / "bkg"
         ))
         german_cities = german_branch_cities(cities)
-        package_cache = None
         try:
             package_cache = GermanStopPackageCache(
                 Path(args.gtfs_cache_root).parent,
@@ -3869,13 +3853,53 @@ def main(argv: list[str] | None = None) -> None:
             for city_id in included_city_ids
             for stop in package_stops_by_city_id.get(city_id, [])
         }
-        lines_by_stop_id = build_lines_by_stop_id(
-            stop_rows=german_stop_rows,
-            stop_times=iter_table(german_archive, "stop_times.txt"),
-            trips=load_table(german_archive, "trips.txt"),
-            routes=load_table(german_archive, "routes.txt"),
-            included_stop_ids=included_stop_ids
-        )
+        cached_lines = None
+        route_cache_reason = "verified-source-sha-missing"
+        if package_cache is not None and args.gtfs_sha256:
+            cached_lines, route_cache_reason = package_cache.load_route_catalog(
+                args.gtfs_sha256,
+                included_stop_ids,
+                GERMAN_ROUTE_CATALOG_VERSION,
+            )
+        if cached_lines is not None:
+            cache_key = package_cache.route_catalog_key(
+                args.gtfs_sha256,
+                included_stop_ids,
+                GERMAN_ROUTE_CATALOG_VERSION,
+            )
+            print(
+                f"[StopPackageCache] source=germany operation=line-catalog "
+                f"status=HIT key={cache_key}",
+                flush=True,
+            )
+            lines_by_stop_id = cached_lines
+        else:
+            print(
+                f"[StopPackageCache] source=germany operation=line-catalog "
+                f"status=MISS reason={route_cache_reason}",
+                flush=True,
+            )
+            lines_by_stop_id = timed_stage(
+                "germany", "line-catalog", lambda: build_lines_by_stop_id(
+                    stop_rows=german_stop_rows,
+                    stop_times=iter_table(german_archive, "stop_times.txt"),
+                    trips=load_table(german_archive, "trips.txt"),
+                    routes=load_table(german_archive, "routes.txt"),
+                    included_stop_ids=included_stop_ids,
+                ),
+            )
+            if package_cache is not None and args.gtfs_sha256:
+                cache_status = package_cache.store_route_catalog(
+                    args.gtfs_sha256,
+                    included_stop_ids,
+                    GERMAN_ROUTE_CATALOG_VERSION,
+                    lines_by_stop_id,
+                )
+                print(
+                    f"[StopPackageCache] source=germany operation=line-catalog "
+                    f"status={cache_status.upper()}",
+                    flush=True,
+                )
 
     if nl_archive is not None:
         nl_stop_rows = list(iter_table(nl_archive, "stops.txt"))

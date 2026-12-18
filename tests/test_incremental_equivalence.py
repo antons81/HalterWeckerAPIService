@@ -538,17 +538,20 @@ class SequentialEquivalenceTests(unittest.TestCase):
 
         for index in range(1, 31):
             before = fixtures.content(f.db)
+            previous_cta_source = None
+            if index == 9:
+                previous_cta_source = dict(f.sources["cta-chicago"])
             removal = []
             scenario = {
                 1: "no-op", 2: "calendar", 3: "preserved-stale", 4: "source-recovered",
                 5: "shrink", 6: "remove", 7: "add", 8: "multiple", 9: "ownership-blocked",
-                10: "global-blocked", 11: "no-op",
+                10: "schema-blocked", 11: "no-op",
             }.get(index, "repeat")
             if index == 2:
-                f.sources["cta-chicago"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+                f.set_calendar_evidence("cta-chicago", window("2026-12-01", "2026-12-16"))
             elif index == 3:
                 f.sources["cta-chicago"].update(status="preserved-stale", httpStatus=503)
-            elif index in (4, 5, 8) or index >= 12:
+            elif index in (4, 5, 8, 9) or index >= 12:
                 f.set_feed("cta-chicago", {4: 800, 5: 5, 8: 70}.get(index, 30), str(index))
                 if index == 8:
                     f.set_feed("stm-montreal", 240, str(index))
@@ -561,21 +564,37 @@ class SequentialEquivalenceTests(unittest.TestCase):
             if index == 9:
                 overrides["ownershipVerified"] = False
             if index == 10:
-                overrides["importerFingerprint"] = sha("incompatible importer")
+                overrides["databaseSchemaFingerprint"] = sha("incompatible SQLite schema")
             # Keep the source evidence complete and avoid overriding evidence() defaults in place.
             f.write_inputs(removedSources=removal)
             if index in (9, 10):
                 payload = json.loads(f.input.read_text())
                 payload.update(overrides)
                 f.input.write_text(json.dumps(payload))
+            if index == 9:
+                with sqlite3.connect(f.db) as connection:
+                    connection.execute(
+                        "DELETE FROM provider_entities WHERE provider_id='cta-chicago'"
+                    )
+                before = fixtures.content(f.db)
             f.args.output = f.root / f"cycle-{index:02}"
-            if index in (6, 9, 10):
+            if index in (9, 10):
                 with self.assertRaises(stage.BuildBlocked) as blocked:
                     stage.execute(f.args)
-                expected_reason = "removal-not-proven-by-bootstrap" if index == 6 else "full rebuild"
+                expected_reason = (
+                    "SQLite worker failed"
+                    if index == 9 else "full rebuild"
+                )
                 self.assertIn(expected_reason, str(blocked.exception))
                 self.assertEqual(fixtures.content(f.db), before)
                 self.assertFalse(f.args.output.exists())
+                if index == 9:
+                    f.sources["cta-chicago"] = previous_cta_source
+                    f.db.unlink()
+                    f.make_full(f.db, f.sources)
+                    f.save_baseline(release=f.db.parent)
+                    f.baseline_sha = fixtures.content(f.db)
+                    f.write_inputs()
                 with closing(stage.open_readonly(f.db)) as sql:
                     stats = stage.database_stats(sql)
                 journal.append({"cycle": index, "scenario": scenario, "status": "BLOCKED",

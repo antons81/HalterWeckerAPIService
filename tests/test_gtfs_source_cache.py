@@ -11,7 +11,7 @@ import unittest
 import urllib.error
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import sys
 
@@ -137,6 +137,26 @@ class GTFSCacheRootTests(unittest.TestCase):
 
 
 class GTFSArtifactCacheTests(unittest.TestCase):
+    def test_unchanged_validated_archive_skips_full_zip_revalidation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.zip"
+            write_gtfs(source)
+            cache = GTFSArtifactCache(root / "cache")
+            with patch(
+                "gtfs_source_cache.urllib.request.urlopen",
+                return_value=FakeResponse(source.read_bytes()),
+            ):
+                result = cache.resolve(
+                    "fixture", "https://example.test/feed.zip", force_download=True,
+                )
+
+            self.assertEqual(result.status, "updated")
+            self.assertIn("fileIdentity", result.state)
+            self.assertTrue(cache._state_artifact_is_valid(result.path, result.state))
+            with patch("gtfs_source_cache.validate_gtfs_archive", side_effect=AssertionError):
+                self.assertTrue(cache.validate_cached_archive("fixture"))
+
     def test_resolution_reports_provider_without_credentials(self):
         import contextlib
 

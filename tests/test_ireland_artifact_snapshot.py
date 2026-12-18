@@ -102,10 +102,11 @@ class IrelandArtifactSnapshotTests(unittest.TestCase):
                 (payload["sha256"], payload["size"]),
                 artifact_provenance(Path(payload["path"])),
             )
-            self.assertEqual(
-                set(payload),
-                {"path", "status", "sha256", "size"},
+            self.assertTrue(
+                {"path", "status", "sha256", "size"}.issubset(payload)
             )
+            self.assertIn(payload["validation"], {"passed", "unknown"})
+            self.assertIn("fileIdentity", payload)
 
     def test_manifest_payload_points_to_release_local_ireland_archive(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -559,6 +560,23 @@ class IrelandArtifactSnapshotTests(unittest.TestCase):
             (destination_parent / "ireland").symlink_to(source)
             with self.assertRaisesRegex(ValueError, "already exists"):
                 capture_ireland_snapshot(source, destination_release)
+
+    def test_release_snapshot_reference_can_skip_rehash_after_earlier_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = self._source(root)
+            release = root / "releases" / "release-a"
+            release.mkdir(parents=True)
+            snapshot = capture_ireland_snapshot(source, release)
+            digest, size = artifact_provenance(snapshot.path)
+            entry = {"path": str(snapshot.path), "sha256": digest, "size": size}
+
+            with mock.patch.object(
+                ireland_artifact_snapshot,
+                "_directory_provenance_fd",
+                side_effect=AssertionError("snapshot bytes were re-read"),
+            ):
+                validate_ireland_release_snapshot(entry, release, verify_content=False)
 
     def test_intermediate_parent_symlink_is_rejected_for_capture_and_validation(
         self,

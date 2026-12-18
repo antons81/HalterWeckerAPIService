@@ -540,9 +540,36 @@ def make_evidence(
         has_checkpoint = name in verified_files
         if path.is_file() or (
             path.is_dir()
-            and (has_checkpoint or any(item.is_file() for item in path.rglob("*")))
+            and (name == "stop-data" or has_checkpoint or any(item.is_file() for item in path.rglob("*")))
         ):
             checkpoint = verified_files.get(name)
+            if name == "stop-data":
+                tree_identity = checkpoint.get("treeIdentity") if isinstance(checkpoint, dict) else None
+                size = checkpoint.get("size") if isinstance(checkpoint, dict) else None
+                if not isinstance(tree_identity, str):
+                    from scripts.release_state import _validate_integrity_tree
+
+                    measured_size: list[int] = []
+                    tree_identity = _validate_integrity_tree(path, total_size_out=measured_size)
+                    size = measured_size[0]
+                if (not re.fullmatch(r"[0-9a-f]{64}", tree_identity)
+                        or type(size) is not int or size <= 0):
+                    raise ValueError("stop-data checkpoint identity is invalid")
+                assets[name] = {"treeIdentity": tree_identity, "size": size}
+                emit_event(
+                    "PROGRESS",
+                    operation="bootstrap-artifact-checkpoint",
+                    stage="baseline-bootstrap",
+                    release_id=release.name,
+                    details={
+                        "artifact": name,
+                        "cacheStatus": "verified-checkpoint-hit",
+                        "processedBytes": 0,
+                        "totalBytes": size,
+                        "percent": 100.0,
+                    },
+                )
+                continue
             if (
                 isinstance(checkpoint, dict)
                 and isinstance(checkpoint.get("sha256"), str)
@@ -572,10 +599,7 @@ def make_evidence(
                     release_id=release.name,
                     artifact=name,
                 )
-                if name == "stop-data":
-                    checksum, size = stop_data_artifact_provenance(path, progress=progress)
-                else:
-                    checksum, size = artifact_provenance(path, progress=progress)
+                checksum, size = artifact_provenance(path, progress=progress)
             assets[name] = {"sha256": checksum, "size": size}
     if not {"stop-data", "gtfs-artifacts.json"} <= assets.keys():
         raise ValueError("missing mandatory release artifacts")
@@ -584,54 +608,45 @@ def make_evidence(
     city_hash_cache = {}
     database = release / "departures.sqlite"
     assert_sealed(database)
+    if database_seal is None:
+        from scripts.transaction_file_seal import TransactionFileSeal
+
+        database_seal = TransactionFileSeal.capture_identity(database)
     if database_seal is not None:
         database_record = database_seal.record(database)
-        database_checksum, database_size = database_record["sha256"], database_record["size"]
         emit_event(
             "PROGRESS",
-            operation="bootstrap-artifact-hash",
+            operation="bootstrap-database-seal",
             stage="baseline-bootstrap",
             release_id=release.name,
             details={
                 "artifact": "departures.sqlite",
-                "cacheStatus": "verified-transaction-seal-hit",
-                "processedBytes": database_size,
-                "totalBytes": database_size,
+                "cacheStatus": "immutable-file-identity",
+                "processedBytes": 0,
+                "totalBytes": database_record["size"],
                 "percent": 100.0,
             },
         )
-    else:
-        database_progress = ProgressReporter(
-            "bootstrap-artifact-hash",
-            stage="baseline-bootstrap",
-            release_id=release.name,
-            artifact="departures.sqlite",
-        )
-        database_checksum, database_size = artifact_provenance(
-            database, progress=database_progress,
-        )
-    assets["departures.sqlite"] = {"sha256": database_checksum, "size": database_size}
+    assets["departures.sqlite"] = database_record
     with closing(open_readonly(database)) as connection:
         schema_hash = digest(schema(connection), "sqlite-schema")
         state = dict(connection.execute("SELECT key,value FROM metadata"))
         ownership = has_ownership_schema(connection) and connection.execute(
             "SELECT value FROM ownership_metadata WHERE key='schemaVersion'"
         ).fetchone() == (OWNERSHIP_SCHEMA_VERSION,)
-        provider_ids_with_trips: set[str] = set()
-        provider_ids_with_entities: set[str] = set()
-        if ownership:
-            with OperationMonitor(
-                "bootstrap-provider-index",
-                stage="baseline-bootstrap",
-                release_id=release.name,
-            ):
-                for provider_id, entity_type in connection.execute(
-                    "SELECT provider_id, entity_type FROM provider_entities "
-                    "GROUP BY provider_id, entity_type"
-                ):
-                    provider_ids_with_entities.add(str(provider_id))
-                    if entity_type == "trips":
-                        provider_ids_with_trips.add(str(provider_id))
+        provider_trip_rows: dict[str, bool] = {}
+
+        def has_provider_trip_rows(provider_id: str) -> bool:
+            if provider_id not in provider_trip_rows:
+                provider_trip_rows[provider_id] = bool(
+                    ownership and connection.execute(
+                        "SELECT 1 FROM provider_entities "
+                        "WHERE provider_id=? AND entity_type='trips' LIMIT 1",
+                        (provider_id,),
+                    ).fetchone()
+                )
+            return provider_trip_rows[provider_id]
+
         for key, entry in sorted(provenance.items()):
             provider_index = len(sources) + 1
             emit_event(
@@ -657,7 +672,7 @@ def make_evidence(
             group_active_members = tuple(sorted(
                 member for member in group_members if member in provenance
             )) if grouped else ()
-            has_trip_rows = ownership and key in provider_ids_with_trips
+            has_trip_rows = has_provider_trip_rows(key)
             ownership_members: tuple[str, ...] = ()
             with OperationMonitor(
                 "bootstrap-provider-ownership",
@@ -674,8 +689,8 @@ def make_evidence(
                     }
                 elif grouped and has_trip_rows:
                     ownership_members = tuple(
-                        member for member in group_members
-                        if member in provider_ids_with_entities
+                        member for member in group_active_members
+                        if has_provider_trip_rows(member)
                     )
                     ownership_result = group_ownership_results.get(ownership_members)
                     if ownership_result is None:
@@ -730,6 +745,7 @@ def make_evidence(
                     stop_data_sealed="stop-data" in assets,
                     dependency_fingerprints=dependencies,
                     stop_data_sha256=assets.get("stop-data", {}).get("sha256"),
+                    stop_data_identity=assets.get("stop-data", {}).get("treeIdentity"),
                     group_members=group_members if grouped else None,
                     group_active_members=group_active_members if grouped else None,
                     verified_group_ownership=ownership_result if grouped else None,
@@ -749,6 +765,7 @@ def make_evidence(
                     "dependencyFingerprints": dependencies,
                     "stopDataSealed": "stop-data" in assets,
                     "stopDataSHA256": assets.get("stop-data", {}).get("sha256"),
+                    "stopDataIdentity": assets.get("stop-data", {}).get("treeIdentity"),
                     "mergeGroupMembers": list(group_members) if grouped else [],
                     "mergeGroupActiveMembers": list(group_active_members) if grouped else [],
                     "mergeGroupOwnershipMembers": [],
@@ -791,7 +808,9 @@ def make_evidence(
                 semantic_evidence = source_semantic_evidence(
                     key, {"sha256": entry["sha256"]} | observed,
                     raw_input, config, dependencies, release,
-                    reuse_cached=(reuse_cached_semantics or not detailed_capability),
+                    # Full validation has already inspected the archives. Reuse its
+                    # fingerprints when present; never unpack or scan an archive in Bootstrap.
+                    reuse_cached=True,
                 )
             sources[key] = archive_fields(observed | {"sha256": entry["sha256"]}) | {
                 "components": components,
@@ -815,6 +834,7 @@ def make_evidence(
                     "acceptedInputSHA256": entry["sha256"],
                     "publishedWindow": window,
                     "stopDataSHA256": assets.get("stop-data", {}).get("sha256"),
+                    "stopDataIdentity": assets.get("stop-data", {}).get("treeIdentity"),
                 },
                 "operations": (
                     ["REUSE"] if (expects_sql_trips and window) or key == "kyiv:supplemental-stop-catalog" else []

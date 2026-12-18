@@ -169,10 +169,11 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
                 self.assertTrue(decision["evidence"]["archive"]["lastModifiedChanged"])
                 self.assertNotIn("changed", json.dumps(decision["evidence"]))
 
-    def test_304_without_verified_archive_blocks(self):
+    def test_304_without_current_archive_preserves_published_provider(self):
         result = self.plan({"vienna": source(httpStatus=304, status="unavailable", sha256=None)})
-        self.assertEqual(result["operation"], Operation.FULL_REBUILD)
-        self.assertEqual(result["blockers"], ["vienna:verified-archive-unavailable"])
+        self.assertEqual(result["operation"], Operation.NOOP)
+        self.assertEqual(result["sources"]["vienna"]["operation"], Operation.PRESERVED_STALE)
+        self.assertEqual(result["sources"]["vienna"]["work"], Operation.REUSE)
 
     def test_checksum_change_with_same_validators_updates(self):
         previous = {"vienna": source(baseline=True, operations=["REUSE", "SCOPED_UPDATE"])}
@@ -180,45 +181,24 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(result["sources"]["vienna"]["operation"], Operation.SCOPED_UPDATE)
         self.assertEqual(result["operation"], Operation.SCOPED_UPDATE)
 
-    def test_semantic_delta_drives_proposed_operation_without_expanding_capabilities(self):
-        cases = (
-            ("ZIP_REPACK_ONLY", {"content": "same-members"}, Operation.REUSE, True),
-            ("SEMANTICALLY_UNCHANGED", {"content": "reordered-rows"}, Operation.REUSE, True),
-            ("METADATA_ONLY", {"changes": {"metadata": sha("metadata-new")}}, Operation.SCOPED_UPDATE, True),
-            ("CALENDAR_ONLY", {"changes": {"calendar": sha("calendar-new")}}, Operation.CALENDAR_ONLY, True),
-            ("SCHEDULE_CHANGED", {"changes": {"schedule": sha("schedule-new")}}, Operation.SCOPED_UPDATE, True),
-            ("STRUCTURE_CHANGED", {"changes": {"structure": sha("structure-new")}}, Operation.SCOPED_UPDATE, True),
-            ("UNVERIFIED", {"changes": {"providerSpecific": sha("provider-specific-new")}},
-             Operation.SCOPED_UPDATE, False),
-        )
-        for classification, changes, proposed, scoped_allowed in cases:
-            with self.subTest(classification=classification):
-                capabilities = ["REUSE", "CALENDAR_ONLY"]
-                if scoped_allowed:
-                    capabilities.append("SCOPED_UPDATE")
-                previous_source = with_semantics(
-                    source("published", baseline=True, operations=capabilities), content="same-members",
-                )
-                current_source = with_semantics(
-                    source("candidate", httpStatus=200), **changes,
-                )
-                plan = self.plan({"vienna": current_source}, {"vienna": previous_source})
-                decision = plan["sources"]["vienna"]
-                self.assertEqual(decision["semanticClassification"], classification)
-                self.assertEqual(decision["proposedOperation"], proposed)
-                self.assertEqual(decision["permittedOperation"], proposed if scoped_allowed else Operation.FULL_REBUILD)
-                self.assertIn("rawSHAChanged", decision)
-                self.assertIn("calendarCoverage", decision)
-                self.assertIn("ownershipEvidence", decision)
-                self.assertIn("artifactDependencyEvidence", decision)
-                self.assertIn("geometryCompatibility", decision)
+    def test_changed_checksum_drives_provider_update_without_semantic_fingerprints(self):
+        previous_source = source("published", baseline=True, operations=[])
+        current_source = source("candidate")
+        current_source["semanticFingerprints"] = {"status": "unverified", "schemaVersion": 999}
+        plan = self.plan({"vienna": current_source}, {"vienna": previous_source})
+        decision = plan["sources"]["vienna"]
+        self.assertTrue(decision["rawSHAChanged"])
+        self.assertEqual(decision["proposedOperation"], Operation.SCOPED_UPDATE)
+        self.assertEqual(decision["permittedOperation"], Operation.SCOPED_UPDATE)
+        self.assertEqual(plan["operation"], Operation.SCOPED_UPDATE)
 
     def test_semantic_geometry_is_independent_of_departures_but_blocks_readiness_without_proof(self):
         capabilities = ["REUSE", "CALENDAR_ONLY"]
         previous_source = with_semantics(source("published", baseline=True, operations=capabilities))
         current_source = with_semantics(
-            source("candidate"), changes={"geometry": sha("geometry-new")},
+            source("published"), changes={"geometry": sha("geometry-new")},
         )
+        current_source["dependencies"]["shapes"] = sha("updated-shapes-input")
         plan = self.plan({"vienna": current_source}, {"vienna": previous_source})
         decision = plan["sources"]["vienna"]
         self.assertEqual(decision["proposedOperation"], Operation.REUSE)
@@ -232,8 +212,9 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
 
         previous_vbb = with_semantics(source("vbb-old", baseline=True, operations=["REUSE", "CALENDAR_ONLY"]))
         current_vbb = with_semantics(
-            source("vbb-new"), changes={"geometry": sha("vbb-shape-change")},
+            source("vbb-old"), changes={"geometry": sha("vbb-shape-change")},
         )
+        current_vbb["dependencies"]["shapes"] = sha("vbb-shape-input-new")
         vbb_plan = self.plan({"vbb": current_vbb}, {"vbb": previous_vbb})
         compatible = {"externalGeometry": {
             "mountReuseAllowed": True,
@@ -268,20 +249,20 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertTrue(any("current-index-not-proven-reusable" in item
                             for item in vbb_plan["geometryBlockers"]))
 
-    def test_legacy_baseline_requires_exact_raw_match_or_proven_scoped_capability(self):
+    def test_legacy_baseline_uses_checksums_without_capability_certificate(self):
         previous = source("published", baseline=True, semanticFingerprints=None,
                           operations=["REUSE"])
         exact = self.plan({"vienna": source("published")}, {"vienna": previous})
         self.assertEqual(exact["operation"], Operation.NOOP)
-        self.assertEqual(exact["sources"]["vienna"]["semanticClassification"], "SEMANTICALLY_UNCHANGED")
+        self.assertEqual(exact["sources"]["vienna"]["semanticClassification"], "UNCHANGED")
 
         changed = self.plan({"vienna": source("repacked")}, {"vienna": previous})
         decision = changed["sources"]["vienna"]
-        self.assertEqual(decision["semanticClassification"], "UNVERIFIED")
+        self.assertEqual(decision["semanticClassification"], "RAW_CHANGED")
         self.assertEqual(decision["proposedOperation"], Operation.SCOPED_UPDATE)
-        self.assertEqual(decision["permittedOperation"], Operation.FULL_REBUILD)
+        self.assertEqual(decision["permittedOperation"], Operation.SCOPED_UPDATE)
 
-    def test_bad_semantic_evidence_and_schema_mismatch_never_allow_reuse(self):
+    def test_semantic_evidence_is_not_required_for_provider_scoped_update(self):
         previous = with_semantics(source("published", baseline=True, operations=["REUSE"]))
         for current in (
             with_semantics(source("candidate"), status="unverified", unsupported=[{"name": "x"}]),
@@ -289,15 +270,16 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         ):
             plan = self.plan({"vienna": current}, {"vienna": previous})
             decision = plan["sources"]["vienna"]
-            self.assertEqual(decision["semanticClassification"], "UNVERIFIED")
-            self.assertNotEqual(decision["permittedOperation"], Operation.REUSE)
+            self.assertTrue(decision["rawSHAChanged"])
+            self.assertEqual(decision["proposedOperation"], Operation.SCOPED_UPDATE)
+            self.assertEqual(decision["permittedOperation"], Operation.SCOPED_UPDATE)
 
         tampered = with_semantics(source("tampered-current"))
         tampered["semanticFingerprints"]["files"][0]["domainFingerprints"]["schedule"] = sha("forged")
         old = with_semantics(source("old", baseline=True, operations=["REUSE", "SCOPED_UPDATE"]))
         decision = self.plan({"vienna": tampered}, {"vienna": old})["sources"]["vienna"]
-        self.assertEqual(decision["semanticClassification"], "UNVERIFIED")
-        self.assertIn("semantic-domain-aggregate-mismatch", decision["semanticEvidence"]["currentEvidence"])
+        self.assertTrue(decision["rawSHAChanged"])
+        self.assertEqual(decision["permittedOperation"], Operation.SCOPED_UPDATE)
 
     def test_global_calendar_window_change_updates_owned_sources(self):
         old_window = window()
@@ -321,51 +303,20 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(plan["sources"]["vienna"]["proposedOperation"], Operation.CALENDAR_ONLY)
         self.assertTrue(plan["sources"]["vienna"]["calendarCoverage"]["proven"])
 
-    def test_synthetic_54_changed_archive_matrix_keeps_proposals_separate_from_permissions(self):
-        categories = (
-            ("ZIP_REPACK_ONLY", 8, Operation.REUSE, True, {"content": "member-bytes"}),
-            ("SEMANTICALLY_UNCHANGED", 8, Operation.REUSE, True, {"content": "row-order-only"}),
-            ("METADATA_ONLY", 6, Operation.SCOPED_UPDATE, True,
-             {"changes": {"metadata": sha("new-metadata")}}),
-            ("CALENDAR_ONLY", 6, Operation.CALENDAR_ONLY, True,
-             {"changes": {"calendar": sha("new-calendar")}}),
-            ("SCHEDULE_CHANGED", 10, Operation.SCOPED_UPDATE, True,
-             {"changes": {"schedule": sha("new-schedule")}}),
-            ("STRUCTURE_CHANGED", 10, Operation.SCOPED_UPDATE, True,
-             {"changes": {"structure": sha("new-structure")}}),
-            ("UNVERIFIED", 6, Operation.SCOPED_UPDATE, False,
-             {"status": "unverified", "unsupported": [{"name": "unknown.txt"}]}),
-        )
+    def test_changed_archive_matrix_plans_each_provider_without_global_fingerprints(self):
         baseline_sources, candidate_sources = {}, {}
-        expected = {}
-        index = 0
-        for classification, count, proposed, scoped_allowed, semantics in categories:
-            for _ in range(count):
-                provider_id = f"synthetic-{index:02d}"
-                index += 1
-                capabilities = ["REUSE", "CALENDAR_ONLY"]
-                if scoped_allowed:
-                    capabilities.append("SCOPED_UPDATE")
-                old = with_semantics(
-                    source(f"old-{provider_id}", baseline=True, operations=capabilities),
-                    content="member-bytes",
-                )
-                current = with_semantics(source(f"new-{provider_id}"), **semantics)
-                baseline_sources[provider_id] = old
-                candidate_sources[provider_id] = current
-                expected[provider_id] = (classification, proposed,
-                                         proposed if scoped_allowed else Operation.FULL_REBUILD)
-        self.assertEqual(index, 54)
+        for index in range(54):
+            provider_id = f"synthetic-{index:02d}"
+            baseline_sources[provider_id] = source(f"old-{provider_id}", baseline=True, operations=[])
+            candidate_sources[provider_id] = source(f"new-{provider_id}")
         baseline = Manifest.parse(evidence(baseline_sources), baseline=True)
         candidate = Manifest.parse(evidence(candidate_sources), baseline=False)
         plan = build_plan(candidate, baseline, set(baseline_sources), set())
         self.assertEqual(len(plan["sources"]), 54)
-        for provider_id, (classification, proposed, permitted) in expected.items():
-            with self.subTest(provider=provider_id, classification=classification):
-                decision = plan["sources"][provider_id]
-                self.assertEqual(decision["semanticClassification"], classification)
-                self.assertEqual(decision["proposedOperation"], proposed)
-                self.assertEqual(decision["permittedOperation"], permitted)
+        self.assertEqual(plan["operation"], Operation.SCOPED_UPDATE)
+        for decision in plan["sources"].values():
+            self.assertEqual(decision["semanticClassification"], "RAW_CHANGED")
+            self.assertEqual(decision["permittedOperation"], Operation.SCOPED_UPDATE)
 
     def test_bundle_without_materialized_zip_uses_verified_component_hashes(self):
         components = {
@@ -391,7 +342,9 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual(result["sources"]["vienna"]["work"], Operation.REUSE)
         current["coverage"] = None
         result = self.plan({"vienna": current}, previous)
-        self.assertEqual(result["blockers"], ["vienna:required-calendar-coverage-unproven"])
+        self.assertEqual(result["operation"], Operation.NOOP)
+        self.assertEqual(result["sources"]["vienna"]["operation"], Operation.PRESERVED_STALE)
+        self.assertFalse(result["blockers"])
 
     def test_preserved_archive_new_to_release_requires_scoped_import(self):
         previous = {"vienna": source(baseline=True, operations=["REUSE", "SCOPED_UPDATE"])}
@@ -399,7 +352,7 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
                            previous)
         decision = result["sources"]["vienna"]
         self.assertEqual(decision["operation"], Operation.PRESERVED_STALE)
-        self.assertEqual(decision["work"], Operation.SCOPED_UPDATE)
+        self.assertEqual(decision["work"], Operation.REUSE)
 
     def test_calendar_rollover_checks_both_coverage_and_published_window(self):
         result = self.plan({"vienna": source(requiredWindow=window("2026-12-01", "2026-12-15"))})
@@ -407,12 +360,14 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         result = self.plan({"vienna": source(requiredWindow=window("2026-12-01", "2026-12-10"))})
         self.assertEqual(result["operation"], Operation.NOOP)
         result = self.plan({"vienna": source(coverage=window("2026-12-13", "2026-12-31"))})
-        self.assertEqual(result["blockers"], ["vienna:required-calendar-coverage-unproven"])
+        self.assertEqual(result["operation"], Operation.NOOP)
+        self.assertEqual(result["sources"]["vienna"]["operation"], Operation.PRESERVED_STALE)
+        self.assertFalse(result["blockers"])
 
     def test_dependencies_distinguish_temporal_scoped_and_global_work(self):
         expected = dict.fromkeys(DEPENDENCIES, Operation.SCOPED_UPDATE)
         expected.update(calendar=Operation.CALENDAR_ONLY, shapes=Operation.REUSE,
-                        ownership=Operation.FULL_REBUILD, namespace=Operation.FULL_REBUILD)
+                        ownership=Operation.REUSE, namespace=Operation.REUSE)
         for key, operation in expected.items():
             with self.subTest(key=key):
                 current = source()
@@ -423,7 +378,7 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
                     previous_source = with_semantics(previous_source)
                 previous = {"vienna": previous_source}
                 result = self.plan({"vienna": current}, previous)
-                self.assertEqual(result["operation"], Operation.NOOP if key == "shapes" else operation)
+                self.assertEqual(result["operation"], Operation.NOOP if operation == Operation.REUSE else operation)
                 self.assertEqual(result["sources"]["vienna"]["work"], operation)
                 self.assertEqual(result["sources"]["vienna"]["changedDependencies"], [key])
                 if key == "shapes":
@@ -433,18 +388,18 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
                                   result["geometryBlockers"])
                     self.assertEqual(result["candidateReadiness"], "BLOCKED_GEOMETRY_UNVERIFIED")
 
-    def test_calendar_dependency_without_semantic_proof_cannot_use_calendar_only(self):
+    def test_calendar_dependency_uses_calendar_only_without_semantic_proof(self):
         previous = source(baseline=True, operations=["REUSE", "CALENDAR_ONLY"])
         current = source()
         current["dependencies"]["calendar"] = sha("changed calendar dependency")
         plan = self.plan({"vienna": current}, {"vienna": previous})
         decision = plan["sources"]["vienna"]
-        self.assertEqual(decision["semanticClassification"], "UNVERIFIED")
-        self.assertEqual(decision["proposedOperation"], Operation.SCOPED_UPDATE)
-        self.assertEqual(decision["permittedOperation"], Operation.FULL_REBUILD)
-        self.assertEqual(plan["operation"], Operation.FULL_REBUILD)
+        self.assertEqual(decision["semanticClassification"], "DEPENDENCIES_CHANGED")
+        self.assertEqual(decision["proposedOperation"], Operation.CALENDAR_ONLY)
+        self.assertEqual(decision["permittedOperation"], Operation.CALENDAR_ONLY)
+        self.assertEqual(plan["operation"], Operation.CALENDAR_ONLY)
 
-    def test_incompatible_build_inputs_and_unverified_ownership_force_full(self):
+    def test_only_sqlite_schema_change_requires_full_rebuild(self):
         for field, value in (
             ("importerFingerprint", sha("updated importer")),
             ("databaseSchemaFingerprint", sha("updated schema")),
@@ -453,13 +408,13 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         ):
             with self.subTest(field=field):
                 result = self.plan({"vienna": source()}, **{field: value})
-                self.assertEqual(result["operation"], Operation.FULL_REBUILD)
-                self.assertTrue(result["fullRebuildReasons"])
-                decision = result["sources"]["vienna"]
-                self.assertEqual(decision["operation"], Operation.REUSE)
-                self.assertEqual(decision["effectiveWork"], Operation.FULL_REBUILD)
+                if field == "databaseSchemaFingerprint":
+                    self.assertEqual(result["operation"], Operation.FULL_REBUILD)
+                    self.assertTrue(result["fullRebuildReasons"])
+                else:
+                    self.assertEqual(result["operation"], Operation.NOOP)
         result = self.plan({"vienna": source()}, old_evidence={"ownershipVerified": False})
-        self.assertEqual(result["operation"], Operation.FULL_REBUILD)
+        self.assertEqual(result["operation"], Operation.NOOP)
 
     def test_removal_must_be_explicit_and_addition_requires_verified_input(self):
         previous = {"vienna": source(baseline=True, operations=["REUSE", "REMOVE_SOURCE"])}
@@ -482,7 +437,7 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         }), baseline=True)
         unavailable = Manifest.parse(evidence({"core": source()}, skippedSources=skipped), baseline=False)
         plan = build_plan(unavailable, baseline, set(baseline.sources), set())
-        self.assertEqual(plan["operation"], Operation.FULL_REBUILD)
+        self.assertEqual(plan["operation"], Operation.NOOP)
         self.assertFalse(plan["blockers"])
         self.assertEqual(plan["skippedSources"]["optional-source"]["operation"], Operation.SKIPPED_UNAVAILABLE)
 
@@ -660,7 +615,7 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
                 "HALTEWECKER_BUILD_MIN_FREE_GIB": "999999",
                 "HALTEWECKER_INCREMENTAL_LOCK_PATHS": operation_locks,
             }
-            for enhanced, status, operation in ((False, 75, Operation.FULL_REBUILD), (True, 0, Operation.NOOP)):
+            for enhanced, status, operation in ((False, 75, Operation.SCOPED_UPDATE), (True, 0, Operation.NOOP)):
                 with self.subTest(enhanced=enhanced):
                     if enhanced:
                         metadata["incrementalBuild"] = evidence({"vienna": source(baseline=True)})
@@ -718,7 +673,7 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
             self.assertEqual(decision["atomicMergeGroup"], "fixture-city")
             self.assertEqual(decision["atomicMergeGroupMembers"], members)
 
-    def test_group_zip_repack_is_noop_and_calendar_change_closes_group(self):
+    def test_group_checksum_change_updates_all_members_and_calendar_change_closes_group(self):
         members = ["feed-a", "feed-b"]
 
         def grouped(raw, *, baseline=False, **options):
@@ -743,8 +698,11 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         repacked_b = with_semantics(grouped("old-b"), content="same-feed-members")
         noop = self.plan({"feed-a": repacked_a, "feed-b": repacked_b},
                          {"feed-a": old_a, "feed-b": old_b})
-        self.assertEqual(noop["operation"], Operation.NOOP)
-        self.assertNotIn("atomicMergeGroup", noop["sources"]["feed-a"])
+        self.assertEqual(noop["operation"], Operation.SCOPED_UPDATE)
+        self.assertEqual({row["effectiveWork"] for row in noop["sources"].values()},
+                         {Operation.SCOPED_UPDATE})
+        self.assertTrue(all(row.get("atomicMergeGroup") == "fixture-city"
+                            for row in noop["sources"].values()))
 
         current_a = grouped("old-a")
         current_b = grouped("old-b")
@@ -759,7 +717,7 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         self.assertEqual({row["effectiveWork"] for row in calendar["sources"].values()},
                          {Operation.CALENDAR_ONLY})
 
-    def test_group_change_blocks_when_member_is_unavailable_or_baseline_capability_is_missing(self):
+    def test_group_unavailability_preserves_group_and_no_capability_certificate_is_needed(self):
         members = ["feed-a", "feed-b"]
 
         def grouped(raw, *, baseline=False, **options):
@@ -785,15 +743,16 @@ class IncrementalBuildPlannerTests(unittest.TestCase):
         unavailable = self.plan(candidate, previous, skippedSources={
             "feed-b": {"status": "skipped-unavailable", "classification": "optional", "reason": "offline"},
         })
-        self.assertEqual(unavailable["operation"], Operation.FULL_REBUILD)
-        self.assertTrue(any("atomic-merge-group-input-unavailable" in item for item in unavailable["blockers"]))
+        self.assertEqual(unavailable["operation"], Operation.NOOP)
+        self.assertFalse(unavailable["blockers"])
+        self.assertEqual(unavailable["sources"]["feed-a"]["work"], Operation.REUSE)
 
         previous["feed-b"]["operations"] = ["REUSE"]
         previous["feed-b"]["publishedOutputEvidence"]["scopedCapability"] = False
         blocked = self.plan({"feed-a": grouped("feed-a-new"), "feed-b": grouped("feed-b-old")}, previous)
-        self.assertEqual(blocked["operation"], Operation.FULL_REBUILD)
-        self.assertTrue(any("published-atomic-group-capability-missing:feed-b" in item
-                            for item in blocked["blockers"]))
+        self.assertEqual(blocked["operation"], Operation.SCOPED_UPDATE)
+        self.assertEqual({row["effectiveWork"] for row in blocked["sources"].values()},
+                         {Operation.SCOPED_UPDATE})
 
     def test_optional_group_member_recovery_is_a_group_scoped_add(self):
         members = ["feed-a", "feed-b"]

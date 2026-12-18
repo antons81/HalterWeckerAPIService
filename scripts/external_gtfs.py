@@ -3463,52 +3463,6 @@ def process_external_gtfs_sources(
         )
         archive = (source_scoped_archive(archive, source) if source.get("routeTypes") is not None
                    else agency_scoped_archive(archive, source.get("agencyID")))
-        semantic_fingerprints: dict[str, object] | None = None
-        semantic_evidence_status = "not-requested"
-
-        def get_semantic_fingerprints() -> dict[str, object] | None:
-            nonlocal semantic_fingerprints, semantic_evidence_status
-            if semantic_evidence_status != "not-requested":
-                return semantic_fingerprints
-            semantic_evidence_status = "unavailable"
-            if (
-                gtfs_cache is None
-                or source_archive_path is None
-                or raw_artifact_digest is None
-                or raw_artifact_size is None
-                or not source_archive_path.is_file()
-                or not zipfile.is_zipfile(source_archive_path)
-            ):
-                return None
-            started = time.monotonic()
-            try:
-                semantic_fingerprints, cache_status = gtfs_cache.semantic_fingerprints(
-                    source_id,
-                    source_archive_path,
-                    raw_sha256=raw_artifact_digest,
-                    archive_size=raw_artifact_size,
-                    maximum_temporary_bytes=_semantic_fingerprint_temporary_budget(),
-                )
-                semantic_evidence_status = cache_status
-                fingerprint_status = semantic_fingerprints.get("status")
-                if fingerprint_status != "verified":
-                    semantic_evidence_status = "unverified"
-                print(
-                    f"[ExternalGTFS] source={source_id} stage=semantic-fingerprint "
-                    f"status={semantic_evidence_status} evidence={fingerprint_status} "
-                    f"duration={time.monotonic() - started:.4f}s",
-                    flush=True,
-                )
-            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
-                semantic_fingerprints = None
-                semantic_evidence_status = f"unavailable:{type(error).__name__}"
-                print(
-                    f"[ExternalGTFS] source={source_id} stage=semantic-fingerprint "
-                    f"status=unavailable reason={type(error).__name__}; using raw SHA keys",
-                    flush=True,
-                )
-            return semantic_fingerprints
-
         supplemental_catalog_configuration = source.get("supplementalStopCatalog")
         supplemental_stop_catalog: object | None = None
         supplemental_input_digests: dict[str, str] = {}
@@ -3605,7 +3559,7 @@ def process_external_gtfs_sources(
                         city_ids=tuple(str(city["id"]) for city in cities),
                         merge_group_members=merge_group_members,
                         supplemental_input_digests=supplemental_input_digests,
-                        semantic_fingerprints=get_semantic_fingerprints(),
+                        semantic_fingerprints=None,
                     )
                     build_cache = ExternalBuildCache(
                         Path(gtfs_cache.root) / "external-build",
@@ -3686,33 +3640,20 @@ def process_external_gtfs_sources(
                         )
                         raise
                     manifest = artifact_use.manifest
-                    file_fingerprints = manifest.get("fileFingerprints", {})
-                    row_counts = manifest.get("rowCounts", {})
-                    abbreviated_fingerprints = ",".join(
-                        f"{name}={str(file_fingerprints[name])[:12]}"
-                        for name in sorted(file_fingerprints)
-                    )
                     normalized_sqlite = manifest.get("normalizedSQLite", {})
                     database_size = (
                         normalized_sqlite.get("size", 0)
                         if isinstance(normalized_sqlite, dict)
                         else 0
                     )
-                    row_count_text = ",".join(
-                        f"{name}={row_counts[name]}"
-                        for name in sorted(row_counts)
-                    )
                     print(
                         f"[StopData] source={source_id} "
                         "stage=normalized-provider-artifact "
                         f"status={artifact_use.status} reason={artifact_use.reason} "
-                        f"semanticKey={artifact_use.semantic_key[:12]} "
+                        f"cacheKey={artifact_use.semantic_key[:12]} "
                         f"rawSHA={(raw_artifact_digest or 'n/a')[:12]} "
-                        f"builder={str(manifest.get('builderFingerprint', ''))[:12]} "
                         f"duration={artifact_use.duration_seconds:.4f}s "
-                        f"databaseSize={database_size} "
-                        f"rowCounts={row_count_text} "
-                        f"fileFingerprints={abbreviated_fingerprints}",
+                        f"databaseSize={database_size}",
                         flush=True,
                     )
                     log_memory_stage(
@@ -3879,13 +3820,7 @@ def process_external_gtfs_sources(
                             ),
                             gtfs_cache=gtfs_cache,
                             environ=environ,
-                            semantic_fingerprints=(
-                                get_semantic_fingerprints()
-                                if departure_cache_enabled(environ)
-                                and departure_provider_allowed(source_id, environ)
-                                and gtfs_cache is not None
-                                else None
-                            ),
+                            semantic_fingerprints=None,
                             sqlite_only=sqlite_only_departures,
                         ),
                     )

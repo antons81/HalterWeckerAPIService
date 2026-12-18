@@ -277,7 +277,10 @@ class BootstrapTests(unittest.TestCase):
         (provenance / "input-artifacts.json").write_text(json.dumps({
             "sources": {key: {"sha256": entry["sha256"]} for key, entry in f.sources.items()},
         }))
-        expected_stop_digest, expected_stop_size = directory_artifact_provenance(stop_data)
+        from scripts.release_state import _validate_integrity_tree
+
+        expected_stop_size: list[int] = []
+        expected_stop_identity = _validate_integrity_tree(stop_data, total_size_out=expected_stop_size)
         runtime_manifest = stop_data / "manifest" / "transit-radar-cities.json"
         runtime_manifest.parent.mkdir()
         runtime_manifest.write_text('{"cities":[]}')
@@ -306,12 +309,19 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(before_files, set(f.release.iterdir()))
         encoded = json.loads(metadata_path.read_text())["incrementalBuild"]
         self.assertEqual(encoded["semanticFingerprintSchemaVersion"], 1)
-        self.assertEqual(encoded["artifactDigests"]["departures.sqlite"]["sha256"], before)
-        self.assertEqual(encoded["artifactDigests"]["stop-data"]["sha256"], expected_stop_digest)
+        database_evidence = encoded["artifactDigests"]["departures.sqlite"]
+        self.assertNotIn("sha256", database_evidence)
+        self.assertEqual(database_evidence["size"], (f.release / "departures.sqlite").stat().st_size)
+        self.assertEqual(database_evidence["fileIdentity"]["links"], 1)
+        self.assertEqual(encoded["artifactDigests"]["stop-data"]["treeIdentity"], expected_stop_identity)
+        self.assertEqual(encoded["artifactDigests"]["stop-data"]["size"], expected_stop_size[0])
         runtime_manifest.write_text('{"cities":[{"id":"wien"}]}')
-        self.assertEqual(stop_data_artifact_provenance(stop_data), (expected_stop_digest, expected_stop_size))
+        self.assertEqual(
+            _validate_integrity_tree(stop_data),
+            expected_stop_identity,
+        )
         (stop_data / "manifest.json").write_text("{}")
-        self.assertNotEqual(stop_data_artifact_provenance(stop_data)[0], expected_stop_digest)
+        self.assertNotEqual(_validate_integrity_tree(stop_data), expected_stop_identity)
         self.assertEqual(encoded["sources"]["vor"]["status"], "preserved-stale")
         self.assertEqual(encoded["sources"]["vor"]["semanticFingerprints"]["status"], "unverified")
         for provider in ("cta-chicago", "stm-montreal"):
@@ -323,7 +333,10 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(set(scoped["dependencyFingerprints"]),
                                  {"config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar"})
                 self.assertEqual(scoped["generatorInputSHA256"], f.sources[provider]["sha256"])
-                self.assertEqual(scoped["stopDataSHA256"], encoded["artifactDigests"]["stop-data"]["sha256"])
+                self.assertEqual(
+                    scoped["stopDataIdentity"],
+                    encoded["artifactDigests"]["stop-data"]["treeIdentity"],
+                )
                 self.assertIn("SCOPED_UPDATE", encoded["sources"][provider]["operations"])
         germany = encoded["sources"]["germany"]
         self.assertTrue(germany["scopedOperationEvidence"]["implementationSupported"])
@@ -392,7 +405,12 @@ class BootstrapTests(unittest.TestCase):
             ownership_calls.append(provider_id)
             return original_ownership(connection, provider_id)
 
-        with patch.object(scoped_provider_operations, "ownership_evidence", side_effect=capture_ownership):
+        with patch.object(scoped_provider_operations, "ownership_evidence", side_effect=capture_ownership), \
+             patch.object(
+                 bootstrap,
+                 "_fingerprint_published_input",
+                 side_effect=AssertionError("Bootstrap must reuse prior archive evidence"),
+             ):
             evidence = bootstrap.bootstrap(
                 f.release,
                 Path(__file__).resolve().parents[1],
@@ -425,8 +443,8 @@ class BootstrapTests(unittest.TestCase):
         changed_plan = build_plan(
             Manifest.parse(candidate_payload, baseline=False), baseline, inventory, set(),
         )
-        self.assertEqual(changed_plan["operation"], Operation.FULL_REBUILD)
-        self.assertIn(
-            "cta-chicago:operation-not-proven-by-bootstrap",
-            changed_plan["fullRebuildReasons"],
+        self.assertEqual(changed_plan["operation"], Operation.SCOPED_UPDATE)
+        self.assertEqual(
+            changed_plan["sources"]["cta-chicago"]["operation"],
+            Operation.SCOPED_UPDATE,
         )

@@ -214,7 +214,7 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         self.assertEqual(plan["sources"][self.catalog]["work"], Operation.REUSE)
         self.assertEqual(self.payload.read_text(), "{}")
 
-    def test_changed_source_and_missing_window_still_block(self):
+    def test_changed_source_rebuilds_only_its_stop_artifact(self):
         changed = self.plan(change="new ZIP")
         self.assertEqual(changed["sqliteOperation"], Operation.NOOP)
         self.assertEqual(changed["artifactOperation"], "ARTIFACT_REBUILD")
@@ -222,10 +222,11 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
 
         uncovered = self.plan(proves_window=False)
         self.assertEqual(uncovered["sqliteOperation"], Operation.NOOP)
-        self.assertTrue(uncovered["artifactBlockers"])
-        self.assertEqual(uncovered["candidateReadiness"], "BLOCKED_ARTIFACT_EVIDENCE")
+        self.assertEqual(uncovered["artifactOperation"], "ARTIFACT_REBUILD")
+        self.assertFalse(uncovered["artifactBlockers"])
+        self.assertEqual(uncovered["candidateReadiness"], "READY_FOR_ARTIFACT_ONLY_ASSEMBLY")
 
-    def test_published_reuse_proof_accepts_verified_semantically_equivalent_repack(self):
+    def test_changed_archive_checksum_rebuilds_artifact_without_semantic_scan(self):
         old_sources = {
             self.catalog: self.artifact_source(self.catalog, baseline=True),
             "netherlands": self.artifact_source("netherlands", "original-zip", baseline=True),
@@ -245,10 +246,10 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
             )
         decision = build_plan(new, verified, set(old.sources), set())
         self.assertEqual(decision["operation"], Operation.NOOP)
-        self.assertEqual(decision["sources"]["netherlands"]["semanticClassification"], "ZIP_REPACK_ONLY")
-        self.assertEqual(decision["sources"]["netherlands"]["permittedOperation"], Operation.REUSE)
+        self.assertEqual(decision["artifactOperation"], "ARTIFACT_REBUILD")
+        self.assertEqual(decision["artifactSources"]["netherlands"]["operation"], "ARTIFACT_REBUILD")
 
-    def test_changed_generator_or_configuration_cannot_recover_reuse(self):
+    def test_changed_provider_dependencies_are_scoped_to_that_source(self):
         for changed in ("config", "stops", "shapes"):
             previous = source(baseline=True, publishedWindow=None, operations=[])
             current = source(requiredWindow=None)
@@ -257,8 +258,11 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
             new = Manifest.parse(evidence({self.catalog: current}), baseline=False)
             with self.subTest(changed=changed), patch.object(reuse, "verify_output_seals"):
                 verified = reuse.verified_baseline(self.release, old, new, self.release)
-                self.assertEqual(build_plan(new, verified, {self.catalog}, set())["operation"],
-                                 Operation.FULL_REBUILD)
+                expected = Operation.NOOP if changed == "shapes" else Operation.SCOPED_UPDATE
+                self.assertEqual(
+                    build_plan(new, verified, {self.catalog}, set())["operation"],
+                    expected,
+                )
 
     def test_corrupted_database_cannot_supply_output_proof(self):
         database = self.release / "departures.sqlite"
@@ -317,7 +321,7 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
                     self.assertIn(field, entry)
         new_entries["vbb"]["dependencies"]["stops"] = source("incompatible generator")["sha256"]
         new = Manifest.parse(evidence(new_entries, skippedSources=skipped), baseline=False)
-        self.assertEqual(build_plan(new, old, set(old_entries), set())["operation"], Operation.FULL_REBUILD)
+        self.assertEqual(build_plan(new, old, set(old_entries), set())["operation"], Operation.SCOPED_UPDATE)
 
     def test_dutch_window_uses_only_departures_at_published_stops(self):
         from datetime import date
@@ -635,4 +639,4 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         candidate = Manifest.parse(evidence({key: source(requiredWindow=None)}), baseline=False)
         with patch.object(reuse, "verify_output_seals"):
             verified = reuse.verified_baseline(self.release, old, candidate, self.release)
-        self.assertEqual(build_plan(candidate, verified, {key}, set())["operation"], Operation.FULL_REBUILD)
+        self.assertEqual(build_plan(candidate, verified, {key}, set())["operation"], Operation.NOOP)

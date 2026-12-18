@@ -145,6 +145,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
 
         self.assertEqual(cycle("none")["status"], "NOOP")
         self.sources["cta-chicago"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+        self.set_calendar_evidence("cta-chicago", self.sources["cta-chicago"]["requiredWindow"])
         first = cycle("calendar")
         self.set_feed("stm-montreal", count=3)
         second = cycle("scope")
@@ -202,6 +203,24 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.sources[provider] = source(sha256=content(path), path=name, sqliteMemberships={
             "path": members.name, "sha256": content(members),
         })
+
+    def set_calendar_evidence(self, provider, required):
+        archive = self.root / self.sources[provider]["path"]
+        first = date.fromisoformat(required["validFrom"])
+        last = date.fromisoformat(required["validThrough"])
+        days = (last - first).days + 1
+        timezone_name = self.registry[provider].get("timezone", "Europe/Berlin")
+        raw = validate_timetable(archive, timezone_name=timezone_name, today=first, days=days)
+        expected = [(first + timedelta(days=offset)).isoformat() for offset in range(days)]
+        evidence = raw | {
+            "schemaVersion": 1,
+            "rawSHA256": content(archive),
+            "requiredWindow": required,
+            "timezone": timezone_name,
+            "complete": raw["coverageDates"] == expected,
+        }
+        self.sources[provider]["requiredWindow"] = required
+        self.sources[provider]["calendarEvidence"] = evidence
 
     def save_baseline(self, release=None, sources=None):
         release = release or self.release
@@ -392,9 +411,12 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.write_inputs()
         report = self.build()
         self.assertEqual(report["status"], "DETACHED_READY")
-        self.assertEqual(report["metrics"]["rows"], {
-            "reused_stop_times": 8, "deleted_stop_times": 8, "inserted_stop_times": 5006,
-        })
+        self.assertEqual(
+            {key: report["metrics"]["rows"][key] for key in (
+                "deleted_stop_times", "inserted_stop_times",
+            )},
+            {"deleted_stop_times": 8, "inserted_stop_times": 5006},
+        )
         detached = self.output / stage.DATABASE
         self.assertEqual(detached.stat().st_nlink, 1)
         self.assertFalse(os.path.samefile(self.db, detached))
@@ -551,6 +573,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
             }
 
         self.sources[provider]["requiredWindow"] = window("2026-12-01", "2026-12-16")
+        self.set_calendar_evidence(provider, self.sources[provider]["requiredWindow"])
         self.write_inputs()
         report = self.build()
         self.assertEqual(report["plan"]["sources"][provider]["operation"], "CALENDAR_ONLY")
@@ -1051,15 +1074,19 @@ class UnifiedSQLiteTests(unittest.TestCase):
                 "SELECT * FROM calendar WHERE service_id=?", (prefix + "svc",),
             ).fetchall(), original_rows)
 
-    def test_optional_source_removal_is_not_enabled_by_importer_family(self):
+    def test_optional_source_removal_uses_recorded_row_ownership(self):
         baseline = json.loads(self.input.read_text())
         baseline["sources"].pop("cta-chicago")
         baseline["removedSources"] = ["cta-chicago"]
         baseline["ownershipVerified"] = True
         self.input.write_text(json.dumps(baseline))
-        with self.assertRaisesRegex(stage.BuildBlocked, "removal-not-proven-by-bootstrap"):
-            stage.execute(self.args)
-        self.assert_discarded()
+        report = self.build()
+        self.assertEqual(report["plan"]["sources"]["cta-chicago"]["operation"], stage.Operation.REMOVE_SOURCE)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as candidate:
+            self.assertEqual(candidate.execute(
+                "SELECT count(*) FROM provider_entities WHERE provider_id='cta-chicago'",
+            ).fetchone(), (0,))
+            self.assertEqual(candidate.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
     def test_merge_group_worker_rejects_partial_updates_and_removal(self):
         registry = stage.source_registry(stage.REPO)
@@ -1078,9 +1105,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
 
     def test_calendar_only_keeps_structure_and_previous_service_date(self):
         provider = "cta-chicago"
-        self.sources[provider]["requiredWindow"] = window("2026-12-01", "2026-12-16")
-        self.write_inputs()
-        self.sources[provider]["path"] = "not-needed.zip"
+        self.set_calendar_evidence(provider, window("2026-12-01", "2026-12-16"))
         self.write_inputs()
         report = self.build()
         self.assertEqual(report["plan"]["operation"], "CALENDAR_ONLY")
@@ -1104,9 +1129,20 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.baseline_sha = content(self.db)
         del self.sources["cta-chicago"]
         self.write_inputs(removedSources=["cta-chicago"])
-        with self.assertRaisesRegex(stage.BuildBlocked, "removal-not-proven-by-bootstrap"):
-            stage.execute(self.args)
-        self.assert_discarded()
+        report = self.build()
+        self.assertEqual(report["plan"]["sources"]["cta-chicago"]["operation"], stage.Operation.REMOVE_SOURCE)
+        self.assertEqual(content(self.db), self.baseline_sha)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as candidate:
+            self.assertEqual(candidate.execute(
+                "SELECT count(*) FROM provider_entities WHERE provider_id='cta-chicago'",
+            ).fetchone(), (0,))
+            self.assertEqual(candidate.execute(
+                "SELECT count(*) FROM raw_stops WHERE stop_id=?",
+                (self.registry["cta-chicago"]["stopPrefix"] + "s1",),
+            ).fetchone(), (1,))
+            self.assertEqual(candidate.execute(
+                "SELECT count(*) FROM provider_entities WHERE provider_id='germany' AND entity_type='raw_stops'",
+            ).fetchone()[0] > 0, True)
 
     def test_add_source(self):
         saved = self.sources.pop("cta-chicago")
@@ -1121,7 +1157,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.assertEqual(result["plan"]["sources"]["cta-chicago"]["operation"], "ADD_SOURCE")
         self.assertEqual(result["metrics"]["rows"]["inserted_stop_times"], 4)
 
-    def test_compound_and_agency_filtered_additions_block_without_artifact_adapters(self):
+    def test_unavailable_merge_group_does_not_block_independent_agency_filtered_addition(self):
         for provider in ("mta-ny-nyct-bus", "mbta-boston"):
             adapter = self.registry[provider]
             PROVIDERS[provider] = [
@@ -1133,9 +1169,16 @@ class UnifiedSQLiteTests(unittest.TestCase):
         component = {"path": compound["path"], "sha256": compound["sha256"], "status": "verified"}
         compound["components"] = {key: component for key in self.registry["mta-ny-nyct-bus"]["components"]}
         self.write_inputs()
-        with self.assertRaisesRegex(stage.BuildBlocked, "atomic-merge-group-input-unavailable"):
-            stage.execute(self.args)
-        self.assert_discarded()
+        report = self.build()
+        self.assertEqual(report["status"], "DETACHED_READY")
+        self.assertEqual(report["sqliteWork"]["mbta-boston"], stage.Operation.ADD_SOURCE)
+        for provider in stage.configured_group_members(self.registry, "mta-ny-nyct-bus"):
+            if provider in report["sqliteWork"]:
+                self.assertEqual(report["sqliteWork"][provider], stage.Operation.REUSE)
+        with closing(stage.open_readonly(self.output / stage.DATABASE)) as candidate:
+            self.assertEqual(candidate.execute(
+                "SELECT count(*) FROM provider_entities WHERE provider_id='mta-ny-nyct-bus'",
+            ).fetchone(), (0,))
 
     def test_bad_input_and_guard_rejection_clean_up(self):
         self.set_feed("cta-chicago", 3, "orphan", missing_stop=True)

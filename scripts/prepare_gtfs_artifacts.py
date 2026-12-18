@@ -529,6 +529,9 @@ def artifact_payload(
         "status": result.status,
         "sha256": digest,
         "size": size,
+        "validation": "passed" if state.get("validated") is True else "unknown",
+        "fileIdentity": state.get("fileIdentity"),
+        "earlyValidation": state.get("earlyValidation"),
     }
     return payload
 
@@ -1185,8 +1188,6 @@ def main() -> None:
                                 for key, entry in list(outages.items())[-report_limit:]},
                 })
             print(f"[GTFSCache] source={source_id} status={SKIPPED_UNAVAILABLE} reason={reason[:400]}", flush=True)
-
-    attach_transformed_cache_evidence(cache, result)
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

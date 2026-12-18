@@ -470,6 +470,7 @@ def scoped_operation_evidence(
     stop_data_sealed: bool,
     dependency_fingerprints: Mapping[str, str],
     stop_data_sha256: str | None,
+    stop_data_identity: str | None = None,
     group_members: tuple[str, ...] | list[str] | None = None,
     group_active_members: tuple[str, ...] | list[str] | None = None,
     verified_group_ownership: Mapping[str, object] | None = None,
@@ -519,8 +520,8 @@ def scoped_operation_evidence(
         blockers.append("published-stop-data-not-sealed")
     if set(dependency_fingerprints) != {"config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar"}:
         blockers.append("provider-dependency-contract-incomplete")
-    if not stop_data_sha256:
-        blockers.append("published-stop-data-fingerprint-missing")
+    if not stop_data_sha256 and not stop_data_identity:
+        blockers.append("published-stop-data-checkpoint-missing")
     eligible = not blockers
     return {
         "schemaVersion": 1,
@@ -536,6 +537,7 @@ def scoped_operation_evidence(
         "dependencyFingerprints": dict(dependency_fingerprints),
         "stopDataSealed": stop_data_sealed,
         "stopDataSHA256": stop_data_sha256,
+        "stopDataIdentity": stop_data_identity,
         "mergeGroupMembers": list(members) if len(members) > 1 else [],
         "mergeGroupActiveMembers": sorted(set(group_active_members or ())) if len(members) > 1 else [],
         "mergeGroupOwnershipMembers": ownership.get("members", []) if len(members) > 1 else [],

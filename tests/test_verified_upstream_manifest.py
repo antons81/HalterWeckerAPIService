@@ -26,7 +26,7 @@ from tests.test_incremental_unified_sqlite import make_feed
 
 
 class VerifiedUpstreamTests(unittest.TestCase):
-    def test_online_collection_restores_cache_policy_after_failure(self):
+    def test_online_collection_preserves_cache_policy_after_failure(self):
         args = SimpleNamespace(seed_cache=None, seed_kyiv_cache=None, mvo_env=self.root / ".env",
                                valid_from="2026-12-15", valid_through="2027-01-04")
         environment = {
@@ -37,7 +37,7 @@ class VerifiedUpstreamTests(unittest.TestCase):
         }
 
         def fail_launcher(*_args, **_kwargs):
-            self.assertEqual(os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"], "")
+            self.assertEqual(os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"], "cta-chicago")
             raise RuntimeError("launcher failed")
 
         with patch.dict(os.environ, environment), patch.object(builder.subprocess, "run"), patch.object(
@@ -532,6 +532,7 @@ class VerifiedUpstreamTests(unittest.TestCase):
                 records[key] = {"status": "skipped-unavailable", "reason": "HTTP 404"}
                 continue
             options = config.get("source")
+            route_types = (options or {}).get("routeTypes")
             adapter = builder.adapter_for_source(key, config)
             if adapter is not None and adapter.adapter_id in {
                 "netherlands-stop-packages", "swiss-departure-index", "vbb-network-index",
@@ -544,9 +545,10 @@ class VerifiedUpstreamTests(unittest.TestCase):
             path = inputs / f"{key}.zip"
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr("agency.txt", f"agency_id,agency_name\n{agency},Fixture\n")
-                archive.writestr("routes.txt", f"route_id,route_type,agency_id\nr,3,{agency}\n")
-                archive.writestr("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\n" + "".join(
-                    f"s{i},Stop {i},{lat},{lon}\n" for i, (lat, lon) in enumerate(positions)
+                route_type = (route_types or ["3"])[0]
+                archive.writestr("routes.txt", f"route_id,route_type,agency_id\nr,{route_type},{agency}\n")
+                archive.writestr("stops.txt", "stop_id,stop_code,stop_name,stop_lat,stop_lon\n" + "".join(
+                    f"s{i},code-{i},Stop {i},{lat},{lon}\n" for i, (lat, lon) in enumerate(positions)
                 ))
                 archive.writestr("trips.txt", "route_id,service_id,trip_id\nr,svc,t\n")
                 archive.writestr("stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n" + "".join(

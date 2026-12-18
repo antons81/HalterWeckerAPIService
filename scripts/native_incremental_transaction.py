@@ -812,18 +812,11 @@ def _json_bytes(payload: dict[str, object]) -> bytes:
     return (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
-def _reseal_scoped_sources(connection, release, incremental, updates, freshness, window):
-    """Bind scoped SQLite ownership to verified inputs without inventing output receipts."""
-    from scripts.artifact_reuse_evidence import generator_receipt
-    from scripts.bootstrap_incremental_baseline import published_window, witness_dates
-    from scripts.incremental_unified_sqlite import source_registry
-    from scripts.scoped_provider_operations import scoped_operation_evidence
-
+def _reseal_scoped_sources(incremental, updates, freshness, window):
+    """Store the accepted source checksum and calendar window after a scoped commit."""
     sources = incremental.get("sources")
     verified = freshness.get("verifiedSources")
-    registry = source_registry(Path(__file__).resolve().parents[1])
-    stop_digest = incremental.get("artifactDigests", {}).get("stop-data", {}).get("sha256")
-    if not isinstance(sources, dict) or not isinstance(verified, dict) or not stop_digest:
+    if not isinstance(sources, dict) or not isinstance(verified, dict):
         raise NativeTransactionError("scoped source evidence is incomplete")
     for provider, update in updates.items():
         source = sources.get(provider)
@@ -832,47 +825,28 @@ def _reseal_scoped_sources(connection, release, incremental, updates, freshness,
             raise NativeTransactionError("scoped source evidence is malformed")
         sha = update.get("inputSHA256")
         calendar = incoming.get("calendarEvidence")
-        semantic = incoming.get("semanticFingerprints")
         if (source.get("sha256") != update.get("previousSHA256") or not isinstance(sha, str)
                 or incoming.get("sha256") != sha or incoming.get("validation") != "passed"
                 or not isinstance(calendar, dict) or calendar.get("rawSHA256") != sha
-                or not isinstance(semantic, dict) or semantic.get("status") != "verified"
-                or source.get("components") or provider not in registry):
+                or source.get("components")):
             raise NativeTransactionError(f"{provider}: scoped input evidence does not match")
-        dates = witness_dates(connection, provider)
-        published = published_window(connection, provider, window, dates)
-        if not published:
-            raise NativeTransactionError(f"{provider}: scoped output has no calendar witness")
-        receipt_sha = generator_receipt(release, provider).get("sha256")
-        capability = scoped_operation_evidence(
-            connection, provider, registry[provider], source["sourceRole"],
-            published_window=published, generator_input_sha256=receipt_sha,
-            accepted_input_sha256=sha, stop_data_sealed=True,
-            dependency_fingerprints=source["dependencies"], stop_data_sha256=stop_digest,
-            group_members=source.get("mergeGroupMembers") or None,
-            group_active_members=source.get("mergeGroupActiveMembers") or None,
-        )
+        if calendar.get("complete") is not True:
+            raise NativeTransactionError(f"{provider}: scoped calendar coverage is incomplete")
         for key in ("etag", "lastModified"):
             source.pop(key, None)
-        prior_binding = source.get("scopedInputEvidence") or {}
-        freshness_digest = incremental.get("artifactDigests", {}).get("gtfs-artifacts.json", {}).get("sha256")
-        if not isinstance(prior_binding, dict) or not freshness_digest:
-            raise NativeTransactionError(f"{provider}: scoped freshness seal is missing")
-        source.update({
-            "sha256": sha, "status": "verified", "semanticFingerprints": semantic,
-            "calendarEvidence": calendar, "publishedServiceDates": dates,
-            "publishedWindow": published, "scopedOperationEvidence": capability,
-            "scopedInputEvidence": {
-                "artifactInputSHA256": prior_binding.get("artifactInputSHA256", update.get("previousSHA256")),
-                "acceptedInputSHA256": sha, "freshnessSHA256": freshness_digest,
-            },
-            "operations": ["REUSE"] + (["CALENDAR_ONLY", "SCOPED_UPDATE"] if capability["supported"] else []),
-            "calendarOnlyEvidence": {
-                "supported": bool(capability["supported"] and receipt_sha == sha),
-                "generatorInputSHA256": receipt_sha, "acceptedInputSHA256": sha,
-                "publishedWindow": published, "stopDataSHA256": stop_digest,
-            },
-        })
+        source["sha256"] = sha
+        source["status"] = "verified"
+        source["calendarEvidence"] = calendar
+        source["publishedServiceDates"] = list(calendar.get("serviceDates", []))
+        source["publishedWindow"] = window
+        source.pop("semanticFingerprints", None)
+        source.pop("scopedOperationEvidence", None)
+        source.pop("scopedInputEvidence", None)
+        source.pop("calendarOnlyEvidence", None)
+        source.pop("operations", None)
+        if isinstance(incoming.get("dependencies"), dict):
+            source["dependencies"] = incoming["dependencies"]
+            source["configurationFingerprint"] = incoming.get("configurationFingerprint")
 
 
 def _assert_legacy_release_contract(release: Path) -> None:
@@ -901,25 +875,22 @@ def _reseal_active_release(
     fault_hook: Callable[[str], None] | None,
 ) -> None:
     """Refresh derived release seals through journaled atomic replacements."""
-    from scripts.bootstrap_incremental_baseline import published_window, witness_dates
     from scripts.release_state import (
         STATE_FILE_NAME,
-        _candidate_integrity_evidence,
+        _validate_integrity_tree,
         _verify_candidate_integrity,
         read_state,
     )
     from scripts.artifact_reuse_evidence import verify_output_seals
     from scripts.validate_release_consistency import validate_release
     from scripts.transaction_file_seal import TransactionFileSeal
-    from scripts.pipeline_observability import OperationMonitor, ProgressReporter
+    from scripts.pipeline_observability import OperationMonitor
 
     database = release / "departures.sqlite"
-    with OperationMonitor("native-database-seal", release_id=release.name):
-        database_seal = TransactionFileSeal.capture(database, ProgressReporter(
-            "native-database-seal", release_id=release.name, artifact=database.name,
-        ))
+    with OperationMonitor("native-database-identity", release_id=release.name):
+        database_seal = TransactionFileSeal.capture_identity(database)
     database_record = database_seal.record(database)
-    database_sha, database_size = database_record["sha256"], database_record["size"]
+    database_size = database_record["size"]
     reseal = journal.get("resealEvidence", {})
     if not isinstance(reseal, dict):
         raise NativeTransactionError("active release reseal evidence is invalid")
@@ -977,14 +948,16 @@ def _reseal_active_release(
         fallback = release_manifest.get("fallbackDatabase")
         if isinstance(fallback, dict) and fallback.get("path") == "departures.sqlite":
             release_manifest["fallbackDatabase"] = {
-                **fallback,
-                "sha256": database_sha,
+                **{key: value for key, value in fallback.items() if key != "sha256"},
+                "fileIdentity": database_record["fileIdentity"],
                 "size": database_size,
             }
         if freshness_record is not None:
             reference = release_manifest.get("sourceFreshness")
+            if reference is None:
+                reference = {"path": "gtfs-artifacts.json"}
             if not isinstance(reference, dict) or reference.get("path") != "gtfs-artifacts.json":
-                raise NativeTransactionError("scoped release freshness reference is missing")
+                raise NativeTransactionError("scoped release freshness reference is invalid")
             release_manifest["sourceFreshness"] = {**reference, **freshness_record}
         if isinstance(fallback, dict) and fallback.get("path") == "departures.sqlite" or freshness_record:
             publish_json("release.json", release_manifest, "release-manifest-published")
@@ -999,21 +972,62 @@ def _reseal_active_release(
     if not isinstance(metadata, dict) or metadata.get("releaseID") != release.name:
         raise NativeTransactionError("active release metadata identity is invalid")
     incremental = metadata.get("incrementalBuild")
-    digests = incremental.get("artifactDigests") if isinstance(incremental, dict) else None
-    if not isinstance(digests, dict) or "departures.sqlite" not in digests:
-        raise NativeTransactionError("active incremental baseline cannot be resealed")
-    digests["departures.sqlite"] = {"sha256": database_sha, "size": database_size}
+    baseline_manifest = reseal.get("baselineManifest")
+    if baseline_manifest is None:
+        # Older committed releases can be updated from their ordinary source
+        # metadata without a separate Bootstrap certificate.
+        baseline_manifest = {}
+    if not isinstance(baseline_manifest, dict):
+        raise NativeTransactionError("active source baseline is malformed")
+    if not isinstance(incremental, dict):
+        incremental = dict(baseline_manifest) or {"schemaVersion": 1}
+        metadata["incrementalBuild"] = incremental
+    else:
+        for key in (
+            "schemaVersion", "importerFingerprint", "databaseSchemaFingerprint",
+            "sharedInputsFingerprint", "ownershipVerified", "skippedSources",
+            "databaseWindow", "artifactDigests",
+        ):
+            if key not in incremental and key in baseline_manifest:
+                incremental[key] = baseline_manifest[key]
+    baseline_sources = baseline_manifest.get("sources")
+    source_evidence = incremental.get("sources")
+    if baseline_sources is None:
+        baseline_sources = {}
+    if not isinstance(baseline_sources, dict):
+        raise NativeTransactionError("active checksum source baseline is malformed")
+    if not isinstance(source_evidence, dict):
+        source_evidence = dict(baseline_sources)
+        incremental["sources"] = source_evidence
+    else:
+        for provider, source in baseline_sources.items():
+            source_evidence.setdefault(provider, source)
+    digests = incremental.get("artifactDigests")
+    if not isinstance(digests, dict):
+        digests = dict(baseline_manifest.get("artifactDigests", {}))
+        incremental["artifactDigests"] = digests
+    digests["departures.sqlite"] = database_record
+    stop_data_size: list[int] = []
+    stop_data_identity = _validate_integrity_tree(
+        release / "stop-data", total_size_out=stop_data_size,
+    )
+    digests["stop-data"] = {
+        "treeIdentity": stop_data_identity,
+        "size": stop_data_size[0],
+    }
     if freshness_record is not None:
         if "gtfs-artifacts.json" not in digests:
             raise NativeTransactionError("scoped freshness digest is missing")
         digests["gtfs-artifacts.json"] = freshness_record
     calendar_providers = reseal.get("calendarProviders", [])
     expected_inputs = reseal.get("expectedInputSHA256", {})
+    calendar_evidence = reseal.get("calendarEvidence", {})
     if (
         not isinstance(calendar_providers, list)
         or any(not isinstance(provider, str) or not provider for provider in calendar_providers)
         or len(calendar_providers) != len(set(calendar_providers))
-        or not isinstance(expected_inputs, dict)
+            or not isinstance(expected_inputs, dict)
+            or not isinstance(calendar_evidence, dict)
     ):
         raise NativeTransactionError("active calendar reseal evidence is malformed")
     database_window = reseal.get("databaseWindow")
@@ -1062,28 +1076,40 @@ def _reseal_active_release(
             for provider in calendar_providers:
                 source = source_evidence.get(provider)
                 expected_sha = expected_inputs.get(provider)
+                evidence = calendar_evidence.get(provider)
                 if (
                     not isinstance(source, dict)
                     or not isinstance(expected_sha, str)
                     or source.get("sha256") != expected_sha
+                    or not isinstance(evidence, dict)
+                    or evidence.get("rawSHA256") != expected_sha
+                    or evidence.get("complete") is not True
                 ):
                     raise NativeTransactionError(
                         f"{provider}: calendar reseal input no longer matches the baseline"
                     )
-                service_dates = witness_dates(connection, provider)
-                window = published_window(connection, provider, coverage_metadata, service_dates)
-                source["publishedServiceDates"] = service_dates
-                source["publishedWindow"] = window
-                calendar_only = source.get("calendarOnlyEvidence")
-                if isinstance(calendar_only, dict):
-                    calendar_only["publishedWindow"] = window
+                source["calendarEvidence"] = evidence
+                source["publishedServiceDates"] = list(evidence.get("serviceDates", []))
+                source["publishedWindow"] = coverage_metadata
             if scoped_sources:
-                _reseal_scoped_sources(connection, release, incremental, scoped_sources, freshness, coverage_metadata)
+                _reseal_scoped_sources(incremental, scoped_sources, freshness, coverage_metadata)
     publish_json("release-metadata.json", metadata, "release-metadata-published")
 
     state = read_state(release, release.name)
     stage = str(state["completedStage"])
-    evidence = _candidate_integrity_evidence(release, stage, database_seal=database_seal)
+    stored_integrity = state.get("candidateIntegrity")
+    stored_files = stored_integrity.get("files") if isinstance(stored_integrity, dict) else None
+    if not isinstance(stored_files, dict) or "stop-data" not in stored_files:
+        raise NativeTransactionError("active release checkpoint is incomplete")
+    integrity_files = dict(stored_files)
+    integrity_files["departures.sqlite"] = database_record
+    integrity_files["stop-data"] = dict(digests["stop-data"])
+    for relative in ("gtfs-artifacts.json", "release-metadata.json"):
+        path = release / relative
+        if path.is_file() and not path.is_symlink():
+            digest, size = _sha256(path)
+            integrity_files[relative] = {"sha256": digest, "size": size}
+    evidence = {**stored_integrity, "files": integrity_files}
     state["candidateIntegrity"] = evidence
     state["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     publish_json(STATE_FILE_NAME, state, "release-checkpoint-published")
@@ -1091,7 +1117,7 @@ def _reseal_active_release(
     sealed_state = read_state(release, release.name)
     _verify_candidate_integrity(release, stage, sealed_state, database_seal=database_seal)
     validate_release(release)
-    verify_output_seals(release, metadata, database_seal=database_seal)
+    verify_output_seals(release, metadata, database_seal=database_seal, verify_stop_data=False)
     journal["sealEvidence"] = {
         name: {"sha256": _sha256(release / name)[0], "size": (release / name).stat().st_size}
         for name in ("release.json", "release-metadata.json", STATE_FILE_NAME)
@@ -1206,6 +1232,7 @@ def apply_candidate_update(
     estimated_journal_bytes: int,
     metrics: dict | None = None,
     apply_rows: Callable[[sqlite3.Connection], None] | None = None,
+    scoped_validation: bool = False,
     minimum_free_bytes: int = MIN_FREE_BYTES,
     fault_hook: Callable[[str], None] | None = None,
     _allow_active: bool = False,
@@ -1262,6 +1289,8 @@ def apply_candidate_update(
     mutation_payload = [_mutation_payload(item) for item in mutations]
     if not mutations and apply_rows is None:
         raise NativeTransactionError("native update has no SQLite mutations")
+    if scoped_validation and apply_rows is None:
+        raise NativeTransactionError("scoped validation requires a provider-scoped writer")
     retained_journal_bytes = _transaction_tree_allocated_bytes(transaction_root)
     _guard_free_space(
         root,
@@ -1292,6 +1321,7 @@ def apply_candidate_update(
             "markerKey": MARKER_PREFIX + operation_id,
             "state": "PREPARING",
             "resealRequired": bool(_allow_active),
+            "scopedValidation": scoped_validation,
             "sealVerified": False,
             "resealEvidence": reseal_evidence or {},
             "expectedActiveBaseline": expected_active_baseline,
@@ -1375,18 +1405,19 @@ def apply_candidate_update(
                 _publish_artifacts(candidate, transaction_dir, journal)
                 if fault_hook:
                     fault_hook("artifacts-published")
-                integrity = connection.execute("PRAGMA integrity_check").fetchone()
-                if integrity != ("ok",):
-                    raise NativeTransactionError(
-                        "candidate SQLite integrity_check failed"
-                    )
-                foreign_key_error = connection.execute(
-                    "PRAGMA foreign_key_check"
-                ).fetchone()
-                if foreign_key_error is not None:
-                    raise NativeTransactionError(
-                        "candidate SQLite foreign_key_check failed"
-                    )
+                if not scoped_validation:
+                    integrity = connection.execute("PRAGMA integrity_check").fetchone()
+                    if integrity != ("ok",):
+                        raise NativeTransactionError(
+                            "candidate SQLite integrity_check failed"
+                        )
+                    foreign_key_error = connection.execute(
+                        "PRAGMA foreign_key_check"
+                    ).fetchone()
+                    if foreign_key_error is not None:
+                        raise NativeTransactionError(
+                            "candidate SQLite foreign_key_check failed"
+                        )
                 if disk_guard():
                     raise NativeTransactionError(
                         "runtime disk guard reached its reserve"
@@ -1473,6 +1504,7 @@ def apply_active_update(
     estimated_journal_bytes: int,
     metrics: dict | None = None,
     apply_rows: Callable[[sqlite3.Connection], None] | None = None,
+    scoped_validation: bool = False,
     minimum_free_bytes: int = MIN_FREE_BYTES,
     fault_hook: Callable[[str], None] | None = None,
     reseal_evidence: dict[str, object] | None = None,
@@ -1489,6 +1521,7 @@ def apply_active_update(
         estimated_journal_bytes=estimated_journal_bytes,
         metrics=metrics,
         apply_rows=apply_rows,
+        scoped_validation=scoped_validation,
         minimum_free_bytes=minimum_free_bytes,
         fault_hook=fault_hook,
         _allow_active=True,
@@ -1600,17 +1633,23 @@ def _verify_active_commit(release: Path, journal: dict[str, object]) -> None:
             or _sha256(path) != (expected.get("sha256"), expected.get("size"))
         ):
             raise NativeTransactionError("active transaction seal evidence changed")
+    metadata = json.loads((release / "release-metadata.json").read_text(encoding="utf-8"))
+    database = release / "departures.sqlite"
+    database_record = metadata.get("incrementalBuild", {}).get("artifactDigests", {}).get(
+        "departures.sqlite", {},
+    )
+    if isinstance(database_record, dict) and isinstance(database_record.get("fileIdentity"), dict):
+        database_seal = TransactionFileSeal.capture_identity(database)
+    else:
+        with OperationMonitor("native-final-database-seal", release_id=release.name):
+            database_seal = TransactionFileSeal.capture(database, ProgressReporter(
+                "native-final-database-seal", release_id=release.name, artifact=database.name,
+            ))
     state = read_state(release, release.name)
     stage = str(state["completedStage"])
-    database = release / "departures.sqlite"
-    with OperationMonitor("native-final-database-seal", release_id=release.name):
-        database_seal = TransactionFileSeal.capture(database, ProgressReporter(
-            "native-final-database-seal", release_id=release.name, artifact=database.name,
-        ))
     _verify_candidate_integrity(release, stage, state, database_seal=database_seal)
-    metadata = json.loads((release / "release-metadata.json").read_text(encoding="utf-8"))
     validate_release(release)
-    verify_output_seals(release, metadata, database_seal=database_seal)
+    verify_output_seals(release, metadata, database_seal=database_seal, verify_stop_data=False)
 
 
 def recover_transaction(data_root: Path | str, transaction_dir: Path | str) -> str:

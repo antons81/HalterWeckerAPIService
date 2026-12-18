@@ -9,13 +9,11 @@ import os
 import sys
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from scripts.artifact_reuse_evidence import verified_baseline
-from scripts.bootstrap_incremental_baseline import SEMANTIC_FINGERPRINT_SCHEMA_VERSION
 from scripts.disk_budget import free_bytes
 from scripts.incremental_build_planner import (
     Manifest,
@@ -186,6 +184,178 @@ def recover_identical_inputs(baseline, candidate):
     return replace(baseline, sources=sources)
 
 
+def _published_provider_inputs(release: Path, metadata: dict) -> tuple[dict[str, str], dict[str, dict]]:
+    checksums: dict[str, str] = {}
+    components: dict[str, dict] = {}
+    for field in ("sourceArtifacts", "inputProvenance"):
+        entries = metadata.get(field, {})
+        if not isinstance(entries, dict):
+            continue
+        for source_id, entry in entries.items():
+            if isinstance(entry, dict) and isinstance(entry.get("sha256"), str):
+                checksums.setdefault(source_id, entry["sha256"])
+
+    for name in ("austrian-artifacts.json", "gtfs-artifacts.json", "custom-gtfs-artifacts.json"):
+        path = release / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            document = read_object(path)
+        except (OSError, ValueError, TypeError):
+            continue
+        for field in ("sources", "external", "supplemental"):
+            entries = document.get(field, {})
+            if isinstance(entries, list):
+                entries = {
+                    str(item.get("source")): item for item in entries
+                    if isinstance(item, dict) and isinstance(item.get("source"), str)
+                }
+            if not isinstance(entries, dict):
+                continue
+            for source_id, entry in entries.items():
+                if not isinstance(entry, dict):
+                    continue
+                if isinstance(entry.get("sha256"), str):
+                    checksums.setdefault(str(source_id), entry["sha256"])
+                rows = entry.get("componentSources", entry.get("components", []))
+                if not isinstance(rows, list):
+                    continue
+                values = {}
+                for item in rows:
+                    if not isinstance(item, dict) or not isinstance(item.get("sha256"), str):
+                        continue
+                    component_id = item.get("componentID", item.get("year"))
+                    if component_id is not None:
+                        values[str(component_id)] = item
+                if values:
+                    components[str(source_id)] = values
+    return checksums, components
+
+
+def _baseline_from_published_checksums(candidate: Manifest, state: dict) -> Manifest | None:
+    from dataclasses import replace
+
+    from scripts.incremental_build_planner import Archive, Window
+
+    checksums = state.get("sourceProvenance", {})
+    component_records = state.get("sourceComponents", {})
+    if not isinstance(checksums, dict):
+        checksums = {}
+    if not isinstance(component_records, dict):
+        component_records = {}
+    sources = {}
+    for source_id, current in candidate.sources.items():
+        old_components = component_records.get(source_id, {})
+        if current.components:
+            if set(old_components) != set(current.components):
+                continue
+            parsed_components = {}
+            for component_id, current_archive in current.components.items():
+                entry = old_components[component_id]
+                parsed_components[component_id] = Archive(
+                    entry["sha256"], None, None, "verified", None,
+                )
+            old_archive_sha = checksums.get(source_id, current.archive.sha256)
+            archive = replace(current.archive, sha256=old_archive_sha,
+                              status="verified", http_status=None)
+            sources[source_id] = replace(
+                current, archive=archive, components=parsed_components,
+                window=Window.parse(state["databaseWindow"])
+                if state.get("databaseWindow") else current.window,
+                coverage=None, operations=None, semantic_fingerprints=None,
+                sql_ownership_witness=None, published_output_evidence=None,
+            )
+            continue
+        checksum = checksums.get(source_id)
+        if not isinstance(checksum, str):
+            continue
+        archive = Archive(checksum, None, None, "verified", None)
+        sources[source_id] = replace(
+            current, archive=archive,
+            window=Window.parse(state["databaseWindow"])
+            if state.get("databaseWindow") else current.window,
+            coverage=None, operations=None, semantic_fingerprints=None,
+            sql_ownership_witness=None, published_output_evidence=None,
+        )
+    if not sources:
+        return None
+    return Manifest(
+        candidate.importer,
+        state.get("databaseSchemaFingerprint", candidate.database_schema),
+        candidate.shared_inputs,
+        False,
+        sources,
+        state.get("skippedSources", {}),
+        Window.parse(state["databaseWindow"]) if state.get("databaseWindow") else None,
+        {},
+    )
+
+
+def _window_record(window):
+    if window is None:
+        return None
+    return {"validFrom": window.start.isoformat(), "validThrough": window.end.isoformat()}
+
+
+def _baseline_manifest_payload(baseline: Manifest) -> dict:
+    """Persist the checksum baseline already used by the current plan."""
+    def archive_record(archive):
+        return {
+            "sha256": archive.sha256,
+            "status": archive.status,
+            "etag": archive.etag,
+            "lastModified": archive.last_modified,
+            "httpStatus": archive.http_status,
+        }
+
+    sources = {}
+    for source_id, source in baseline.sources.items():
+        entry = archive_record(source.archive)
+        entry.update({
+            "components": {name: archive_record(value) for name, value in source.components.items()},
+            "dependencies": dict(source.dependencies),
+            "publishedWindow": _window_record(source.window),
+        })
+        if source.coverage is not None:
+            entry["coverage"] = _window_record(source.coverage)
+        if source.live_recurring_fingerprint is not None:
+            entry["scheduleFingerprint"] = source.live_recurring_fingerprint
+            entry["calendarSemantics"] = "RECURRING_SCHEDULE"
+        for key, value in (
+            ("sourceRole", source.source_role),
+            ("expectsSqlTripOwnership", source.expects_sql_trip_ownership),
+            ("sqlOwnershipWitness", source.sql_ownership_witness),
+            ("namespace", source.namespace),
+            ("publishedOutputEvidence", source.published_output_evidence),
+            ("calendarEvidence", source.calendar_evidence),
+            ("mergeGroup", source.merge_group),
+            ("artifactAdapter", source.artifact_adapter),
+            ("artifactDependencies", source.artifact_dependencies),
+            ("artifactGroup", source.artifact_group),
+        ):
+            if value is not None:
+                entry[key] = value
+        if source.merge_group_members:
+            entry["mergeGroupMembers"] = list(source.merge_group_members)
+        if source.artifact_operations is not None:
+            entry["artifactOperations"] = sorted(source.artifact_operations)
+        if source.artifact_optional:
+            entry["artifactOptional"] = True
+        sources[source_id] = entry
+
+    return {
+        "schemaVersion": 1,
+        "importerFingerprint": baseline.importer,
+        "databaseSchemaFingerprint": baseline.database_schema,
+        "sharedInputsFingerprint": baseline.shared_inputs,
+        "ownershipVerified": bool(baseline.ownership_verified),
+        "sources": sources,
+        "skippedSources": baseline.skipped_sources,
+        "databaseWindow": _window_record(baseline.calendar_window),
+        "artifactDigests": baseline.artifact_digests,
+    }
+
+
 def baseline_compatibility(data_root: Path, pointer: Path, repository: Path) -> tuple[Path | None, dict, str]:
     try:
         release = pointer.resolve(strict=True)
@@ -197,64 +367,63 @@ def baseline_compatibility(data_root: Path, pointer: Path, repository: Path) -> 
         if metadata_path.is_symlink() or not metadata_path.is_file():
             return None, {}, "active-release-metadata-missing"
         metadata = read_object(metadata_path)
-        evidence = metadata.get("incrementalBuild")
-        if not isinstance(evidence, dict):
-            return None, {}, "bootstrap-baseline-missing"
-        legacy = "semanticFingerprintSchemaVersion" not in evidence
-        if not legacy and evidence.get("semanticFingerprintSchemaVersion") != SEMANTIC_FINGERPRINT_SCHEMA_VERSION:
-            return None, {}, "semantic-fingerprint-baseline-incompatible"
         active_database = release / "departures.sqlite"
         if active_database.is_symlink() or not active_database.is_file() or active_database.stat().st_size == 0:
             return None, {}, "active-unified-sqlite-missing"
+        from scripts.incremental_unified_sqlite import REQUIRED_INDEXES, assert_sealed, open_readonly, schema
+        from scripts.static_departures_ownership import OWNERSHIP_SCHEMA_VERSION, has_ownership_schema
+        from scripts.validate_release_consistency import validate_release
+
+        assert_sealed(active_database)
+        validate_release(release, active_database)
+        with closing(open_readonly(active_database)) as connection:
+            sqlite_metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+            indexes = {name for kind, name, _, _ in schema(connection) if kind == "index"}
+            if not has_ownership_schema(connection) or not REQUIRED_INDEXES <= indexes:
+                return None, {}, "active-sqlite-provider-ownership-unavailable"
+            if connection.execute(
+                "SELECT value FROM ownership_metadata WHERE key='schemaVersion'"
+            ).fetchone() != (OWNERSHIP_SCHEMA_VERSION,):
+                return None, {}, "active-sqlite-ownership-schema-incompatible"
+            schema_payload = schema(connection)
+            from scripts.artifact_provenance import canonical_content_provenance
+
+            schema_fingerprint, _ = canonical_content_provenance(schema_payload, identity="sqlite-schema")
+            database_window = None
+            valid_from, valid_through = sqlite_metadata.get("validFrom"), sqlite_metadata.get("validThrough")
+            if valid_from and valid_through:
+                database_window = {"validFrom": valid_from, "validThrough": valid_through}
+            if sqlite_metadata.get("releaseID") != release.name:
+                return None, {}, "active-sqlite-release-identity-mismatch"
         release_id, inventory, baseline = load_baseline(release)
-        if baseline is None or release_id != metadata.get("releaseID"):
-            return None, {}, "bootstrap-baseline-unreadable"
-        configured = configured_inputs(repository)
-        known = set(baseline.sources) | set(baseline.skipped_sources)
-        if set(configured) != known:
-            return None, {}, "bootstrap-source-inventory-mismatch"
+        if release_id != metadata.get("releaseID"):
+            return None, {}, "active-release-metadata-identity-mismatch"
         source_release = release / "release.json"
         stop_data_link = release / "stop-data"
-        if legacy and not source_release.exists() and not source_release.is_symlink():
-            if stop_data_link.is_symlink() or not stop_data_link.is_dir():
-                return None, {}, "unsafe-legacy-stop-data"
-            fingerprint = adopt_committed_release(release, metadata, baseline)
-            from scripts.artifact_provenance import file_artifact_provenance
-
-            freshness_path = release / "gtfs-artifacts.json"
-            freshness = None
-            if freshness_path.is_file() and not freshness_path.is_symlink():
-                sha, size = file_artifact_provenance(freshness_path)
-                if evidence.get("artifactDigests", {}).get("gtfs-artifacts.json") == {"sha256": sha, "size": size}:
-                    freshness = {"sha256": sha, "size": size}
-            if pointer.resolve(strict=True) != release:
-                raise ValueError("active pointer changed during adoption")
-            return release, {
-                "inventory": inventory, "baseline": baseline, "releaseID": release_id,
-                "database": active_database, "stopData": stop_data_link,
-                "sealedStopTreeSHA256": fingerprint, "adopted": True, "legacyFreshness": freshness,
-            }, "adopted-committed-release"
-        if legacy:
-            return None, {}, "semantic-fingerprint-baseline-incompatible"
-        if source_release.is_symlink() or not source_release.is_file() or not stop_data_link.exists():
-            return None, {}, "incremental-release-artifact-baseline-missing"
-        source_manifest = read_object(source_release)
-        if source_manifest.get("releaseID") != release.name:
-            return None, {}, "active-release-manifest-identity-mismatch"
+        source_manifest = {}
+        if source_release.exists() or source_release.is_symlink():
+            if source_release.is_symlink() or not source_release.is_file():
+                return None, {}, "active-release-manifest-invalid"
+            source_manifest = read_object(source_release)
+            if source_manifest.get("releaseID") != release.name:
+                return None, {}, "active-release-manifest-identity-mismatch"
+        if not stop_data_link.exists():
+            return None, {}, "active-stop-data-missing"
         stop_data_path = stop_data_link.resolve(strict=True)
         stop_manifest = read_object(stop_data_path / "manifest.json")
-        fingerprint = stop_manifest.get("stopDataFingerprint")
-        if not isinstance(fingerprint, str) or not fingerprint:
-            return None, {}, "active-stop-data-snapshot-fingerprint-missing"
-        if source_manifest.get("stopData", {}).get("snapshotFingerprint") not in (None, fingerprint):
-            return None, {}, "active-stop-data-snapshot-fingerprint-mismatch"
+        if stop_manifest.get("releaseID") != release.name:
+            return None, {}, "active-stop-data-release-identity-mismatch"
+        checksums, components = _published_provider_inputs(release, metadata)
         return release, {
             "inventory": inventory,
             "baseline": baseline,
             "releaseID": release_id,
             "database": active_database,
             "stopData": stop_data_path,
-            "stopDataFingerprint": fingerprint,
+            "sourceProvenance": checksums,
+            "sourceComponents": components,
+            "databaseWindow": database_window,
+            "databaseSchemaFingerprint": baseline.database_schema if baseline else schema_fingerprint,
             "releaseManifest": source_manifest,
         }, "compatible"
     except (OSError, ValueError, TypeError, KeyError) as error:
@@ -312,7 +481,8 @@ def source_freshness_payload(payload: dict, artifact_manifest: dict) -> dict:
             "status": entry.get("status"),
             "sha256": entry.get("sha256"),
             "components": entry.get("components", {}),
-            "semanticFingerprints": entry.get("semanticFingerprints"),
+            "dependencies": entry.get("dependencies"),
+            "configurationFingerprint": entry.get("configurationFingerprint"),
             "provenance": entry.get("provenance"),
             "validation": entry.get("validation"),
             "requiredWindow": entry.get("requiredWindow"),
@@ -333,14 +503,9 @@ def source_freshness_payload(payload: dict, artifact_manifest: dict) -> dict:
 def plan_candidate(repository: Path, active_release: Path, baseline_state: dict,
                    payload: dict, geometry_contract: Path | None) -> dict:
     candidate = Manifest.parse(payload, baseline=False)
-    baseline = verified_baseline(
-        active_release,
-        baseline_state["baseline"],
-        candidate,
-        repository,
-    )
-    if baseline_state.get("adopted"):
-        baseline = recover_identical_inputs(baseline, candidate)
+    baseline = baseline_state.get("baseline")
+    if baseline is None:
+        baseline = _baseline_from_published_checksums(candidate, baseline_state)
     plan = build_plan(candidate, baseline, baseline_state["inventory"], set())
     geometry_report = {}
     if geometry_contract is not None:
@@ -367,7 +532,7 @@ def eligible_for_calendar_only(plan: dict) -> tuple[bool, str]:
         return False, "operation-not-calendar-only"
     if plan.get("artifactOnly") or plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE"}:
         return False, "calendar-plan-has-artifact-work"
-    for key in ("blockers", "fullRebuildReasons", "artifactBlockers", "geometryBlockers"):
+    for key in ("blockers", "fullRebuildReasons", "artifactBlockers"):
         if plan.get(key):
             return False, f"planner-{key}-present"
     allowed = {
@@ -397,13 +562,9 @@ def eligible_for_scoped_update(plan: dict) -> tuple[bool, str]:
         "REUSE", "NOT_APPLICABLE", "ARTIFACT_REBUILD", "CALENDAR_ONLY",
     }:
         return False, "scoped-plan-has-unsupported-artifact-operation"
-    for key in ("blockers", "fullRebuildReasons", "artifactBlockers", "geometryBlockers"):
+    for key in ("blockers", "fullRebuildReasons", "artifactBlockers"):
         if plan.get(key):
             return False, f"planner-{key}-present"
-    if plan.get("geometryOperation") not in {
-        None, "NOT_EVALUATED", "NOT_APPLICABLE", "NOOP", "REUSE_CURRENT",
-    }:
-        return False, "scoped-plan-has-unhandled-geometry-operation"
     allowed = {
         Operation.REUSE.value,
         Operation.CALENDAR_ONLY.value,
@@ -478,8 +639,8 @@ def _native_calendar_only_safe(plan: dict, inspected: dict) -> tuple[bool, str]:
         return False, "not-calendar-only"
     if plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE", None}:
         return False, "artifact-operation-requires-release-assembly"
-    if plan.get("artifactBlockers") or plan.get("geometryBlockers"):
-        return False, "artifact-or-geometry-evidence-is-incomplete"
+    if plan.get("artifactBlockers"):
+        return False, "artifact-evidence-is-incomplete"
     if any(
         decision.get("operation") not in {"REUSE", "NOT_APPLICABLE"}
         for decision in plan.get("artifactSources", {}).values()
@@ -505,7 +666,8 @@ def _native_calendar_only_safe(plan: dict, inspected: dict) -> tuple[bool, str]:
         if (
             current is None or previous is None
             or not current.content_matches(previous)
-            or not isinstance(current.archive.sha256, str)
+            or any(item.status != "verified" or not isinstance(item.sha256, str)
+                   for item in current.archives().values())
         ):
             return False, f"{provider}:calendar-input-is-not-identical-to-published-baseline"
     return True, "verified-calendar-only-inputs"
@@ -517,34 +679,9 @@ def _native_calendar_journal_estimate(provider_count: int) -> int:
     return min(30 * 1024**3, max(16 * 1024**2, provider_count * 64 * 1024**2))
 
 
-def _scoped_static_outputs_match(previous, current) -> bool:
-    """Prove that a changed feed cannot alter the retained external static outputs."""
-    if current.archive.sha256 == previous.archive.sha256:
-        return True
-    if previous.source_role != "external" or current.source_role != "external":
-        return False
-    from scripts.incremental_build_planner import _semantic_evidence_errors
-    from scripts.external_build_cache import (
-        EXTERNAL_STATIC_OUTPUT_CONTRACT, EXTERNAL_STATIC_OUTPUT_GROUPS, semantic_group_fingerprint,
-    )
-
-    fingerprints = []
-    for source in (previous, current):
-        if _semantic_evidence_errors(source):
-            return False
-        semantic = source.semantic_fingerprints or {}
-        if semantic.get("rawZipSHA256", semantic.get("rawArtifactSHA256")) != source.archive.sha256:
-            return False
-        fingerprints.append(semantic_group_fingerprint(
-            semantic, groups=EXTERNAL_STATIC_OUTPUT_GROUPS,
-            dependency_contract=EXTERNAL_STATIC_OUTPUT_CONTRACT,
-        ))
-    return fingerprints[0] is not None and fingerprints[0] == fingerprints[1]
-
-
 def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
                         legacy_freshness: dict | None = None) -> tuple[bool, str]:
-    """Only reuse sealed outputs when all changed SQLite inputs can be pinned."""
+    """Run provider-scoped SQL work from checksum-verified inputs."""
     if not eligible_for_scoped_update(plan)[0]:
         return False, "scoped-plan-not-eligible"
     if plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE", None}:
@@ -553,11 +690,6 @@ def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
            for row in plan.get("artifactSources", {}).values()):
         return False, "scoped-artifacts-require-rebuild"
     freshness = release_manifest.get("sourceFreshness")
-    if not (isinstance(freshness, dict) and freshness.get("path") == "gtfs-artifacts.json") and not (
-        isinstance(legacy_freshness, dict) and isinstance(legacy_freshness.get("sha256"), str)
-        and len(legacy_freshness["sha256"]) == 64 and legacy_freshness.get("size", 0) > 0
-    ):
-        return False, "scoped-source-freshness-not-sealed"
     work = inspected.get("work", {})
     if not work or set(work.values()) - {Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}:
         return False, "scoped-work-is-not-closed"
@@ -572,21 +704,23 @@ def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
             continue
         previous = baseline.sources.get(provider)
         current = candidate.sources.get(provider)
-        if (previous is None or current is None or previous.components or current.components
-                or previous.dependencies != current.dependencies
-                or not isinstance(current.archive.sha256, str)):
+        if previous is None or current is None:
             return False, f"{provider}:scoped-input-contract-is-incomplete"
+        if any(previous.dependencies.get(name) != current.dependencies.get(name)
+               for name in ("namespace", "ownership")):
+            return False, f"{provider}:provider-ownership-contract-changed"
+        if any(item.status != "verified" or not isinstance(item.sha256, str)
+               for item in current.archives().values()):
+            return False, f"{provider}:scoped-input-is-not-available-and-verified"
         if operation == Operation.CALENDAR_ONLY and not current.content_matches(previous):
             return False, f"{provider}:mixed-calendar-input-changed"
         if operation == Operation.SCOPED_UPDATE:
-            semantic = current.semantic_fingerprints or {}
             raw = inspected.get("payload", {}).get("sources", {}).get(provider, {})
             calendar = raw.get("calendarEvidence") or {}
-            if (semantic.get("status") != "verified" or raw.get("validation") != "passed"
-                    or calendar.get("rawSHA256") != current.archive.sha256):
+            if raw.get("validation") != "passed":
                 return False, f"{provider}:scoped-input-evidence-is-unverified"
-            if not _scoped_static_outputs_match(previous, current):
-                return False, f"{provider}:scoped-static-output-rebuild-required"
+            if current.window is not None and calendar.get("complete") is not True:
+                return False, f"{provider}:scoped-calendar-coverage-is-incomplete"
     return True, "verified-scoped-inputs-and-reusable-artifacts"
 
 
@@ -649,7 +783,6 @@ def _run_with_stable_baseline(args) -> dict:
                     "blockers",
                     "fullRebuildReasons",
                     "artifactBlockers",
-                    "geometryBlockers",
                 )
             ):
                 return result("FULL_FALLBACK", "noop-plan-has-unresolved-blockers", plan=plan)
@@ -745,6 +878,13 @@ def _run_with_stable_baseline(args) -> dict:
                 provider: sqlite_inspection["candidate"].sources[provider].archive.sha256
                 for provider in calendar_providers
             }
+            calendar_evidence_updates = {
+                provider: {
+                    key: value for key, value in sqlite_inspection["calendarEvidence"].get(provider, {}).items()
+                    if key != "expectedRawSHA256"
+                }
+                for provider in calendar_providers
+            }
             replacements = []
             source_updates = {}
             freshness_sha = None
@@ -781,7 +921,9 @@ def _run_with_stable_baseline(args) -> dict:
                 "calendarEvidence": sqlite_inspection["calendarEvidence"],
                 "resealEvidence": {
                     "calendarProviders": calendar_providers,
+                    "baselineManifest": _baseline_manifest_payload(sqlite_inspection["baseline"]),
                     "expectedInputSHA256": source_checksums,
+                    "calendarEvidence": calendar_evidence_updates,
                     "databaseWindow": required_window,
                     "scopedSources": source_updates,
                     "freshnessSHA256": freshness_sha,

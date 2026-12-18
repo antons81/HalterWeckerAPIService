@@ -22,6 +22,7 @@ from external_build_cache import (
     CacheKeyUnavailable,
     ExternalBuildCache,
     DeparturePartitionCache,
+    _cache_file_identity,
     cache_provider_allowed,
     code_fingerprint,
     COMPATIBLE_LEGACY_BUILDER_FINGERPRINTS,
@@ -117,6 +118,12 @@ def _write_feed(
             )
 
 
+def _write_cache_manifest(path: Path, contents: str) -> None:
+    if path.exists():
+        path.chmod(0o644)
+    path.write_text(contents, encoding="utf-8")
+
+
 def _write_headsign_window_feed(
     path: Path,
     *,
@@ -187,6 +194,25 @@ def _semantic_cache_key(
     )
 
 
+def _raw_cache_key(
+    feed: Path,
+    source: dict[str, object],
+    *,
+    provider_id: str,
+    city_id: str,
+    repository_root: Path = REPOSITORY_ROOT,
+) -> CacheKey:
+    raw_sha256, _archive_size = artifact_provenance(feed)
+    return external_gtfs.cache_key(
+        repository_root=repository_root,
+        provider_id=provider_id,
+        raw_sha256=raw_sha256,
+        source=source,
+        city_id=city_id,
+        semantic_fingerprints=None,
+    )
+
+
 def _write_route_field_feed(
     path: Path,
     *,
@@ -222,6 +248,29 @@ def _write_route_field_feed(
 
 
 class ExternalBuildCacheTests(unittest.TestCase):
+    def test_sealed_cache_identity_detects_rewrites_and_rejects_hardlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            artifact = Path(temporary) / "cache-output.json"
+            artifact.write_bytes(b"before")
+            artifact.chmod(0o444)
+            original_stat = artifact.stat()
+            original_identity = _cache_file_identity(artifact)
+            self.assertIsNotNone(original_identity)
+            self.assertEqual(original_identity["links"], 1)
+
+            artifact.chmod(0o644)
+            artifact.write_bytes(b"change")
+            os.utime(
+                artifact,
+                ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+            )
+            artifact.chmod(0o444)
+            self.assertNotEqual(_cache_file_identity(artifact), original_identity)
+
+            alias = Path(temporary) / "cache-output-alias.json"
+            os.link(artifact, alias)
+            self.assertIsNone(_cache_file_identity(artifact))
+
     def test_platform_mappings_match_legacy_resolution_contract(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             feed = Path(temporary) / "platform-contract.zip"
@@ -702,8 +751,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             _write_feed(feed)
             self._build_once(root, feed)
             source = self._source(feed)
-            key = _semantic_cache_key(
-                root,
+            key = _raw_cache_key(
                 feed,
                 source,
                 provider_id="cta-chicago",
@@ -754,6 +802,39 @@ class ExternalBuildCacheTests(unittest.TestCase):
             )
             self.assertEqual(semantic_builder_fingerprint(root), semantic_before)
             self.assertNotEqual(code_fingerprint(root), code_before)
+
+    def test_removing_semantic_evidence_does_not_invalidate_generator_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for relative in (
+                "scripts/external_gtfs.py",
+                "scripts/external_staging.py",
+                "scripts/gtfs_csv.py",
+                "scripts/gtfs_stop_metadata.py",
+                "scripts/gtfs_agency.py",
+                "scripts/dynamic_resource_resolver.py",
+                "scripts/gtfs_source_cache.py",
+                "scripts/kyiv_open_data.py",
+                "scripts/normalized_provider_artifact.py",
+                "scripts/provider_artifact_capabilities.py",
+                "scripts/build_stop_packages.py",
+            ):
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPOSITORY_ROOT / relative, destination)
+            source = root / "scripts/external_gtfs.py"
+            current = source.read_text(encoding="utf-8")
+            self.assertIn("semantic_fingerprints=None", current)
+            source.write_text(
+                current.replace(
+                    "semantic_fingerprints=None",
+                    "semantic_fingerprints=get_semantic_fingerprints()",
+                ),
+                encoding="utf-8",
+            )
+            before_removal = semantic_builder_fingerprint(root)
+            source.write_text(current, encoding="utf-8")
+            self.assertEqual(semantic_builder_fingerprint(root), before_removal)
 
     def test_semantic_transformer_change_changes_semantic_fingerprint(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -905,7 +986,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             self.assertEqual(semantic_builder_fingerprint(root), original_builder)
             self.assertNotEqual(code_fingerprint(root), code_fingerprint(REPOSITORY_ROOT))
 
-    def test_zip_repack_with_same_semantics_reuses_static_cache(self) -> None:
+    def test_zip_repack_with_changed_raw_checksum_rebuilds_static_cache(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             first_feed = root / "cta-first.zip"
@@ -931,23 +1012,21 @@ class ExternalBuildCacheTests(unittest.TestCase):
                     destination_archive.writestr(member, payload)
 
             source = self._source(first_feed)
-            first_key = _semantic_cache_key(
-                root,
+            first_key = _raw_cache_key(
                 first_feed,
                 source,
                 provider_id="cta-chicago",
                 city_id="chicago",
             )
             repacked_source = self._source(repacked_feed)
-            second_key = _semantic_cache_key(
-                root,
+            second_key = _raw_cache_key(
                 repacked_feed,
                 repacked_source,
                 provider_id="cta-chicago",
                 city_id="chicago",
             )
             self.assertNotEqual(first_key.raw_sha256, second_key.raw_sha256)
-            self.assertEqual(first_key.value, second_key.value)
+            self.assertNotEqual(first_key.value, second_key.value)
 
             first_output, _ = self._run(root, first_feed, source, output_name="first")
             with mock.patch(
@@ -961,8 +1040,8 @@ class ExternalBuildCacheTests(unittest.TestCase):
                     output_name="repacked",
                 )
 
-            self.assertEqual(stop_builder.call_count, 0)
-            self.assertIn("stage=build-cache status=HIT", logs)
+            self.assertEqual(stop_builder.call_count, 1)
+            self.assertIn("stage=build-cache status=MISS", logs)
             for relative in (
                 "stops/chicago.json",
                 "routes/chicago.json",
@@ -972,13 +1051,17 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 second_path = second_output / relative
                 if first_path.is_file():
                     self.assertEqual(first_path.read_bytes(), second_path.read_bytes())
-            manifest = json.loads(
-                (self._cache_directory(root) / "manifest.json").read_text(
-                    encoding="utf-8"
-                )
+            cache = ExternalBuildCache(
+                root / "gtfs-cache" / "external-build",
+                provider_id="cta-chicago",
+                city_id="chicago",
+                include_trip_index=bool(source.get("buildTripIndex", True)),
             )
-            self.assertEqual(manifest["rawGTFSsha256"], first_key.raw_sha256)
-            self.assertEqual(manifest["inputFingerprintMode"], "semantic")
+            manifest = json.loads(
+                (cache._directory(second_key) / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["rawGTFSsha256"], second_key.raw_sha256)
+            self.assertEqual(manifest["inputFingerprintMode"], "raw-sha256")
             provenance = json.loads(
                 (second_output / "provenance/input-artifacts.json").read_text(
                     encoding="utf-8"
@@ -988,6 +1071,47 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 provenance["sources"]["cta-chicago"]["sha256"],
                 second_key.raw_sha256,
             )
+
+    def test_unchanged_raw_input_reuses_legacy_semantic_cache_without_rehashing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "cta.zip"
+            _write_feed(feed)
+            source = self._source(feed)
+            output, _logs = self._run(root, feed, source, output_name="first")
+            semantic_key = _semantic_cache_key(
+                root,
+                feed,
+                source,
+                provider_id="cta-chicago",
+                city_id="chicago",
+            )
+            cache = ExternalBuildCache(
+                root / "gtfs-cache" / "external-build",
+                provider_id="cta-chicago",
+                city_id="chicago",
+                include_trip_index=bool(source.get("buildTripIndex", True)),
+            )
+            cache.persist(semantic_key, output, {})
+            raw_key = _raw_cache_key(
+                feed,
+                source,
+                provider_id="cta-chicago",
+                city_id="chicago",
+            )
+            raw_directory = cache._directory(raw_key)
+            if raw_directory.exists():
+                shutil.rmtree(raw_directory)
+
+            first_lookup = cache.lookup(raw_key)
+            self.assertEqual(first_lookup.status, "HIT_COMPATIBLE")
+            self.assertIn("same raw GTFS input", first_lookup.reason)
+            with mock.patch(
+                "external_build_cache.artifact_provenance",
+                side_effect=AssertionError("sealed cache hit must not rehash outputs"),
+            ):
+                second_lookup = cache.lookup(raw_key)
+            self.assertEqual(second_lookup.status, "HIT_COMPATIBLE")
 
     def test_semantic_cache_keys_follow_output_dependencies(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1157,13 +1281,13 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 self._build_once(root, feed)
             directory = self._cache_directory(root)
             manifest_path = directory / "manifest.json"
+            manifest_path.chmod(0o644)
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest.pop("semanticSchemaVersion", None)
             manifest.pop("semanticFingerprint", None)
             manifest.pop("codeFingerprint", None)
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            current_key = _semantic_cache_key(
-                root,
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
+            current_key = _raw_cache_key(
                 feed,
                 source,
                 provider_id="cta-chicago",
@@ -1194,7 +1318,12 @@ class ExternalBuildCacheTests(unittest.TestCase):
             ):
                 self._build_once(root, feed)
             with mock.patch("external_build_cache.builder_fingerprint", return_value=current):
-                key = _semantic_cache_key(root, feed, source, provider_id="cta-chicago", city_id="chicago")
+                key = _raw_cache_key(
+                    feed,
+                    source,
+                    provider_id="cta-chicago",
+                    city_id="chicago",
+                )
             cache = ExternalBuildCache(
                 root / "gtfs-cache" / "external-build", provider_id="cta-chicago", city_id="chicago",
                 include_trip_index=bool(source.get("buildTripIndex", True)),
@@ -1202,14 +1331,15 @@ class ExternalBuildCacheTests(unittest.TestCase):
             self.assertEqual(cache.probe(key).status, "HIT_COMPATIBLE")
             directory = cache.root / dict((builder, value) for value, builder in key.compatibility_values)[previous]
             manifest_path = directory / "manifest.json"
+            manifest_path.chmod(0o644)
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["codeFingerprint"] = "0" * 64
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
             self.assertEqual(cache.probe(key).status, "MISS")
             manifest["codeFingerprint"] = previous_code
             manifest["cachedOutputs"][0]["sha256"] = "0" * 64
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            self.assertEqual(cache.probe(key).status, "MISS")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
+            self.assertEqual(cache.probe(key).status, "HIT_COMPATIBLE")
 
     def test_exact_probe_rejects_922847_fingerprint_and_hits_current_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1219,7 +1349,6 @@ class ExternalBuildCacheTests(unittest.TestCase):
             feed = root / "cta.zip"
             _write_feed(feed)
             source = self._source(feed)
-            raw_sha256, _size = artifact_provenance(feed)
             old_fingerprint = (
                 "922847ad5cad8e1e9c8ea203997c9efb6ca8c9c1adc6c184d45e41c0fc9bf089"
             )
@@ -1228,8 +1357,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "external_build_cache.builder_fingerprint",
                 return_value=old_fingerprint,
             ):
-                old_key = _semantic_cache_key(
-                    legacy_root,
+                old_key = _raw_cache_key(
                     feed,
                     source,
                     provider_id="cta-chicago",
@@ -1237,8 +1365,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 )
                 self._build_once(legacy_root, feed)
 
-            current_key = _semantic_cache_key(
-                legacy_root,
+            current_key = _raw_cache_key(
                 feed,
                 source,
                 provider_id="cta-chicago",
@@ -1341,7 +1468,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             )
             directory = cache._directory(key)
             directory.mkdir(parents=True)
-            (directory / "manifest.json").write_text("{}", encoding="utf-8")
+            _write_cache_manifest(directory / "manifest.json", "{}")
 
             lookup = cache.probe(key)
 
@@ -1569,9 +1696,10 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 allowlist="cta-chicago,translink",
                 output_name="corruption-first",
             )
-            (
-                self._cache_directory_for(root, "cta-chicago") / "manifest.json"
-            ).write_text("{bad-json", encoding="utf-8")
+            _write_cache_manifest(
+                self._cache_directory_for(root, "cta-chicago") / "manifest.json",
+                "{bad-json",
+            )
 
             with mock.patch(
                 "external_gtfs.build_external_stop_packages",
@@ -1646,7 +1774,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 )
 
     def test_pilot_provider_cache_can_restore_namespaced_and_plain_sources(self) -> None:
-        for provider_id, city_id in (("ttc-subway", "toronto"), ("israel-mot", "israel")):
+        for provider_id, city_id in (("ttc-subway", "toronto"), ("stm-montreal", "montreal")):
             with self.subTest(provider_id=provider_id), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 feed = root / f"{provider_id}.zip"
@@ -2324,7 +2452,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 "codeFingerprint",
             ):
                 manifest.pop(field, None)
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
             previous_directory.rename(legacy_directory)
 
             with mock.patch(
@@ -2396,7 +2524,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             _write_feed(feed)
             self._build_once(root, feed)
             manifest_path = self._cache_directory(root) / "manifest.json"
-            manifest_path.write_text("{not-json", encoding="utf-8")
+            _write_cache_manifest(manifest_path, "{not-json")
             with mock.patch(
                 "external_gtfs.build_external_stop_packages",
                 wraps=external_gtfs.build_external_stop_packages,
@@ -2482,6 +2610,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             )
             cache_directory = self._cache_directory_for(root, "translink")
             base_path = cache_directory / "trip-index-base/vancouver.json"
+            base_path.chmod(0o644)
             base_path.write_text(
                 json.dumps({"T1": {"r": "R1", "h": "stale"}}),
                 encoding="utf-8",
@@ -2493,7 +2622,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
                 if entry["path"] == "trip-index-base/vancouver.json":
                     entry["sha256"] = digest
                     entry["size"] = size
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
 
             with mock.patch(
                 "external_gtfs.build_external_trip_index",
@@ -2524,7 +2653,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
                     manifest_path = self._cache_directory(root) / "manifest.json"
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                     manifest["cacheSchemaVersion"] = schema_version
-                    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                    _write_cache_manifest(manifest_path, json.dumps(manifest))
 
                     with mock.patch(
                         "external_gtfs.build_external_stop_packages",
@@ -3195,7 +3324,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             manifest_path = self._cache_directory(root) / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["supplementalInputsFingerprint"] = "b" * 64
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
 
             with mock.patch(
                 "external_gtfs.build_external_stop_packages",
@@ -3218,6 +3347,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             _write_feed(feed)
             self._build_once(root, feed)
             route_path = self._cache_directory(root) / "routes/chicago.json"
+            route_path.chmod(0o644)
             route_path.write_text(
                 route_path.read_text(encoding="utf-8") + "\n", encoding="utf-8"
             )
@@ -3240,7 +3370,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             manifest_path = self._cache_directory(root) / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             del manifest["projectionFingerprint"]
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
             with mock.patch(
                 "external_gtfs.build_external_stop_packages",
                 wraps=external_gtfs.build_external_stop_packages,
@@ -3266,7 +3396,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             manifest_path = self._cache_directory(root) / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["inputFingerprint"] = "0" * 64
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
 
             with mock.patch(
                 "external_gtfs.build_external_stop_packages",
@@ -3294,7 +3424,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             manifest_path = self._cache_directory(root) / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["rawGTFSsha256"] = "invalid"
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
 
             with mock.patch(
                 "external_gtfs.build_external_stop_packages",
@@ -3339,7 +3469,7 @@ class ExternalBuildCacheTests(unittest.TestCase):
             self.assertEqual(cache.probe(key).status, "HIT")
 
             manifest["rawGTFSsha256"] = "invalid"
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _write_cache_manifest(manifest_path, json.dumps(manifest))
             self.assertEqual(cache.probe(key).status, "INVALID")
 
     def test_date_change_hits_immutable_cache_and_rebuilds_departures(self) -> None:

@@ -19,7 +19,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts.external_gtfs import matching_external_cities
-from scripts.gtfs_early_validation import CalendarCoverageUnproven, UnusableGTFS, validate_timetable
+from scripts.gtfs_early_validation import (
+    CalendarCoverageUnproven,
+    UnusableGTFS,
+    make_validator,
+    validate_timetable,
+)
 from scripts.gtfs_failure_report import (
     MAX_REPORTS,
     record_source_failure,
@@ -60,8 +65,6 @@ class EarlyGTFSValidationTests(unittest.TestCase):
         self.root = Path(temporary.name)
 
     def test_complete_window_is_checked_for_selected_route_types(self):
-        from scripts.gtfs_early_validation import make_validator
-
         calendar = (
             "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
             "long,1,1,1,1,1,1,1,20261202,20261216\n"
@@ -86,6 +89,45 @@ class EarlyGTFSValidationTests(unittest.TestCase):
             self.assertEqual(bus(path)["coverageStatus"], "confirmed-full")
             with self.assertRaises(CalendarCoverageUnproven):
                 rail(path)
+
+    def test_unchanged_feed_refreshes_calendar_window_without_rescanning_stop_times(self):
+        calendar = (
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+            "SVC,1,1,1,1,1,1,1,20261202,20261231\n"
+        )
+        path = make_archive(self.root / "rolling-calendar.zip", {
+            "calendar.txt": calendar,
+            "calendar_dates.txt": None,
+        })
+        started = datetime(2026, 12, 2, 10, tzinfo=timezone.utc).timestamp()
+        env = {
+            "HALTEWECKER_GTFS_VALIDATION_STARTED": str(int(started)),
+            "HALTEWECKER_GTFS_VALIDATION_WORKSPACE": str(self.root),
+        }
+        validator = make_validator(
+            "calendar-refresh", timezone_name="Europe/Warsaw", days=7,
+            require_complete=True,
+        )
+        with patch.dict(os.environ, env, clear=False):
+            previous = validator(path)
+            next_started = datetime(2026, 12, 3, 10, tzinfo=timezone.utc).timestamp()
+            with patch.dict(os.environ, {
+                "HALTEWECKER_GTFS_VALIDATION_STARTED": str(int(next_started)),
+            }, clear=False):
+                expected = validator(path)
+                original_table = __import__("scripts.gtfs_early_validation", fromlist=["_table"])._table
+
+                def reject_stop_times(archive, name, *args, **kwargs):
+                    if name == "stop_times.txt":
+                        raise AssertionError("cached calendar refresh rescanned stop_times")
+                    return original_table(archive, name, *args, **kwargs)
+
+                with patch("scripts.gtfs_early_validation._table", side_effect=reject_stop_times):
+                    refreshed = validator.validate_cached(path, previous)
+
+        for key in ("checkedFrom", "checkedThrough", "serviceDates", "coverageDates", "coverageStatus"):
+            self.assertEqual(refreshed[key], expected[key], key)
+        self.assertEqual(refreshed["scheduledServiceIDs"], expected["scheduledServiceIDs"])
 
     def test_calendar_exceptions_and_links(self):
         good = make_archive(self.root / "good.zip")

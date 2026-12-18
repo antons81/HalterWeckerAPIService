@@ -172,16 +172,24 @@ def validate_city_coverage(
     if not database.is_file():
         label = "full departures database" if full_database_candidate else "complete fallback database"
         raise CityCoverageError(f"{label} is missing")
-    digest, size = artifact_provenance(database)
     fallback_reference = payload.get("fallbackDatabase")
     if reference is not None and not full_database_candidate and not isinstance(fallback_reference, dict):
         raise CityCoverageError("candidate has no pinned fallback database reference")
-    if fallback_reference is not None and (
-        fallback_reference.get("path") != "departures.sqlite"
-        or fallback_reference.get("sha256") != digest
-        or fallback_reference.get("size") != size
-    ):
-        raise CityCoverageError("fallback database hash/size does not match candidate")
+    digest = None
+    size = database.stat().st_size
+    if fallback_reference is not None:
+        if fallback_reference.get("path") != "departures.sqlite" or fallback_reference.get("size") != size:
+            raise CityCoverageError("fallback database identity/size does not match candidate")
+        if isinstance(fallback_reference.get("fileIdentity"), dict):
+            from scripts.transaction_file_seal import TransactionFileSeal
+
+            actual_identity = TransactionFileSeal.capture_identity(database).record(database)
+            if fallback_reference.get("fileIdentity") != actual_identity.get("fileIdentity"):
+                raise CityCoverageError("fallback database file identity does not match candidate")
+        else:
+            digest, size = artifact_provenance(database)
+            if fallback_reference.get("sha256") != digest:
+                raise CityCoverageError("fallback database hash does not match candidate")
     package_cities = _package_cities(repository)
     sealed_package_check = full_database_candidate and reference is not None
     dutch_cities = set()

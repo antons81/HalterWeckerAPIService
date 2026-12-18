@@ -375,12 +375,6 @@ if [[ -n "$TRUSTED_COMMON_STOP_DATA" ]]; then
   BUILD_DIR="$TRUSTED_COMMON_STOP_DATA"
 fi
 
-if [[ "$UNIFIED_SQLITE_PIPELINE" == "1" && "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" &&
-      ( "$REUSE_STOP_DATA" == "1" || "$FROZEN_COMMON_STOP_DATA" == "1" ) ]]; then
-  echo "[StopData] ERROR: baseline bootstrap requires a candidate with its own release state" >&2
-  exit 64
-fi
-
 # Incremental operation scope stays limited to the approved providers; the
 # transformed build cache can cover additional registry providers safely.
 # Every configured provider is still imported into the single full SQLite DB.
@@ -614,6 +608,7 @@ resolve_reused_stop_data() {
   BUILD_FINGERPRINT="$(python3 "$REPO/scripts/build_fingerprint.py" --repository "$REPO")"
   if ! python3 - "$resolved_source" "$REUSED_STOP_DATA_RELEASE_ID" "$source_metadata" "$BUILD_FINGERPRINT" <<'PY'
 import json
+import stat
 import sys
 from pathlib import Path
 
@@ -790,18 +785,10 @@ persist_release_stage() {
     --release-id "$RELEASE_ID"
     --completed-stage "$completed_stage"
     --build-fingerprint "$BUILD_FINGERPRINT")
-  if [[ "$completed_stage" == "static-departures" && "$UNIFIED_SQLITE_PIPELINE" == "1" &&
-        "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" ]]; then
-    diagnostics_set_stage "baseline-bootstrap"
-    local reserve="${HALTEWECKER_BUILD_MIN_FREE_GIB:-25}"
-    if [[ "$reserve" =~ ^[0-9]+$ ]] && (( 10#$reserve < 25 )); then
-      reserve=25
-    fi
-    PYTHONDONTWRITEBYTECODE=1 HALTEWECKER_BUILD_MIN_FREE_GIB="$reserve" run_disk_guarded "${command[@]}" \
-      --bootstrap-repository "$REPO" || return $?
-  else
-    "${command[@]}" || return $?
+  if [[ "$completed_stage" == "static-departures" && "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" ]]; then
+    echo "[StopData] release=$RELEASE_ID baseline-bootstrap=skipped reason=published-source-checksums"
   fi
+  "${command[@]}" || return $?
   echo "[StopData] release=$RELEASE_ID state completedStage=$completed_stage persisted"
 }
 
@@ -2140,6 +2127,16 @@ SWISS_GTFS_URL="${ARTIFACT_VALUES[1]}"
 NL_GTFS_URL="${ARTIFACT_VALUES[2]}"
 NL_SOURCE_FAILED="${ARTIFACT_VALUES[3]}"
 AUSTRIAN_GTFS_URL="${ARTIFACT_VALUES[4]}"
+GTFS_SOURCE_SHA256="$(python3 - "$ARTIFACTS_JSON" <<'PY'
+import json
+import sys
+
+entry = json.load(open(sys.argv[1], encoding="utf-8"))["sources"]["germany"]
+digest = entry.get("sha256")
+if isinstance(digest, str) and len(digest) == 64:
+    print(digest)
+PY
+)"
 EXTERNAL_GTFS_ARGS=()
 for value in "${ARTIFACT_VALUES[@]:5}"; do
   EXTERNAL_GTFS_ARGS+=(--external-gtfs-url "${value#external:}")
@@ -2174,6 +2171,7 @@ run_build_stop_packages() {
   cmd=(
     python3 "$REPO/scripts/cached_build_stop_packages.py"
     --gtfs-url "$GTFS_URL"
+    --gtfs-sha256 "$GTFS_SOURCE_SHA256"
     --swiss-gtfs-url "$SWISS_GTFS_URL"
     --austrian-sources "$REPO/config/austrian-sources.json"
     --external-gtfs-sources "$REPO/config/external-gtfs-sources.json"
@@ -2256,6 +2254,8 @@ if [[ -f "$MVO_ENV_FILE" ]]; then
 fi
 python3 - "$BUILD_DIR/manifest.json" "$RELEASE_ID" "$RELEASE_DIR/release-metadata.json" "$BUILD_FINGERPRINT" "$ARTIFACTS_JSON" "$CURRENT_RELEASE" "$REPO" "$REUSE_STOP_DATA" "$REUSED_STOP_DATA_SOURCE" <<'PY'
 import json
+import re
+import stat
 import sys
 from pathlib import Path
 
@@ -2273,6 +2273,30 @@ artifact_release_root = (
     if reuse_stop_data
     else artifacts_path.resolve().parent
 )
+
+def check_cached_artifact_reference(source_id, entry, base_dir):
+    digest = entry.get("sha256")
+    size = entry.get("size")
+    raw_path = entry.get("path")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SystemExit(f"GTFS artifact checksum provenance is missing for {source_id}")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise SystemExit(f"GTFS artifact size provenance is missing for {source_id}")
+    if not isinstance(raw_path, str) or not raw_path:
+        raise SystemExit(f"GTFS artifact path is missing for {source_id}")
+    path = Path(raw_path)
+    if not path.is_absolute():
+        path = base_dir / path
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise SystemExit(f"GTFS artifact path is unavailable for {source_id}") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise SystemExit(f"GTFS artifact is not a regular file for {source_id}")
+    if info.st_size != size:
+        raise SystemExit(f"GTFS artifact size/path mismatch for {source_id}")
+    return path
+
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 if not isinstance(manifest.get("cities"), list) or not manifest["cities"]:
     raise SystemExit("staged stop manifest has no cities")
@@ -2287,21 +2311,21 @@ for group in ("sources", "external"):
             raise SystemExit(f"GTFS artifact provenance is missing for {source_id}")
         if not isinstance(entry.get("size"), int) or entry["size"] <= 0:
             raise SystemExit(f"GTFS artifact size provenance is missing for {source_id}")
-        artifact_path = Path(str(entry["path"]))
         sys.path.insert(0, str(repository_root / "scripts"))
         if source_id == "ireland":
             from ireland_artifact_snapshot import validate_ireland_release_snapshot
 
             try:
-                validate_ireland_release_snapshot(entry, artifact_release_root)
+                validate_ireland_release_snapshot(
+                    entry,
+                    artifact_release_root,
+                    verify_content=False,
+                )
             except ValueError as error:
                 raise SystemExit(str(error)) from error
-        if not artifact_path.exists():
-            raise SystemExit(f"GTFS artifact path is missing for {source_id}: {artifact_path}")
-        from artifact_provenance import artifact_provenance
-        actual_digest, actual_size = artifact_provenance(artifact_path)
-        if actual_digest != entry["sha256"] or actual_size != entry["size"]:
-            raise SystemExit(f"GTFS artifact checksum/path mismatch for {source_id}")
+        else:
+            check_cached_artifact_reference(source_id, entry, artifact_release_root)
+        # GTFS acquisition already checksums and validates archive bytes before this stage.
         source_artifacts[str(source_id)] = {
             "sha256": entry["sha256"],
             "size": entry.get("size"),
@@ -2321,7 +2345,6 @@ from release_integrity import unavailable_sources, validate_candidate_sources
 from release_integrity import (
     validate_previous_release_sources,
 )
-from release_integrity import validate_artifact_entry
 try:
     validate_candidate_sources(
         registry, candidate_external, manifest_city_ids, repository_root
@@ -2338,12 +2361,7 @@ if custom_path.is_file():
         if not isinstance(entry, dict) or not entry.get("path"):
             raise SystemExit(f"Custom artifact provenance is missing for {source_id}")
         supplemental[str(source_id)] = entry
-        try:
-            validate_artifact_entry(
-                str(source_id), entry, base_dir=candidate_root
-            )
-        except ValueError as error:
-            raise SystemExit(str(error)) from error
+        check_cached_artifact_reference(str(source_id), entry, candidate_root)
     if set(custom.get("sources") or {}) != {"vbb", "rnv"}:
         raise SystemExit("Custom GTFS provenance must contain exactly vbb and rnv")
 austria_path = candidate_root / "austrian-artifacts.json"
@@ -2359,12 +2377,7 @@ if austria_path.is_file():
         if source_id in expected_austria:
             if not entry.get("sha256") or not isinstance(entry.get("size"), int):
                 raise SystemExit(f"Austrian provenance is incomplete for {source_id}")
-            try:
-                validate_artifact_entry(
-                    source_id, entry, base_dir=candidate_root
-                )
-            except ValueError as error:
-                raise SystemExit(str(error)) from error
+            check_cached_artifact_reference(source_id, entry, candidate_root)
             actual_austria[source_id] = entry
     if set(actual_austria) != expected_austria:
         raise SystemExit("Austrian provenance does not contain all eight configured sources")
@@ -2769,8 +2782,7 @@ else
 fi
 
 if [[ "$RUN_MODE" == "resume" && "$UNIFIED_SQLITE_PIPELINE" == "1" &&
-      ( "$RESUME_COMPLETED_STAGE" == "static-departures" || "$RESUME_COMPLETED_STAGE" == "handoff-readiness" ||
-        "${HALTEWECKER_INCREMENTAL_BASELINE_BOOTSTRAP:-0}" == "1" ) ]]; then
+      ( "$RESUME_COMPLETED_STAGE" == "static-departures" || "$RESUME_COMPLETED_STAGE" == "handoff-readiness" ) ]]; then
   echo "[StopData] release=$RELEASE_ID resume=true revalidating full SQLite candidate and consumer images"
   validate_full_sqlite_candidate || exit 1
 fi

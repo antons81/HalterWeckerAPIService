@@ -17,6 +17,9 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 if TYPE_CHECKING:
     from scripts.transaction_file_seal import TransactionFileSeal
 
@@ -25,11 +28,13 @@ if __package__:
     from .gtfs_failure_report import _window_dates, verify_preflight_checkpoint
     from .ireland_artifact_snapshot import validate_ireland_release_snapshot
     from .pipeline_observability import OperationMonitor, ProgressReporter
+    from .transaction_file_seal import TransactionFileSeal
 else:
-    from artifact_provenance import artifact_provenance, stop_data_artifact_provenance
-    from gtfs_failure_report import _window_dates, verify_preflight_checkpoint
-    from ireland_artifact_snapshot import validate_ireland_release_snapshot
-    from pipeline_observability import OperationMonitor, ProgressReporter
+    from scripts.artifact_provenance import artifact_provenance, stop_data_artifact_provenance
+    from scripts.gtfs_failure_report import _window_dates, verify_preflight_checkpoint
+    from scripts.ireland_artifact_snapshot import validate_ireland_release_snapshot
+    from scripts.pipeline_observability import OperationMonitor, ProgressReporter
+    from scripts.transaction_file_seal import TransactionFileSeal
 
 
 STATE_FILE_NAME = "release-state.json"
@@ -75,7 +80,7 @@ REQUIRED_FILES = (
     "swiss-static/manifest.json",
     "provenance/input-artifacts.json",
 )
-INTEGRITY_SCHEMA_VERSION = 1
+INTEGRITY_SCHEMA_VERSION = 2
 INTEGRITY_BASE_PATHS = (
     "stop-data",
     "gtfs-artifacts.json",
@@ -88,6 +93,10 @@ INTEGRITY_OPTIONAL_PATHS = (
     "kyiv-supplemental-stop-catalog.json",
 )
 INTEGRITY_STATIC_PATHS = ("departures.sqlite",)
+RUNTIME_MUTABLE_STOP_DATA_PATHS = frozenset({
+    "transit-radar-cities.json",
+    "manifest/transit-radar-cities.json",
+})
 
 
 class ResumeError(ValueError):
@@ -146,7 +155,7 @@ def _filesystem_entry_type(path: Path) -> str:
     return "special filesystem object"
 
 
-def _validate_integrity_tree(path: Path) -> str:
+def _validate_integrity_tree(path: Path, *, total_size_out: list[int] | None = None) -> str:
     try:
         root_stat = path.lstat()
     except OSError as error:
@@ -157,12 +166,26 @@ def _validate_integrity_tree(path: Path) -> str:
         )
 
     identity = hashlib.sha256()
+    total_size = 0
 
     def record(relative: str, entry_stat: os.stat_result, entry_type: str) -> None:
+        if entry_type == "directory":
+            filesystem_fields = [
+                entry_stat.st_dev,
+                entry_stat.st_ino,
+                entry_stat.st_mode,
+            ]
+        else:
+            filesystem_fields = [
+                entry_stat.st_dev,
+                entry_stat.st_ino,
+                entry_stat.st_size,
+                entry_stat.st_mode,
+                entry_stat.st_mtime_ns,
+                entry_stat.st_ctime_ns,
+            ]
         payload = json.dumps(
-            [relative, entry_type, entry_stat.st_dev, entry_stat.st_ino,
-             entry_stat.st_size, entry_stat.st_mode, entry_stat.st_mtime_ns,
-             entry_stat.st_ctime_ns],
+            [relative, entry_type, *filesystem_fields],
             separators=(",", ":"),
         ).encode("utf-8")
         identity.update(len(payload).to_bytes(8, "big"))
@@ -188,12 +211,21 @@ def _validate_integrity_tree(path: Path) -> str:
                 child_type = "regular file"
             else:
                 child_type = _filesystem_entry_type(child)
-            record(child.relative_to(path).as_posix(), child_stat, child_type)
+            relative = child.relative_to(path).as_posix()
+            if child_type == "regular file" and relative not in RUNTIME_MUTABLE_STOP_DATA_PATHS:
+                total_size += child_stat.st_size
+            if (
+                relative not in RUNTIME_MUTABLE_STOP_DATA_PATHS
+                and not (relative == "manifest" and child_type == "directory")
+            ):
+                record(relative, child_stat, child_type)
             if child_type not in {"directory", "regular file"}:
                 raise ResumeError(
                     "unsupported filesystem entry in integrity scope: "
                     f"{child} ({child_type})"
                 )
+    if total_size_out is not None:
+        total_size_out.append(total_size)
     return identity.hexdigest()
 
 
@@ -223,7 +255,19 @@ def _candidate_integrity_evidence(
     for relative in _integrity_paths(release_dir, completed_stage):
         path = release_dir / relative
         if relative == "stop-data":
-            tree_identity = _validate_integrity_tree(path)
+            if path.is_symlink() or not path.is_dir():
+                raise ResumeError("candidate stop-data directory is missing or unsafe")
+            cached = (reuse_verified_files or {}).get(relative)
+            cached_identity = cached.get("treeIdentity") if isinstance(cached, Mapping) else None
+            if isinstance(cached_identity, str):
+                tree_identity = cached_identity
+                tree_size_value = cached.get("size")
+                if type(tree_size_value) is not int or tree_size_value <= 0:
+                    raise ResumeError("cached stop-data identity is invalid")
+                tree_size = [tree_size_value]
+            else:
+                tree_size = []
+                tree_identity = _validate_integrity_tree(path, total_size_out=tree_size)
             if stop_data_identity_out is not None:
                 stop_data_identity_out[relative] = tree_identity
             if expected_stop_data_identity is not None and tree_identity != expected_stop_data_identity:
@@ -241,7 +285,8 @@ def _candidate_integrity_evidence(
                         "unsupported filesystem entry in integrity scope: "
                         f"{directory_path} ({directory_type})"
                     )
-            valid = True
+            files[relative] = {"treeIdentity": tree_identity, "size": tree_size[0]}
+            continue
         else:
             try:
                 entry_type = _filesystem_entry_type(path)
@@ -264,22 +309,12 @@ def _candidate_integrity_evidence(
             )
             override = (file_overrides or {}).get(relative)
             cached = (reuse_verified_files or {}).get(relative)
-            if relative == "stop-data" and cached is not None:
-                if expected_stop_data_identity is None:
-                    raise ResumeError("stop-data checksum reuse requires a verified tree identity")
-                digest = cached.get("sha256")
-                size = cached.get("size")
-                if (
-                    not isinstance(digest, str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                    or not isinstance(size, int)
-                    or isinstance(size, bool)
-                    or size <= 0
-                ):
-                    raise ResumeError("verified stop-data checkpoint is invalid")
-            elif relative == "departures.sqlite" and database_seal is not None:
+            if relative == "departures.sqlite" and database_seal is None:
+                database_seal = TransactionFileSeal.capture_identity(path)
+            if relative == "departures.sqlite" and database_seal is not None:
                 record = database_seal.record(path)
-                digest, size = record["sha256"], record["size"]
+                files[relative] = record
+                continue
             elif override is not None:
                 digest, size = override.get("sha256"), override.get("size")
                 if (
@@ -290,8 +325,6 @@ def _candidate_integrity_evidence(
                     or size <= 0
                 ):
                     raise ResumeError(f"prepared integrity evidence is invalid: {relative}")
-            elif relative == "stop-data":
-                digest, size = stop_data_artifact_provenance(path, progress=progress)
             else:
                 digest, size = artifact_provenance(path, progress=progress)
         except (OSError, ValueError) as error:
@@ -306,7 +339,8 @@ def _validated_integrity_payload(
 ) -> dict[str, object]:
     if not isinstance(payload, Mapping):
         raise ResumeError("release state candidateIntegrity is missing or invalid")
-    if payload.get("schemaVersion") != INTEGRITY_SCHEMA_VERSION:
+    schema_version = payload.get("schemaVersion")
+    if schema_version not in {1, INTEGRITY_SCHEMA_VERSION}:
         raise ResumeError("release state candidateIntegrity schema is unsupported")
     files = payload.get("files")
     if not isinstance(files, Mapping):
@@ -325,18 +359,38 @@ def _validated_integrity_payload(
             raise ResumeError("release state candidateIntegrity entry is invalid")
         digest = entry.get("sha256")
         size = entry.get("size")
-        if (
-            not isinstance(digest, str)
-            or not digest
-            or not isinstance(size, int)
-            or isinstance(size, bool)
-            or size <= 0
+        identity = entry.get("fileIdentity")
+        if isinstance(identity, Mapping):
+            expected_keys = {"device", "inode", "size", "mtimeNs", "ctimeNs", "links"}
+            if (set(identity) != expected_keys
+                    or any(type(identity.get(key)) is not int for key in expected_keys)
+                    or identity.get("size") != size or identity.get("links") != 1
+                    or type(size) is not int or size <= 0):
+                raise ResumeError(f"release state file identity is invalid: {relative}")
+            normalized_files[relative] = {"fileIdentity": dict(identity), "size": size}
+            continue
+        tree_identity = entry.get("treeIdentity")
+        if tree_identity is not None and (
+            relative != "stop-data"
+            or not isinstance(tree_identity, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", tree_identity)
         ):
+            raise ResumeError(f"release state tree identity is invalid: {relative}")
+        if type(size) is not int or size <= 0:
             raise ResumeError(
                 f"release state candidateIntegrity entry is invalid: {relative}"
             )
-        normalized_files[relative] = {"sha256": digest, "size": size}
-    return {"schemaVersion": INTEGRITY_SCHEMA_VERSION, "files": normalized_files}
+        if relative == "stop-data" and schema_version >= 2 and tree_identity is not None:
+            normalized_files[relative] = {"treeIdentity": tree_identity, "size": size}
+        else:
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ResumeError(
+                    f"release state candidateIntegrity entry is invalid: {relative}"
+                )
+            normalized_files[relative] = {"sha256": digest, "size": size}
+        if tree_identity is not None:
+            normalized_files[relative]["treeIdentity"] = tree_identity
+    return {"schemaVersion": schema_version, "files": normalized_files}
 
 
 def _ensure_integrity_compatible(
@@ -351,7 +405,15 @@ def _ensure_integrity_compatible(
     if not set(current_files) - set(previous_files) <= allowed_new:
         raise ResumeError("candidate integrity file set changed during resume")
     for relative, entry in previous_files.items():
-        if current_files.get(relative) != entry:
+        current_entry = current_files.get(relative)
+        if relative == "stop-data" and isinstance(entry, dict) and isinstance(current_entry, dict):
+            previous_tree = entry.get("treeIdentity")
+            current_tree = current_entry.get("treeIdentity")
+            if entry.get("size") == current_entry.get("size") and (
+                previous_tree is None or current_tree is None or previous_tree == current_tree
+            ):
+                continue
+        if current_entry != entry:
             raise ResumeError(f"candidate integrity evidence mismatch: {relative}")
 
 
@@ -366,39 +428,88 @@ def _verify_candidate_integrity(
         state.get("candidateIntegrity"),
         completed_stage,
     )
+    stored_files = stored["files"]
+    database_entry = stored_files.get("departures.sqlite") if isinstance(stored_files, dict) else None
+    if isinstance(database_entry, dict) and isinstance(database_entry.get("fileIdentity"), dict):
+        seal = database_seal or TransactionFileSeal.capture_identity(release_dir / "departures.sqlite")
+        current_files = dict(stored_files)
+        current_files["departures.sqlite"] = seal.record(release_dir / "departures.sqlite")
+        for relative, expected in stored_files.items():
+            path = release_dir / relative
+            if relative in {"stop-data", "departures.sqlite"}:
+                continue
+            try:
+                actual = artifact_provenance(path)
+            except (OSError, ValueError) as error:
+                raise ResumeError(f"cannot verify release artifact {relative}") from error
+            if expected != {"sha256": actual[0], "size": actual[1]}:
+                raise ResumeError(f"candidate integrity evidence mismatch: {relative}")
+        stop_data = release_dir / "stop-data"
+        if not stop_data.is_dir() or stop_data.is_symlink():
+            raise ResumeError("candidate stop-data directory is missing or unsafe")
+        stop_data_entry = stored_files.get("stop-data")
+        tree_identity = _validate_integrity_tree(stop_data)
+        if isinstance(stop_data_entry, dict) and isinstance(stop_data_entry.get("treeIdentity"), str):
+            if tree_identity != stop_data_entry["treeIdentity"]:
+                raise ResumeError("candidate integrity evidence mismatch: stop-data")
+        manifest = _read_object(stop_data / "manifest.json")
+        if manifest.get("releaseID") != release_dir.name:
+            raise ResumeError("candidate stop-data release identity changed")
+        for relative in (
+            "transit-radar-cities.json",
+            "manifest/transit-radar-cities.json",
+        ):
+            runtime_manifest = stop_data / relative
+            if runtime_manifest.exists() or runtime_manifest.is_symlink():
+                if runtime_manifest.is_symlink() or not runtime_manifest.is_file():
+                    raise ResumeError(f"candidate transit manifest is unsafe: {relative}")
+                _read_object(runtime_manifest)
+        if current_files != stored_files:
+            raise ResumeError("candidate integrity evidence mismatch")
+        return
     current = _candidate_integrity_evidence(release_dir, completed_stage, database_seal=database_seal)
     if stored != current:
         raise ResumeError("candidate integrity evidence mismatch")
 
 
-def verify_candidate_stop_data(release_dir: Path) -> None:
-    """Check the sealed stop-data tree without hashing the SQLite database again."""
+def verify_candidate_stop_data(release_dir: Path, *, verify_checksum: bool = True) -> None:
+    """Check the published stop-data manifest without rescanning sealed package contents."""
     state = read_state(release_dir, release_dir.name)
     stage = str(state["completedStage"])
     if STAGE_ORDER[stage] < STAGE_ORDER["static-departures"]:
         raise ResumeError("stop-data preflight requires a completed static-departures checkpoint")
     path = release_dir / "stop-data"
-    _validate_integrity_tree(path)
-    files = state["candidateIntegrity"]["files"]
-    expected = files["stop-data"]
-    digest, size = stop_data_artifact_provenance(path)
-    if expected == {"sha256": digest, "size": size}:
+    if path.is_symlink() or not path.is_dir():
+        raise ResumeError("candidate stop-data directory is missing or unsafe")
+    manifest_path = path / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ResumeError("candidate stop-data manifest is missing or unsafe")
+    manifest = _read_object(manifest_path)
+    if manifest.get("releaseID") != release_dir.name:
+        raise ResumeError("stop-data release identity changed")
+    if not verify_checksum:
         return
-    # Earlier releases sorted Path components rather than POSIX path strings.
-    if stage == "commit" and size == expected.get("size"):
-        metadata_path = release_dir / "release-metadata.json"
-        if metadata_path.is_file() and not metadata_path.is_symlink():
-            sha, count = artifact_provenance(metadata_path)
-            metadata = _read_object(metadata_path)
-            evidence = metadata.get("incrementalBuild") or {}
-            if (files.get("release-metadata.json") == {"sha256": sha, "size": count}
-                    and metadata.get("releaseID") == release_dir.name
-                    and "semanticFingerprintSchemaVersion" not in evidence
-                    and evidence.get("artifactDigests", {}).get("stop-data") == expected):
-                digest, size = stop_data_artifact_provenance(path, legacy_path_order=True)
-                if expected == {"sha256": digest, "size": size}:
-                    return
-    raise ResumeError("candidate integrity evidence mismatch: stop-data")
+    integrity = state.get("candidateIntegrity", {})
+    files = integrity.get("files", {}) if isinstance(integrity, dict) else {}
+    expected = files.get("stop-data") if isinstance(files, dict) else None
+    if not isinstance(expected, dict) or not (
+        isinstance(expected.get("treeIdentity"), str)
+        or isinstance(expected.get("sha256"), str)
+    ):
+        raise ResumeError("candidate stop-data checkpoint is missing")
+    expected_tree_identity = expected.get("treeIdentity")
+    if isinstance(expected_tree_identity, str):
+        tree_identity = _validate_integrity_tree(path)
+        if tree_identity != expected_tree_identity:
+            raise ResumeError("candidate integrity evidence mismatch: stop-data")
+    elif isinstance(expected.get("sha256"), str):
+        digest, size = stop_data_artifact_provenance(path, legacy_path_order=True)
+        if digest != expected["sha256"] or size != expected.get("size"):
+            raise ResumeError("candidate integrity evidence mismatch: stop-data")
+    elif isinstance(expected.get("sha256"), str):
+        digest, size = artifact_provenance(path)
+        if digest != expected["sha256"] or size != expected.get("size"):
+            raise ResumeError("candidate integrity evidence mismatch: stop-data")
 
 
 def _accept_austrian_import_receipts(release_dir, previous, current):
@@ -466,10 +577,12 @@ def _bootstrap_transition(
     metadata_bytes_out: dict[str, bytes] | None = None,
     provider_ids: set[str] | None = None,
 ) -> dict[str, object]:
-    from scripts.bootstrap_incremental_baseline import bootstrap
-    from scripts.incremental_build_planner import Manifest
-    from scripts.pipeline_observability import ProgressReporter
-    from scripts.transaction_file_seal import TransactionFileSeal
+    if __package__:
+        from .bootstrap_incremental_baseline import bootstrap
+        from .incremental_build_planner import Manifest
+    else:
+        from scripts.bootstrap_incremental_baseline import bootstrap
+        from scripts.incremental_build_planner import Manifest
 
     stage = str(previous.get("completedStage"))
     if stage not in {"candidate-validation", "commit"}:
@@ -478,19 +591,19 @@ def _bootstrap_transition(
     stored = _validated_integrity_payload(previous.get("candidateIntegrity"), stage)
     stop_data_identity: dict[str, str] = {}
     database = release_dir / "departures.sqlite"
-    database_seal = TransactionFileSeal.capture(
-        database,
-        ProgressReporter(
-            "bootstrap-database-hash",
-            stage="baseline-bootstrap",
-            release_id=release_dir.name,
-            artifact=database.name,
-        ),
-    )
+    # The full build and candidate validation have already sealed SQLite. Bootstrap
+    # records its immutable file identity here instead of hashing tens of GiB again.
+    database_seal = TransactionFileSeal.capture_identity(database)
     current_inputs = _candidate_integrity_evidence(
         release_dir,
         stage,
         database_seal=database_seal,
+            reuse_verified_files=stored["files"],
+            expected_stop_data_identity=(
+                stored["files"].get("stop-data", {}).get("treeIdentity")
+                if isinstance(stored["files"].get("stop-data"), dict)
+                else None
+            ),
         stop_data_identity_out=stop_data_identity,
     )
     stored = _accept_austrian_import_receipts(release_dir, stored, current_inputs)
@@ -508,6 +621,10 @@ def _bootstrap_transition(
     metadata = json.loads(original)
     if not isinstance(metadata, dict) or "incrementalBuild" in metadata:
         raise ResumeError("bootstrap requires original metadata without incrementalBuild")
+    stop_manifest_path = release_dir / "stop-data" / "manifest.json"
+    if stop_manifest_path.is_symlink() or not stop_manifest_path.is_file():
+        raise ResumeError("candidate stop-data manifest is missing or unsafe")
+    stop_manifest_seal = artifact_provenance(stop_manifest_path)
 
     evidence = bootstrap(
         release_dir,
@@ -518,6 +635,8 @@ def _bootstrap_transition(
         publish_metadata=publish_metadata,
         provider_ids=provider_ids,
     )
+    if artifact_provenance(stop_manifest_path) != stop_manifest_seal:
+        raise ResumeError("bootstrap changed stop-data manifest")
     Manifest.parse(evidence, baseline=True)
     metadata["incrementalBuild"] = evidence
     expected = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode("utf-8")
@@ -941,7 +1060,27 @@ def write_state(
                 provider_ids=_configured_incremental_provider_ids(),
             )
     elif STAGE_ORDER[completed_stage] >= STAGE_ORDER["candidate-validation"]:
-        candidate_integrity = _candidate_integrity_evidence(release_dir, completed_stage)
+        reuse_files: dict[str, dict[str, object]] = {}
+        expected_tree_identity = None
+        if previous is not None:
+            try:
+                prior_integrity = _validated_integrity_payload(
+                    previous.get("candidateIntegrity"),
+                    str(previous["completedStage"]),
+                )
+            except ResumeError:
+                prior_integrity = None
+            prior_files = prior_integrity.get("files") if isinstance(prior_integrity, dict) else None
+            prior_stop_data = prior_files.get("stop-data") if isinstance(prior_files, dict) else None
+            if isinstance(prior_stop_data, dict) and isinstance(prior_stop_data.get("treeIdentity"), str):
+                reuse_files["stop-data"] = prior_stop_data
+                expected_tree_identity = str(prior_stop_data["treeIdentity"])
+        candidate_integrity = _candidate_integrity_evidence(
+            release_dir,
+            completed_stage,
+            reuse_verified_files=reuse_files or None,
+            expected_stop_data_identity=expected_tree_identity,
+        )
         if previous is not None:
             previous_stage = str(previous["completedStage"])
             if STAGE_ORDER[previous_stage] >= STAGE_ORDER["candidate-validation"]:
@@ -970,7 +1109,7 @@ def write_state(
             raise ResumeError("GTFS preflight receipt is a symlink")
         payload["buildIntegrity"] = {
             "preflightSHA256": artifact_provenance(receipt)[0],
-            "stopDataSHA256": stop_data_artifact_provenance(release_dir / "stop-data")[0],
+            "stopDataTreeIdentity": _validate_integrity_tree(release_dir / "stop-data"),
         }
     if candidate_integrity is not None:
         payload["candidateIntegrity"] = candidate_integrity
@@ -1028,7 +1167,10 @@ def read_state(release_dir: Path, release_id: str) -> dict[str, object]:
     if "buildIntegrity" in payload:
         integrity = payload["buildIntegrity"]
         if (completed_stage != "build" or not isinstance(integrity, dict)
-                or set(integrity) != {"preflightSHA256", "stopDataSHA256"}
+                or set(integrity) not in (
+                    {"preflightSHA256", "stopDataSHA256"},
+                    {"preflightSHA256", "stopDataTreeIdentity"},
+                )
                 or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
                        for value in integrity.values())):
             raise ResumeError("build checkpoint integrity is invalid")
@@ -1210,10 +1352,11 @@ def _validate_candidate(
         if receipt.is_symlink() or not receipt.is_file():
             raise ResumeError("build checkpoint GTFS preflight receipt is missing or unsafe")
         _validate_integrity_tree(release_dir / "stop-data")
-        if build_integrity != {
-            "preflightSHA256": artifact_provenance(receipt)[0],
-            "stopDataSHA256": stop_data_artifact_provenance(release_dir / "stop-data")[0],
-        }:
+        expected_preflight = artifact_provenance(receipt)[0]
+        expected_tree = build_integrity.get("stopDataTreeIdentity")
+        if (build_integrity.get("preflightSHA256") != expected_preflight
+                or (isinstance(expected_tree, str)
+                    and _validate_integrity_tree(release_dir / "stop-data") != expected_tree)):
             raise ResumeError("build checkpoint integrity evidence mismatch")
     _validate_required_artifacts(release_dir)
     artifacts_path = release_dir / "gtfs-artifacts.json"

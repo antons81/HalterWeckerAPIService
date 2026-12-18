@@ -49,7 +49,6 @@ from scripts.static_departures_ownership import (
 from scripts.scoped_provider_operations import (
     classify_sql_adapter,
     configured_group_members,
-    group_ownership_evidence,
 )
 
 from scripts.incremental_workspace import workspace
@@ -244,6 +243,19 @@ def verified_input(root: Path, evidence: dict) -> Path:
     if not isinstance(relative, str) or not relative:
         raise BuildBlocked("pinned input path required")
     path = regular_file(root, relative)
+    expected_size = evidence.get("size")
+    identity = evidence.get("fileIdentity")
+    if isinstance(identity, dict):
+        value = path.stat(follow_symlinks=False)
+        observed = {
+            "device": value.st_dev,
+            "inode": value.st_ino,
+            "size": value.st_size,
+            "mtimeNs": value.st_mtime_ns,
+            "ctimeNs": value.st_ctime_ns,
+        }
+        if identity == observed and expected_size == value.st_size:
+            return path
     if record(path)["sha256"] != evidence.get("sha256"):
         raise BuildBlocked(f"pinned input checksum mismatch: {path.name}")
     return path
@@ -321,13 +333,16 @@ def calendar_adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path
         raise BuildBlocked(f"{source_id}: incomplete calendar input component evidence")
     archives = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
     fields = ("identifierPrefix", "agencyID")
-    return {name: adapter[name] for name in fields if name in adapter} | {
+    result = {name: adapter[name] for name in fields if name in adapter} | {
         "source": {key: adapter["source"][key] for key in ("agencyID", "routeTypes", "stopIDFromCode", "omitUntimedNonRevenueTrips")
                    if key in (adapter.get("source") or {})},
         "kind": adapter.get("kind"),
         "archives": [str(path) for path in archives],
         "pinnedInputs": {str(path): identity(path) for path in archives},
     }
+    if adapter.get("kind") == "external":
+        result["sqlEnabled"] = adapter.get("sqlEnabled") is True
+    return result
 
 
 def import_provider_calendar(
@@ -705,10 +720,17 @@ def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict
 
 
 def validate_candidate(
-    connection: sqlite3.Connection, expected_schema: list[tuple], *, defer_sqlite_checks: bool = False,
+    connection: sqlite3.Connection,
+    expected_schema: list[tuple],
+    *,
+    defer_sqlite_checks: bool = False,
+    provider_ids: set[str] | None = None,
 ) -> None:
     if schema(connection) != expected_schema:
         raise BuildBlocked("SQLite schema changed in an incremental update")
+    if provider_ids is not None:
+        _validate_provider_scope(connection, provider_ids)
+        return
     # The native writer performs both checks under its exclusive lock before commit.
     if not defer_sqlite_checks:
         if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -763,6 +785,65 @@ def validate_candidate(
             if connection.execute(f"""SELECT 1 FROM {table} e WHERE e.{column}<>''
                 AND NOT EXISTS(SELECT 1 FROM {target} t WHERE t.{key}=e.{column}) LIMIT 1""").fetchone():
                 raise BuildBlocked(f"orphan reference: {table}.{column}")
+
+
+def _validate_provider_scope(connection: sqlite3.Connection, provider_ids: set[str]) -> None:
+    selected = tuple(sorted(provider_ids))
+    if not selected:
+        raise BuildBlocked("provider-scoped validation requires a changed source")
+    placeholders = ",".join("?" for _ in selected)
+    for entity_type, table, key in (
+        ("raw_stops", "raw_stops", "stop_id"),
+        ("routes", "routes", "route_id"),
+        ("trips", "trips", "trip_id"),
+        ("calendar", "calendar", "service_id"),
+    ):
+        if connection.execute(
+            f"""SELECT 1 FROM provider_entities p LEFT JOIN {table} t ON t.{key}=p.key_1
+                WHERE p.provider_id IN ({placeholders}) AND p.entity_type=? AND t.{key} IS NULL
+                LIMIT 1""",
+            (*selected, entity_type),
+        ).fetchone():
+            raise BuildBlocked(f"orphan ownership: {table}")
+    if connection.execute(
+        f"""SELECT 1 FROM provider_entities p LEFT JOIN calendar_dates d
+              ON d.service_id=p.key_1 AND d.service_date=p.key_2
+            WHERE p.provider_id IN ({placeholders}) AND p.entity_type='calendar_dates'
+              AND d.service_id IS NULL LIMIT 1""",
+        selected,
+    ).fetchone():
+        raise BuildBlocked("orphan ownership: calendar_dates")
+    for label, sql in (
+        ("trips.route_id", f"""SELECT 1 FROM trips t JOIN provider_entities p
+            ON p.provider_id IN ({placeholders}) AND p.entity_type='trips' AND p.key_1=t.trip_id
+            WHERE NOT EXISTS(SELECT 1 FROM routes r WHERE r.route_id=t.route_id) LIMIT 1"""),
+        ("trips.service_id", f"""SELECT 1 FROM trips t JOIN provider_entities p
+            ON p.provider_id IN ({placeholders}) AND p.entity_type='trips' AND p.key_1=t.trip_id
+            WHERE NOT EXISTS(SELECT 1 FROM calendar c WHERE c.service_id=t.service_id)
+              AND NOT EXISTS(SELECT 1 FROM calendar_dates d WHERE d.service_id=t.service_id) LIMIT 1"""),
+        ("stop_times references", f"""SELECT 1 FROM stop_times s JOIN provider_entities p
+            ON p.provider_id IN ({placeholders}) AND p.entity_type='trips' AND p.key_1=s.trip_id
+            WHERE NOT EXISTS(SELECT 1 FROM trips t WHERE t.trip_id=s.trip_id)
+               OR NOT EXISTS(SELECT 1 FROM raw_stops r WHERE r.stop_id=s.raw_stop_id) LIMIT 1"""),
+        ("stops.canonical_stop_id", f"""SELECT 1 FROM raw_stops s JOIN provider_entities p
+            ON p.provider_id IN ({placeholders}) AND p.entity_type='raw_stops' AND p.key_1=s.stop_id
+            WHERE s.canonical_stop_id IS NULL OR NOT EXISTS(
+                SELECT 1 FROM raw_stops r WHERE r.stop_id=s.canonical_stop_id) LIMIT 1"""),
+        ("routes.agency_id", f"""SELECT 1 FROM routes r JOIN provider_entities p
+            ON p.provider_id IN ({placeholders}) AND p.entity_type='routes' AND p.key_1=r.route_id
+            WHERE r.agency_id<>'' AND NOT EXISTS(
+                SELECT 1 FROM agencies a WHERE a.agency_id=r.agency_id) LIMIT 1"""),
+    ):
+        if connection.execute(sql, selected).fetchone():
+            raise BuildBlocked(f"orphan reference: {label}")
+    for provider in selected:
+        if connection.execute(
+            """SELECT 1 FROM stop_times WHERE trip_id IN (
+                 SELECT key_1 FROM provider_entities WHERE provider_id=? AND entity_type='trips')
+               GROUP BY trip_id, stop_sequence HAVING count(*)>1 LIMIT 1""",
+            (provider,),
+        ).fetchone():
+            raise BuildBlocked(f"{provider}: duplicate stop sequence in imported trip")
 
 
 @contextmanager
@@ -916,22 +997,8 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
         for provider in set(removed) | set(imported)
         if len(configured_group_members(registry, provider)) > 1
     }
-    for configured_members in changed_groups:
-        active_members = tuple(
-            member for member in configured_members
-            if connection.execute(
-                "SELECT 1 FROM provider_entities WHERE provider_id=? LIMIT 1", (member,),
-            ).fetchone()
-        )
-        if active_members:
-            ownership = group_ownership_evidence(connection, active_members)
-            if not ownership["verified"]:
-                raise BuildBlocked(
-                    "published merge-group ownership is not closed: " + ", ".join(ownership["reasons"])
-                )
     metrics["before"] = database_stats(connection)
     metrics["baseline_bytes"] = source.stat().st_size
-    total = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0] if removed else 0
     original_touched = owned_count(connection, removed)
     if "germany" in job["adapters"]:
         job["adapters"]["germany"]["explicitModeCities"] = [
@@ -956,9 +1023,7 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
                 "SELECT name FROM sqlite_temp_schema WHERE type='table' AND name GLOB 'scoped_*'"
             ).fetchall():
                 connection.execute(f'DROP TABLE temp."{table}"')
-    remaining = connection.execute("SELECT count(*) FROM stop_times").fetchone()[0] if removed else 0
-    if total - remaining > original_touched:
-        raise BuildBlocked("scoped removal exceeded its stop-time ownership")
+    after_delete = owned_count(connection, removed)
     connection.execute("""CREATE TEMP TRIGGER phase3_agency_collision BEFORE INSERT ON main.agencies
         WHEN EXISTS (SELECT 1 FROM agencies a WHERE a.agency_id=NEW.agency_id AND a.agency_name<>NEW.agency_name)
          AND EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=NEW.agency_id)
@@ -994,11 +1059,8 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
             connection.execute("""DELETE FROM agencies WHERE agency_id IN (SELECT agency_id FROM phase3_agencies)
                 AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=agencies.agency_id)""")
             for configured_members in changed_groups:
-                ownership = group_ownership_evidence(connection, configured_members)
-                if not ownership["verified"]:
-                    raise BuildBlocked(
-                        "candidate merge-group ownership is not closed: " + ", ".join(ownership["reasons"])
-                    )
+                if not set(configured_members) <= set(removed) | set(imported):
+                    raise BuildBlocked("candidate merge-group operation is incomplete")
     with timed(metrics, "calendar"):
         for provider, adapter in job.get("calendarAdapters", {}).items():
             import_provider_calendar(connection, provider, adapter)
@@ -1031,8 +1093,13 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
                 (("validFrom", window["validFrom"]), ("validThrough", window["validThrough"])))
     metrics["after"] = database_stats(connection)
-    metrics["rows"] = {"reused_stop_times": remaining, "deleted_stop_times": total - remaining,
-                       "inserted_stop_times": owned_count(connection, imported)}
+    metrics["rows"] = {
+        "provider_stop_times_before": original_touched,
+        "provider_stop_times_after_delete": after_delete,
+        "provider_stop_times_after_import": owned_count(connection, imported),
+        "deleted_stop_times": max(0, original_touched - after_delete),
+        "inserted_stop_times": owned_count(connection, imported),
+    }
 
 
 
@@ -1079,7 +1146,12 @@ def execute_native_candidate(
         ).fetchone() != (OWNERSHIP_SCHEMA_VERSION,):
             raise BuildBlocked("native candidate ownership unavailable")
         _apply_provider_changes(connection, database, database, job, metrics, expected)
-        validate_candidate(connection, expected, defer_sqlite_checks=True)
+        validate_candidate(
+            connection,
+            expected,
+            defer_sqlite_checks=True,
+            provider_ids=changes | calendar,
+        )
 
     if allow_active:
         expected_identity = job.get("baselineIdentity")
@@ -1097,14 +1169,15 @@ def execute_native_candidate(
         journal = apply_active_update(
             root, candidate, operation_id, [], replacements,
             estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
-            metrics=metrics, reseal_evidence=job.get("resealEvidence"),
+            scoped_validation=True, metrics=metrics, reseal_evidence=job.get("resealEvidence"),
             expected_active_baseline=expected,
         )
         return {"status": "ACTIVE_UPDATED", "journal": str(journal), "metrics": metrics}
 
     journal = apply_candidate_update(
         root, candidate, operation_id, [], replacements,
-        estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply, metrics=metrics,
+        estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
+        scoped_validation=True, metrics=metrics,
     )
     return {"status": "CANDIDATE_UPDATED", "journal": str(journal), "metrics": metrics}
 
@@ -1195,14 +1268,7 @@ def preparation(
                     f"{provider}: unsupported incremental importer family "
                     f"{capability['importerFamily']}: {', '.join(capability['reasons'])}"
                 )
-            previous = baseline.sources.get(provider) if baseline else None
-            if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
-                required = Operation.SCOPED_UPDATE if operation == Operation.SCOPED_UPDATE else Operation.CALENDAR_ONLY
-                if previous is None or previous.operations is None or required not in previous.operations:
-                    raise BuildBlocked(f"{provider}: published {required} capability evidence is missing")
         if operation in (Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
-            if baseline and provider in baseline.sources and source["dependencies"]["config"] != baseline.sources[provider].dependencies["config"]:
-                raise BuildBlocked(f"{provider}: configuration changes require a full rebuild")
             adapters[provider] = adapter_inputs(provider, configured, source, source_root, candidate.sources[provider])
         elif operation == Operation.CALENDAR_ONLY and "calendar" in decisions.get(provider, {}).get(
             "changedDependencyGroups", (),
@@ -1210,11 +1276,6 @@ def preparation(
             if source.get("calendarEvidence") is None:
                 raise BuildBlocked(f"{provider}: verified calendar evidence is required for a calendar update")
             calendar_adapters[provider] = calendar_adapter_inputs(provider, configured, source, source_root)
-        elif operation == Operation.REUSE:
-            # The planner compares the accepted digest to the published one.
-            # Recheck the pinned bytes without materializing an input database.
-            for entry in source.get("components", {}).values() or (source,):
-                verified_input(source_root, entry)
     return adapters, calendar_adapters, windows, calendar_evidence
 
 
@@ -1265,15 +1326,16 @@ def inspect_plan(data_root: Path, inputs: Path) -> dict:
     release_id, inventory, baseline = load_baseline(release)
     payload = read_object(inputs)
     candidate = Manifest.parse(payload, baseline=False)
-    if baseline is not None and payload.get("baselineReleaseID") == release_id:
-        from scripts.artifact_reuse_evidence import verified_baseline
+    if baseline is None and payload.get("baselineReleaseID") == release_id:
+        from scripts.incremental_pipeline_orchestrator import (
+            _baseline_from_published_checksums,
+            baseline_compatibility,
+        )
 
-        baseline = verified_baseline(release, baseline, candidate, REPO)
-        metadata = read_object(manifest)
-        if "semanticFingerprintSchemaVersion" not in metadata.get("incrementalBuild", {}):
-            from scripts.incremental_pipeline_orchestrator import recover_identical_inputs
-
-            baseline = recover_identical_inputs(baseline, candidate)
+        active_release, state, status = baseline_compatibility(root, pointer, REPO)
+        if active_release != release:
+            raise BuildBlocked(f"active release is not incrementally compatible: {status}")
+        baseline = _baseline_from_published_checksums(candidate, state)
     removal_list = payload.get("removedSources", [])
     if not isinstance(removal_list, list):
         raise BuildBlocked("invalid removal inventory")

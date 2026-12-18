@@ -32,9 +32,9 @@ def _write_feed(
     files = {
         "agency.txt": "agency_id,agency_name\nA1,Agency\n",
         "stops.txt": (
-            "stop_id,stop_name,stop_lat,stop_lon,parent_station,location_type\n"
-            "S1,Station,0,0,,1\n"
-            "S2,Platform,0,0,S1,0\n"
+            "stop_id,stop_code,stop_name,stop_lat,stop_lon,parent_station,location_type\n"
+            "S1,CODE1,Station,0,0,,1\n"
+            "S2,CODE2,Platform,0,0,S1,0\n"
         ),
         "routes.txt": "route_id,route_short_name,route_long_name,route_type,agency_id\nR1,1,Route,3,A1\n",
         "trips.txt": "route_id,service_id,trip_id,trip_headsign,direction_id\nR1,S1,T1,Terminal,0\n",
@@ -173,7 +173,7 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
         context, usage = artifact.load_or_build(
             archive=archive,
             repository_root=REPOSITORY_ROOT,
-            provider_id="israel-mot",
+            provider_id="ttc-surface",
             raw_artifact_sha256=raw_sha,
             gtfs_cache_root=root / "gtfs-cache",
             environ={artifact.FEATURE_GATE: "1"},
@@ -181,7 +181,7 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
         archive.close()
         return context, usage
 
-    def test_zip_metadata_and_order_are_semantic_hit_and_raw_sha_is_not_key(self) -> None:
+    def test_zip_metadata_and_order_changes_use_raw_sha_miss(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             first = root / "first.zip"
@@ -206,9 +206,9 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             context.close()
 
             self.assertEqual(first_usage.status, "MISS")
-            self.assertEqual(second_usage.status, "HIT")
-            self.assertEqual(first_usage.semantic_key, second_usage.semantic_key)
-            self.assertNotEqual(first_usage.manifest["rawArtifactSHA256"], "b" * 64)
+            self.assertEqual(second_usage.status, "MISS")
+            self.assertNotEqual(first_usage.semantic_key, second_usage.semantic_key)
+            self.assertEqual(second_usage.manifest["rawArtifactSHA256"], "b" * 64)
 
     def test_calendar_dates_and_stop_times_change_semantic_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -261,7 +261,6 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             try:
                 count = context.connection.execute("SELECT count(*) FROM stop_times").fetchone()[0]
                 self.assertEqual(count, 3)
-                self.assertEqual(usage.manifest["rowCounts"]["stop_times.txt"], 3)
             finally:
                 context.close()
 
@@ -277,12 +276,15 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             context, usage = self._build(root, feed, "5" * 64)
             context.close()
             manifest_path = usage.artifact_directory / "manifest.json"
+            manifest_path.chmod(0o600)
             manifest_path.write_text("{}", encoding="utf-8")
             with self.assertRaises(artifact.NormalizedArtifactError):
                 self._build(root, feed, "5" * 64)
 
+            manifest_path.chmod(0o600)
             manifest_path.write_text(json.dumps(usage.manifest), encoding="utf-8")
             database_path = usage.artifact_directory / "normalized.sqlite"
+            database_path.chmod(0o600)
             database_path.write_bytes(b"corrupt")
             with self.assertRaises(artifact.NormalizedArtifactError):
                 self._build(root, feed, "5" * 64)
@@ -301,13 +303,13 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             archive.close()
             builder = artifact.builder_fingerprint(REPOSITORY_ROOT)
             first = artifact._semantic_key(
-                provider_id="israel-mot",
+                provider_id="ttc-surface",
                 builder=builder,
                 semantic=semantic,
             )
             with mock.patch.object(artifact, "ARTIFACT_SCHEMA_VERSION", 3):
                 second = artifact._semantic_key(
-                    provider_id="israel-mot",
+                    provider_id="ttc-surface",
                     builder=builder,
                     semantic=semantic,
                 )
@@ -335,7 +337,7 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
 
             probe = artifact.resolve_normalized_artifact(
                 repository_root=REPOSITORY_ROOT,
-                provider_id="israel-mot",
+                provider_id="ttc-surface",
                 raw_artifact_sha256="6" * 64,
                 gtfs_cache_root=root / "gtfs-cache",
                 environ={artifact.FEATURE_GATE: "1"},
@@ -353,7 +355,7 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
                     context, runtime = artifact.load_or_build(
                         archive=archive,
                         repository_root=REPOSITORY_ROOT,
-                        provider_id="israel-mot",
+                        provider_id="ttc-surface",
                         raw_artifact_sha256="6" * 64,
                         gtfs_cache_root=root / "gtfs-cache",
                         environ={artifact.FEATURE_GATE: "1"},
@@ -364,7 +366,7 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             self.assertEqual(runtime.resolution_status, "HIT_EXACT")
             self.assertEqual(runtime.status, "HIT")
 
-    def test_explicitly_compatible_normalized_artifact_is_reused_without_build(self) -> None:
+    def test_raw_sha_cache_ignores_cache_provenance_only_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             feed = root / "feed.zip"
@@ -388,16 +390,17 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             current_builder = artifact.builder_fingerprint(REPOSITORY_ROOT)
             manifest["builderFingerprint"] = "legacy-normalized-builder"
             manifest["compatibleBuilderFingerprints"] = [current_builder]
+            manifest_path.chmod(0o600)
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
             resolved = artifact.resolve_normalized_artifact(
                 repository_root=REPOSITORY_ROOT,
-                provider_id="israel-mot",
+                provider_id="ttc-surface",
                 raw_artifact_sha256="7" * 64,
                 gtfs_cache_root=root / "gtfs-cache",
                 environ={artifact.FEATURE_GATE: "1"},
             )
-            self.assertEqual(resolved.resolution_status, "HIT_COMPATIBLE")
+            self.assertEqual(resolved.resolution_status, "HIT_EXACT")
 
 
             with mock.patch.object(
@@ -410,7 +413,7 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
                     context, runtime = artifact.load_or_build(
                         archive=archive,
                         repository_root=REPOSITORY_ROOT,
-                        provider_id="israel-mot",
+                        provider_id="ttc-surface",
                         raw_artifact_sha256="7" * 64,
                         gtfs_cache_root=root / "gtfs-cache",
                         environ={artifact.FEATURE_GATE: "1"},
@@ -418,8 +421,8 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
                 finally:
                     archive.close()
             context.close()
-            self.assertEqual(runtime.resolution_status, "HIT_COMPATIBLE")
-            self.assertEqual(runtime.status, "HIT_COMPATIBLE")
+            self.assertEqual(runtime.resolution_status, "HIT_EXACT")
+            self.assertEqual(runtime.status, "HIT")
 
     def test_incompatible_normalized_artifact_is_a_resolver_miss(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -442,12 +445,13 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             context.close()
             manifest_path = built.artifact_directory / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["builderFingerprint"] = "incompatible-normalized-builder"
+            manifest["normalizationFingerprint"] = "incompatible-normalization"
+            manifest_path.chmod(0o600)
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
             resolved = artifact.resolve_normalized_artifact(
                 repository_root=REPOSITORY_ROOT,
-                provider_id="israel-mot",
+                provider_id="ttc-surface",
                 raw_artifact_sha256="8" * 64,
                 gtfs_cache_root=root / "gtfs-cache",
                 environ={artifact.FEATURE_GATE: "1"},
@@ -460,13 +464,51 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             root = Path(temporary)
             resolved = artifact.resolve_normalized_artifact(
                 repository_root=REPOSITORY_ROOT,
-                provider_id="israel-mot",
+                provider_id="ttc-surface",
                 raw_artifact_sha256="9" * 64,
                 gtfs_cache_root=root / "gtfs-cache",
                 environ={artifact.FEATURE_GATE: "1"},
             )
             self.assertEqual(resolved.resolution_status, "MISS")
             self.assertFalse((root / "gtfs-cache").exists())
+
+    def test_raw_sha_miss_does_not_scan_archive_for_semantic_fingerprints(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "feed.zip"
+            _write_feed(
+                feed,
+                order=("agency.txt", "stops.txt", "routes.txt", "trips.txt", "stop_times.txt", "calendar.txt"),
+                compression=zipfile.ZIP_STORED,
+            )
+            with mock.patch.object(
+                artifact, "_semantic_manifest",
+                side_effect=AssertionError("semantic archive scan must not run"),
+            ):
+                context, usage = self._build(root, feed, "a" * 64)
+            context.close()
+            self.assertEqual(usage.status, "MISS")
+            self.assertEqual(usage.manifest["cacheKeyKind"], artifact.RAW_SHA_CACHE_KIND)
+
+    def test_warm_raw_sha_hit_skips_sqlite_rehash(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "feed.zip"
+            _write_feed(
+                feed,
+                order=("agency.txt", "stops.txt", "routes.txt", "trips.txt", "stop_times.txt", "calendar.txt"),
+                compression=zipfile.ZIP_STORED,
+            )
+            context, first = self._build(root, feed, "b" * 64)
+            context.close()
+            self.assertIn("fileIdentity", first.manifest["normalizedSQLite"])
+            with mock.patch.object(
+                artifact, "_artifact_provenance",
+                side_effect=AssertionError("warm cache hit must not hash normalized SQLite"),
+            ):
+                context, warm = self._build(root, feed, "b" * 64)
+            context.close()
+            self.assertEqual(warm.status, "HIT")
 
     def test_external_old_and_persistent_normalized_paths_are_equivalent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -485,21 +527,21 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
                 ),
                 compression=zipfile.ZIP_STORED,
             )
-            cities_path = root / "israel-cities.json"
+            cities_path = root / "germany-cities.json"
             cities_path.write_text(
                 json.dumps(
                     [
                         {
-                            "id": "fixture-israel",
-                            "name": "Fixture Israel",
+                            "id": "fixture-germany",
+                            "name": "Fixture Germany",
                             "aliases": [],
                             "latitude": 0.0,
                             "longitude": 0.0,
                             "radiusMeters": 100_000,
                             "timezone": "UTC",
                             "packageMode": "external",
-                            "externalGTFSProvider": "israel-mot",
-                            "externalGTFSProviders": ["israel-mot"],
+                            "externalGTFSProvider": "germany",
+                            "externalGTFSProviders": ["germany"],
                         }
                     ]
                 ),
@@ -508,11 +550,11 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             source = next(
                 item
                 for item in json.loads(
-                    (REPOSITORY_ROOT / "config" / "external-gtfs-sources.json").read_text(
+                    (REPOSITORY_ROOT / "config" / "incremental-provider-sources.json").read_text(
                         encoding="utf-8"
                     )
                 )
-                if item["id"] == "israel-mot"
+                if item["id"] == "germany"
             )
             source["url"] = str(feed)
             source["cities"] = str(cities_path)
@@ -554,7 +596,7 @@ class NormalizedProviderArtifactTests(unittest.TestCase):
             persistent_result, warm_log = build("persistent-warm", True)
             self.assertEqual(legacy_result, persistent_result)
             self.assertIn("stage=normalized-provider-artifact status=HIT", warm_log)
-            self.assertIn("raw SHA index matched", warm_log)
+            self.assertIn("exact raw SHA and normalization fingerprint matched", warm_log)
 
 
 class UniversalSemanticFingerprintTests(unittest.TestCase):

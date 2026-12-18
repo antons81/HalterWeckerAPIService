@@ -1011,10 +1011,10 @@ assert callable(validate_validation_receipt)
         metadata = json.loads((release / "release-metadata.json").read_text())
         self.assertNotIn("poland-pila", metadata["sourceArtifacts"])
         self.assertEqual(metadata["skippedSources"]["poland-pila"]["status"], "skipped-unavailable")
-        self.assertEqual(metadata["incrementalBuild"]["skippedSources"], metadata["skippedSources"])
+        self.assertNotIn("incrementalBuild", metadata)
         self.assertIn("stage=activation status=PASS mode=DRY_RUN", result.stdout)
 
-    def test_full_sqlite_bootstrap_reaches_activation_dry_run(self) -> None:
+    def test_legacy_bootstrap_flag_does_not_add_a_full_scan_stage(self) -> None:
         self.configure_resume_pointer_layout()
         result = self.run_pipeline(
             USE_DEFAULT_PRODUCTION="1",
@@ -1025,14 +1025,15 @@ assert callable(validate_validation_receipt)
         self.assertEqual(result.returncode, 0, result.stderr)
         release = self.data_root / "releases" / self.candidate_release_id()
         metadata = json.loads((release / "release-metadata.json").read_text())
-        self.assertIn("departures.sqlite", metadata["incrementalBuild"]["artifactDigests"])
+        self.assertNotIn("incrementalBuild", metadata)
         state = json.loads((release / "release-state.json").read_text())
         self.assertEqual(state["completedStage"], "handoff-readiness")
+        self.assertIn("baseline-bootstrap=skipped", result.stdout)
         self.assertIn("stage=incremental-candidate-validation status=PASS", result.stdout)
         self.assertIn("stage=activation status=PASS mode=DRY_RUN", result.stdout)
         self.assertEqual(os.readlink(self.data_root / "current-release"), "releases/old")
 
-    def test_full_sqlite_bootstrap_failure_blocks_preflight_and_activation(self) -> None:
+    def test_legacy_bootstrap_flag_cannot_block_publication_checks(self) -> None:
         self.configure_resume_pointer_layout()
         mock = self.bin_directory / "python3"
         source = mock.read_text()
@@ -1047,10 +1048,10 @@ assert callable(validate_validation_receipt)
             HALTEWECKER_ACTIVATION_DRY_RUN="1",
         )
 
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("stage=legacy-import status=PASS", result.stdout)
-        self.assertNotIn("stage=activation", result.stdout)
-        self.assertFalse((self.root / "consumer-preflight-calls.log").exists())
+        self.assertIn("stage=activation status=PASS mode=DRY_RUN", result.stdout)
+        self.assertTrue((self.root / "consumer-preflight-calls.log").exists())
         self.assertEqual(os.readlink(self.data_root / "current-release"), "releases/old")
 
     def test_consumer_preflight_failure_does_not_switch_published_pointers(self) -> None:

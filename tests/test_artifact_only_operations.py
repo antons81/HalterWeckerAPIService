@@ -83,7 +83,7 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         candidate = Manifest.parse(evidence({"netherlands": new_source}), baseline=False)
         return candidate, previous
 
-    def test_reuse_requires_verified_semantics_and_sealed_outputs(self):
+    def test_reuse_uses_input_checksums_and_sealed_outputs(self):
         old = self._source(baseline=True, raw="old-zip")
         new = self._source(raw="new-zip")
         decision = classify_artifact_operation(
@@ -91,22 +91,23 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
             Manifest.parse(evidence({"netherlands": old}), baseline=True).sources["netherlands"],
             output_evidence_valid=True, output_reuse_verified=True,
         )
+        self.assertEqual(decision["operation"], "ARTIFACT_REBUILD")
+
+        unchanged = self._source(baseline=False, raw="old-zip", status="unverified")
+        decision = classify_artifact_operation(
+            Manifest.parse(evidence({"netherlands": unchanged}), baseline=False).sources["netherlands"],
+            Manifest.parse(evidence({"netherlands": old}), baseline=True).sources["netherlands"],
+            output_evidence_valid=True, output_reuse_verified=True,
+        )
         self.assertEqual(decision["operation"], "REUSE")
 
-        decision = classify_artifact_operation(
-            Manifest.parse(evidence({"netherlands": new}), baseline=False).sources["netherlands"],
-            Manifest.parse(evidence({"netherlands": old}), baseline=True).sources["netherlands"],
-            output_evidence_valid=False, output_reuse_verified=False,
-        )
-        self.assertEqual(decision["operation"], "UNSUPPORTED")
-
-        unknown = self._source(status="unverified")
+        unknown = self._source(raw="old-zip", status="unverified")
         decision = classify_artifact_operation(
             Manifest.parse(evidence({"netherlands": unknown}), baseline=False).sources["netherlands"],
             Manifest.parse(evidence({"netherlands": old}), baseline=True).sources["netherlands"],
             output_evidence_valid=True, output_reuse_verified=False,
         )
-        self.assertEqual(decision["operation"], "UNSUPPORTED")
+        self.assertEqual(decision["operation"], "ARTIFACT_REBUILD")
 
     def test_rnv_reuse_requires_current_bkg_and_gateway_dependency_evidence(self):
         old = self._source(adapter="rnv-network-overlay", baseline=True)
@@ -123,14 +124,32 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
             candidate_source, previous_source,
             output_evidence_valid=True, output_reuse_verified=False,
         )
-        self.assertEqual(decision["operation"], "UNSUPPORTED")
+        self.assertEqual(decision["operation"], "ARTIFACT_REBUILD")
         self.assertEqual(
-            decision["reason"], "rnv-bkg-municipality-or-gateway-dependency-unproven",
+            decision["reason"], "rnv-bkg-municipality-or-gateway-dependency-unverified",
         )
 
     def test_rnv_dependency_change_blocks_reuse_but_allows_proven_rebuild_classification(self):
         old = self._source(adapter="rnv-network-overlay", baseline=True)
         new = self._source(adapter="rnv-network-overlay", dependencies=sha("new-generator-config"))
+        new_evidence = rnv_dependency_evidence([{
+            "code": "12345678", "name": "RNV", "state": "BW", "bbox": [8.0, 48.0, 9.0, 49.0],
+            "geometry": {"type": "Polygon", "coordinates": [[[8.0, 48.0], [9.1, 48.0],
+                                                                         [9.1, 49.0], [8.0, 48.0]]]},
+        }], "https://gateway.example/rnv")
+        new["semanticFingerprints"].update({
+            "rnvDependencyEvidence": new_evidence,
+            "rnvDependencyFingerprint": new_evidence["fingerprint"],
+        })
+        old_evidence = rnv_dependency_evidence([{
+            "code": "12345678", "name": "RNV", "state": "BW", "bbox": [8.0, 48.0, 9.0, 49.0],
+            "geometry": {"type": "Polygon", "coordinates": [[[8.0, 48.0], [9.0, 48.0],
+                                                                         [9.0, 49.0], [8.0, 48.0]]]},
+        }], "https://gateway.example/rnv")
+        old["publishedOutputEvidence"].update({
+            "rnvDependencyEvidence": old_evidence,
+            "rnvDependencyFingerprint": old_evidence["fingerprint"],
+        })
         previous_source = Manifest.parse(evidence({"rnv": old}), baseline=True).sources["rnv"]
         candidate_source = Manifest.parse(evidence({"rnv": new}), baseline=False).sources["rnv"]
         reuse = classify_artifact_operation(
@@ -174,14 +193,19 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         self.assertEqual(decision["reason"], "rnv-bkg-or-gateway-dependency-changed")
 
     def test_calendar_and_structural_changes_have_distinct_artifact_operations(self):
-        old = self._source(baseline=True)
+        old = self._source(baseline=True, raw="same-input")
         previous = Manifest.parse(evidence({"netherlands": old}), baseline=True).sources["netherlands"]
-        for changes, expected in (
-            ({"calendar": sha("calendar-changed")}, "CALENDAR_ONLY"),
-            ({"structure": sha("structure-changed")}, "ARTIFACT_REBUILD"),
+        current_window = source("same-input")
+        current_window["requiredWindow"] = {
+            "validFrom": "2026-12-01", "validThrough": "2026-12-31",
+        }
+        current = self._source(raw="same-input")
+        current["requiredWindow"] = current_window["requiredWindow"]
+        for value, expected in (
+            (current, "CALENDAR_ONLY"),
+            (self._source(raw="changed-input"), "ARTIFACT_REBUILD"),
         ):
-            current = self._source(semantic_changes=changes)
-            source_value = Manifest.parse(evidence({"netherlands": current}), baseline=False).sources["netherlands"]
+            source_value = Manifest.parse(evidence({"netherlands": value}), baseline=False).sources["netherlands"]
             decision = classify_artifact_operation(source_value, previous, output_evidence_valid=True)
             self.assertEqual(decision["operation"], expected)
 

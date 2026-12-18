@@ -144,7 +144,7 @@ class ReleaseStateTests(unittest.TestCase):
             bootstrap_repository=REPOSITORY_ROOT,
         )
 
-    def test_legacy_tree_order_still_checks_every_byte(self):
+    def test_legacy_checkpoint_hash_validates_stop_data_and_detects_mutation(self):
         from unittest.mock import patch
         import release_state as rs
         root = self.candidate / "stop-data"
@@ -161,7 +161,7 @@ class ReleaseStateTests(unittest.TestCase):
         with patch.object(rs, "read_state", return_value=state):
             rs.verify_candidate_stop_data(self.candidate)
             (root / "stops-extra").write_bytes(b"new")
-            with self.assertRaises(rs.ResumeError):
+            with self.assertRaisesRegex(ResumeError, "integrity evidence mismatch: stop-data"):
                 rs.verify_candidate_stop_data(self.candidate)
 
     def test_bootstrap_refuses_preexisting_metadata_tampering(self):
@@ -246,14 +246,15 @@ class ReleaseStateTests(unittest.TestCase):
                 with patch("scripts.bootstrap_incremental_baseline.bootstrap", side_effect=run_then_mutate):
                     with self.assertRaisesRegex(
                         ResumeError,
-                        "bootstrap changed metadata|integrity evidence mismatch|tree changed during bootstrap",
+                        "bootstrap changed metadata|integrity evidence mismatch|tree changed during bootstrap|bootstrap changed stop-data manifest",
                     ):
                         self._write_bootstrap_state()
                 self.assertEqual((self.candidate / "release-state.json").read_bytes(), original_state)
 
-    def test_bootstrap_reuses_verified_stop_data_digest_and_seals_database_once(self):
+    def test_bootstrap_reuses_verified_stop_data_and_uses_identity_seal_for_database(self):
         import release_state as release_state_module
         from scripts import bootstrap_incremental_baseline
+        from scripts.transaction_file_seal import TransactionFileSeal
         from scripts.artifact_provenance import artifact_provenance as original_artifact_provenance
         from scripts.artifact_provenance import stop_data_artifact_provenance as original_stop_provenance
 
@@ -271,7 +272,11 @@ class ReleaseStateTests(unittest.TestCase):
                 database_artifact_calls.append(Path(path))
             return original_artifact_provenance(path, **kwargs)
 
-        with patch.object(release_state_module, "stop_data_artifact_provenance",
+        with patch.object(TransactionFileSeal, "capture",
+                          side_effect=AssertionError("Bootstrap must not hash the full SQLite")), \
+             patch.object(TransactionFileSeal, "capture_identity",
+                          wraps=TransactionFileSeal.capture_identity) as capture_identity, \
+             patch.object(release_state_module, "stop_data_artifact_provenance",
                           side_effect=track_stop_data), \
              patch.object(bootstrap_incremental_baseline, "stop_data_artifact_provenance",
                           side_effect=AssertionError("bootstrap must reuse checkpoint digest")), \
@@ -283,8 +288,9 @@ class ReleaseStateTests(unittest.TestCase):
              }):
             self._write_bootstrap_state()
 
-        self.assertEqual(stop_data_calls, [self.candidate / "stop-data"])
+        self.assertEqual(stop_data_calls, [])
         self.assertEqual(database_artifact_calls, [])
+        capture_identity.assert_called_once_with(database_path)
         self.assertEqual(bootstrap_call.call_args.kwargs["provider_ids"], {"germany"})
         self.assertTrue(database_path.is_file())
 
@@ -298,6 +304,38 @@ class ReleaseStateTests(unittest.TestCase):
             state = json.loads(state_path.read_text())
             self.assertEqual(state["completedStage"], stage)
             self.assertEqual(state["candidateIntegrity"], evidence)
+
+    def test_checkpoint_reuses_unchanged_stop_data_digest_without_reading_packages_again(self):
+        import release_state as release_state_module
+
+        self._write_state("candidate-validation")
+        with patch.object(
+            release_state_module,
+            "_validate_integrity_tree",
+            side_effect=AssertionError("unchanged stop packages must not be rescanned"),
+        ):
+            self._write_state("static-departures")
+
+        state = json.loads((self.candidate / "release-state.json").read_text())
+        stop_data_entry = state["candidateIntegrity"]["files"]["stop-data"]
+        self.assertRegex(stop_data_entry["treeIdentity"], r"^[0-9a-f]{64}$")
+
+    def test_resume_checks_stop_data_identity_without_rehashing_package_contents(self):
+        import release_state as release_state_module
+
+        self._write_state("candidate-validation")
+        self._write_state("static-departures")
+        state = json.loads((self.candidate / "release-state.json").read_text())
+        with patch.object(
+            release_state_module,
+            "stop_data_artifact_provenance",
+            side_effect=AssertionError("sealed stop packages must not be rehashed"),
+        ):
+            release_state_module._verify_candidate_integrity(
+                self.candidate,
+                "static-departures",
+                state,
+            )
 
     def test_bootstrap_cannot_run_again_or_change_evidence_after_import(self):
         self._write_state("candidate-validation")
@@ -675,7 +713,7 @@ class ReleaseStateTests(unittest.TestCase):
         runtime_manifest.parent.mkdir(parents=True)
         runtime_manifest.write_text("[]", encoding="utf-8")
 
-        with self.assertRaisesRegex(ResumeError, "cannot fingerprint integrity artifact"):
+        with self.assertRaisesRegex(ResumeError, "JSON artifact is not an object"):
             self._inspect()
 
     def test_candidate_fifo_is_refused_without_reading_it(self) -> None:

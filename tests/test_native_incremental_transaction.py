@@ -208,9 +208,12 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         from scripts.transaction_file_seal import TransactionFileSeal
 
         with mock.patch.object(TransactionFileSeal, "capture", wraps=TransactionFileSeal.capture) as capture, \
+             mock.patch.object(TransactionFileSeal, "capture_identity",
+                                wraps=TransactionFileSeal.capture_identity) as capture_identity, \
              mock.patch.object(artifact_reuse_evidence, "file_record", wraps=artifact_reuse_evidence.file_record) as records:
             native._verify_active_commit(self.active, native._read_journal(journal))
-        capture.assert_called_once_with(self.active_database, mock.ANY)
+        capture.assert_not_called()
+        capture_identity.assert_called_once_with(self.active_database)
         self.assertNotIn(self.active_database, [call.args[0] for call in records.call_args_list])
         native.rollback_candidate_update(self.root, journal)
         self.assertEqual(self.active_row_value(), "old")
@@ -254,6 +257,8 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             self.apply_active(reseal_evidence={"legacyCommittedRelease": True})
 
     def test_active_update_mutates_only_current_release_and_rolls_back(self):
+        from scripts.transaction_file_seal import TransactionFileSeal
+
         original_inode = self.active_database.stat().st_ino
 
         journal = self.apply_active()
@@ -271,10 +276,9 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         metadata = json.loads((self.active / "release-metadata.json").read_text())
         self.assertEqual(
             metadata["incrementalBuild"]["artifactDigests"]["departures.sqlite"],
-            {
-                "sha256": native._sha256(self.active_database)[0],
-                "size": native._sha256(self.active_database)[1],
-            },
+            TransactionFileSeal.capture_identity(self.active_database).record(
+                self.active_database,
+            ),
         )
         journal_payload = native._read_journal(journal)
         self.assertTrue(journal_payload["sealVerified"])
@@ -368,6 +372,8 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         self.assertEqual(self.active_row_value(), "new")
 
     def test_calendar_reseal_updates_window_and_rollback_restores_previous_evidence(self):
+        from scripts.transaction_file_seal import TransactionFileSeal
+
         old_window = {"validFrom": "2026-01-01", "validThrough": "2026-01-07"}
         new_window = {"validFrom": "2026-01-08", "validThrough": "2026-01-14"}
         with closing(sqlite3.connect(self.active_database)) as connection:
@@ -409,6 +415,12 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         evidence = {
             "calendarProviders": ["germany"],
             "expectedInputSHA256": {"germany": "d" * 64},
+            "calendarEvidence": {"germany": {
+                "rawSHA256": "d" * 64,
+                "complete": True,
+                "coverageStatus": "confirmed-full",
+                "serviceDates": ["2026-01-08", "2026-01-14"],
+            }},
             "databaseWindow": new_window,
         }
 
@@ -449,8 +461,9 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         self.assertEqual(rolled_back["incrementalBuild"]["sources"]["germany"], source)
         self.assertEqual(
             rolled_back["incrementalBuild"]["artifactDigests"]["departures.sqlite"],
-            {"sha256": native._sha256(self.active_database)[0],
-             "size": native._sha256(self.active_database)[1]},
+            TransactionFileSeal.capture_identity(self.active_database).record(
+                self.active_database,
+            ),
         )
         self.assertNotEqual(metadata_path.read_bytes(), original_metadata)
 
@@ -480,7 +493,12 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         incoming.write_text(json.dumps({"verifiedSources": {"germany": {
             "sha256": new_sha, "validation": "passed", "components": {},
             "semanticFingerprints": {"status": "verified"},
-            "calendarEvidence": {"rawSHA256": new_sha},
+            "calendarEvidence": {
+                "rawSHA256": new_sha,
+                "complete": True,
+                "coverageStatus": "confirmed-full",
+                "serviceDates": ["2026-01-08"],
+            },
         }}}))
         evidence = {"scopedSources": {"germany": {"previousSHA256": old_sha, "inputSHA256": new_sha}},
                     "freshnessSHA256": native._sha256(incoming)[0], "databaseWindow": window}
@@ -497,7 +515,8 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             )
             sealed = json.loads(metadata_path.read_text())["incrementalBuild"]
             self.assertEqual(sealed["sources"]["germany"]["sha256"], new_sha)
-            self.assertFalse(sealed["sources"]["germany"]["calendarOnlyEvidence"]["supported"])
+            self.assertNotIn("calendarOnlyEvidence", sealed["sources"]["germany"])
+            self.assertNotIn("scopedOperationEvidence", sealed["sources"]["germany"])
             self.assertEqual(json.loads(release_path.read_text())["sourceFreshness"]["sha256"], native._sha256(freshness)[0])
             native.rollback_candidate_update(self.root, journal)
         self.assertEqual(freshness.read_bytes(), old_freshness)

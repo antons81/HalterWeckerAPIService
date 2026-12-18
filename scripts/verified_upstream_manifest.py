@@ -16,7 +16,8 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from datetime import datetime, timedelta, timezone
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from scripts.artifact_provenance import artifact_provenance, canonical_content_provenance
@@ -39,6 +40,7 @@ from scripts.external_gtfs import (
 )
 from scripts.gtfs_early_validation import (
     CalendarCoverageUnproven, feed_info_window, service_date_masks, validate_timetable,
+    validate_calendar_window, validation_contract,
 )
 from scripts.gtfs_source_cache import validate_gtfs_archive
 from scripts.pipeline_observability import OperationMonitor, emit_event
@@ -198,19 +200,11 @@ def collect_online(args, workspace: Path) -> dict:
         prepare.extend(("--external-gtfs-url", f"sweden={os.environ['SWEDEN_GTFS_URL']}"))
     launcher = str(REPO / "scripts/prepare_gtfs_artifacts.py")
     previous_argv = sys.argv
-    previous_cache_providers = os.environ.get("HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS")
     try:
         sys.argv = [launcher, *prepare]
-        # The planner verifies full semantic evidence in build_manifest; the
-        # transformed cache evidence is only needed by the artifact builder.
-        os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"] = ""
         runpy.run_path(launcher, run_name="__main__")
     finally:
         sys.argv = previous_argv
-        if previous_cache_providers is None:
-            os.environ.pop("HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS", None)
-        else:
-            os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"] = previous_cache_providers
     artifact_registry = load_artifact_source_registry(REPO)
     custom = {
         key: resolve_source(GTFSArtifactCache(cache), key, artifact_source_url(config))
@@ -368,6 +362,32 @@ def verify_archive(
     *,
     include_semantic_fingerprints: bool = False,
 ) -> tuple[str, int] | tuple[str, int, dict[str, object]]:
+    expected_sha = entry.get("sha256")
+    expected_size = entry.get("size")
+    identity = entry.get("fileIdentity")
+    if (
+        entry.get("validation") == "passed"
+        and isinstance(expected_sha, str)
+        and isinstance(expected_size, int)
+        and isinstance(identity, dict)
+    ):
+        try:
+            observed = path.stat(follow_symlinks=True)
+            same_file = identity == {
+                "device": observed.st_dev,
+                "inode": observed.st_ino,
+                "size": observed.st_size,
+                "mtimeNs": observed.st_mtime_ns,
+                "ctimeNs": observed.st_ctime_ns,
+            }
+        except OSError:
+            same_file = False
+        if same_file and expected_size == observed.st_size:
+            if include_semantic_fingerprints:
+                return expected_sha, expected_size, unverified_semantic_fingerprints(
+                    expected_sha, {}, "semantic fingerprints are not required for provider selection",
+                )
+            return expected_sha, expected_size
     semantic = None
     if path.is_dir():
         checksum, size = artifact_provenance(path)
@@ -381,7 +401,7 @@ def verify_archive(
         )
     else:
         checksum, size = validate_gtfs_archive(path)
-    if entry.get("sha256") != checksum or entry.get("size") != size:
+    if expected_sha != checksum or expected_size != size:
         raise ValueError("archive receipt checksum or size mismatch")
     if semantic is not None:
         return checksum, size, semantic
@@ -435,6 +455,9 @@ def transport(entry: dict) -> dict:
             result[key] = value
     if entry.get("httpStatus") in (200, 304):
         result["httpStatus"] = entry["httpStatus"]
+    identity = entry.get("fileIdentity")
+    if isinstance(identity, dict):
+        result["fileIdentity"] = identity
     return result
 
 
@@ -515,14 +538,13 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         if catalog_status == "preserved-stale":
             status = catalog_status
         source_configuration = configs[key].get("source", configs[key])
-        current_semantics = json_artifact_semantic_fingerprints(
-            source_id=key, adapter_id=adapter.adapter_id, payload=artifact_payload,
-            source_config=source_configuration, raw_sha256=raw_checksum,
-            content_sha256=checksum, dependencies=dependencies,
+        current_semantics = unverified_semantic_fingerprints(
+            checksum, dependencies, "semantic fingerprints are not required for provider selection",
         )
     else:
-        checksum, size, primary_semantics = verify_archive(
-            path, entry, include_semantic_fingerprints=True,
+        checksum, size = verify_archive(path, entry)
+        primary_semantics = unverified_semantic_fingerprints(
+            checksum, dependencies, "semantic fingerprints are not required for provider selection",
         )
         entries = entry.get("componentSources", [])
         expected = set(config.get("components", []))
@@ -546,14 +568,14 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         verified_component_paths = []
         for item in entries:
             component_path = semantic_input_path(item.get("path"), root)
-            component_checksum, component_size, component_semantics = verify_archive(
-                component_path, item, include_semantic_fingerprints=True,
-            )
+            component_checksum, component_size = verify_archive(component_path, item)
             if config.get("kind") == "austria":
-                validate_austrian_component(component_path)
+                if item.get("validation") != "passed":
+                    validate_austrian_component(component_path)
                 verified_component_paths.append(component_path)
-            component_semantics = compose_semantic_fingerprints(
-                component_semantics, {}, dependencies,
+            component_semantics = unverified_semantic_fingerprints(
+                component_checksum, dependencies,
+                "semantic fingerprints are not required for provider selection",
             )
             component_semantics.pop("components", None)
             component_semantics_by_id[item["componentID"]] = component_semantics
@@ -561,6 +583,7 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
                 "sha256": component_checksum, "size": component_size,
                 "status": "preserved-stale" if item.get("status") == "preserved-stale" else "verified",
                 "semanticFingerprints": component_semantics,
+                "fileIdentity": item.get("fileIdentity"),
                 **transport(item),
                 **({"reason": outage_reason(item, fallback=True)} if item.get("status") == "preserved-stale" else {}),
             }
@@ -578,14 +601,28 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         else:
             cities, city_matcher = [], matching_external_cities
         if config.get("kind") == "austria" and austrian_inventory_verified:
-            max_offset = max_stop_time_day_offset(verified_component_paths)
-            service_start = window.start - timedelta(days=max_offset)
-            evidence = calendar_window_evidence(verified_component_paths, window.start, window.end)
-            service_evidence = calendar_window_evidence(verified_component_paths, service_start, window.end)
+            max_offset = entry.get("maximumStopTimeDayOffset")
+            cached_calendar = entry.get("calendarEvidence")
+            cached_service = entry.get("serviceCalendarEvidence")
+            expected_window = {
+                "validFrom": window.start.isoformat(),
+                "validThrough": window.end.isoformat(),
+            }
+            if (isinstance(max_offset, int) and max_offset >= 0
+                    and isinstance(cached_calendar, dict)
+                    and cached_calendar.get("requiredWindow") == expected_window
+                    and isinstance(cached_service, dict)):
+                evidence = cached_calendar
+                service_evidence = cached_service
+            else:
+                max_offset = max_stop_time_day_offset(verified_component_paths)
+                service_start = window.start - timedelta(days=max_offset)
+                evidence = calendar_window_evidence(verified_component_paths, window.start, window.end)
+                service_evidence = calendar_window_evidence(verified_component_paths, service_start, window.end)
             entry["calendarEvidence"] = evidence
             entry["serviceCalendarEvidence"] = service_evidence
-            current_semantics = compose_semantic_fingerprints(
-                primary_semantics, component_semantics_by_id, dependencies,
+            current_semantics = unverified_semantic_fingerprints(
+                checksum, dependencies, "semantic fingerprints are not required for provider selection",
             )
         elif config.get("kind") == "austria":
             evidence = None
@@ -598,16 +635,39 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
                 "published Austrian baseline has no independently proven annual components",
             )
         else:
-            evidence = validate_timetable(
-                path, timezone_name=config.get("timezone", "Europe/Zurich" if key == "swiss" else
-                                               "Europe/Amsterdam" if key == "netherlands" else "Europe/Berlin"),
-                cities=cities,
-                find_cities=city_matcher,
-                agency_id=options.get("agencyID") or "",
-                today=window.start, days=days,
+            cached_validation = entry.get("earlyValidation")
+            source_scope = options if options.get("validateStaticWindow") is True \
+                and options.get("routeTypes") is not None else None
+            validation_contract_sha = validation_contract(
+                config.get("timezone", "Europe/Zurich" if key == "swiss" else
+                           "Europe/Amsterdam" if key == "netherlands" else "Europe/Berlin"),
+                cities, str(options.get("agencyID") or "").strip(), source_scope,
             )
-            current_semantics = compose_semantic_fingerprints(
-                primary_semantics, component_semantics_by_id, dependencies,
+            cached_services = (
+                cached_validation.get("scheduledServiceIDs")
+                if isinstance(cached_validation, dict) else None
+            )
+            if (isinstance(cached_validation, dict)
+                    and cached_validation.get("validationContractSHA256") == validation_contract_sha
+                    and isinstance(cached_services, list)
+                    and all(isinstance(item, str) and item for item in cached_services)):
+                evidence = validate_calendar_window(
+                    path,
+                    days=[window.start + timedelta(days=offset) for offset in range(days)],
+                    scheduled_service_ids=cached_services,
+                )
+            else:
+                evidence = validate_timetable(
+                    path, timezone_name=config.get("timezone", "Europe/Zurich" if key == "swiss" else
+                                                   "Europe/Amsterdam" if key == "netherlands" else "Europe/Berlin"),
+                    cities=cities,
+                    find_cities=city_matcher,
+                    agency_id=options.get("agencyID") or "",
+                    today=window.start, days=days, source_scope=source_scope,
+                )
+                evidence["validationContractSHA256"] = validation_contract_sha
+            current_semantics = unverified_semantic_fingerprints(
+                checksum, dependencies, "semantic fingerprints are not required for provider selection",
             )
     adapter = adapter_for_source(key, config)
     if adapter is not None and adapter.adapter_id == "rnv-network-overlay":
@@ -695,6 +755,7 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
         "semanticChange": change_classification,
         "requiredWindow": required, "coverage": coverage, "calendarEvidence": calendar_evidence,
         "validation": "passed",
+        "fileIdentity": entry.get("fileIdentity"),
         "cacheReuseStatus": cache_status(entry),
         "reason": reason, **extra_provenance, **({} if components else transport(entry)),
     }
@@ -744,7 +805,19 @@ def required_calendar_metadata_gaps(records: dict, configs: dict, root: Path, wi
 def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dict:
     release_id, _, previous = load_baseline(args.baseline)
     if previous is None:
-        raise ValueError("a planner-compatible baseline is required")
+        from scripts.incremental_unified_sqlite import open_readonly, schema
+
+        database = args.baseline / "departures.sqlite"
+        with closing(open_readonly(database)) as connection:
+            database_schema = digest(schema(connection), "sqlite-schema")
+        previous_sources = {}
+        previous_skipped = {}
+        previous_ownership_verified = False
+    else:
+        database_schema = previous.database_schema
+        previous_sources = previous.sources
+        previous_skipped = previous.skipped_sources
+        previous_ownership_verified = getattr(previous, "ownership_verified", False)
     window = Window.parse({"validFrom": args.valid_from, "validThrough": args.valid_through})
     if (window.end - window.start).days >= 31:
         raise ValueError("verification window is limited to 31 days")
@@ -765,11 +838,10 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
     if extra or missing:
         raise ValueError(f"upstream inventory mismatch: unexpected={sorted(extra)} missing={sorted(missing)}")
     calendar_gaps = required_calendar_metadata_gaps(records, configs, root, window)
-    if calendar_gaps:
-        for key, dates in calendar_gaps.items():
-            emit_event("FAIL", operation="verify-required-calendar-coverage", stage="incremental-preflight",
-                       provider_id=key, details={"reason": "calendar-metadata-gap", "uncoveredDates": dates})
-        raise ValueError("required calendar metadata gaps: " + ", ".join(calendar_gaps))
+    for key, dates in calendar_gaps.items():
+        emit_event("PROGRESS", operation="provider-calendar-preflight", stage="incremental-preflight",
+                   provider_id=key, details={"status": "incomplete", "uncoveredDates": dates,
+                                             "action": "preserve-published-provider"})
     generators = fingerprints(GENERATORS, REPO / "scripts")
     sql_generators = fingerprints(SQL_GENERATORS, REPO / "scripts")
     importers = fingerprints(IMPORTER, REPO / "scripts")
@@ -807,11 +879,11 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
                 )
             continue
         dependencies = source_dependencies(
-            configs[key], REPO, sql_generators, importers, previous.database_schema, source_id=key,
+            configs[key], REPO, sql_generators, importers, database_schema, source_id=key,
         )
         try:
             with OperationMonitor("verify-upstream-source", stage="incremental-preflight", provider_id=key):
-                verified = verify_source(key, entry, configs, root, window, previous.sources.get(key), dependencies)
+                verified = verify_source(key, entry, configs, root, window, previous_sources.get(key), dependencies)
         except CalendarCoverageUnproven as error:
             if not optional:
                 emit_event("FAIL", operation="verify-required-calendar-coverage", stage="incremental-preflight",
@@ -882,7 +954,7 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
             "mode": "offline-replay" if args.offline_inputs else "online-verification",
             "sourceID": key,
         }
-        if key in previous.skipped_sources:
+        if key in previous_skipped:
             sources[key]["reason"] = "optional-source-recovered"
         adapter = adapter_for_source(key, configs[key])
         if adapter is not None:
@@ -903,9 +975,9 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
             "validThrough": window.end.isoformat(),
         },
         "verifiedAt": datetime.now(timezone.utc).isoformat(),
-        "ownershipVerified": previous.ownership_verified,
+        "ownershipVerified": previous_ownership_verified,
         "ownershipEvidence": "published-baseline-only",
-        "databaseSchemaFingerprint": previous.database_schema,
+        "databaseSchemaFingerprint": database_schema,
         "importerFingerprint": digest(importers, "importer"),
         "sharedInputsFingerprint": digest({
             "generators": sql_generators,

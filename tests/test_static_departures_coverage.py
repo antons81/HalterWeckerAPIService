@@ -301,7 +301,7 @@ class CityCoverageTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as connection:
             connection.execute("DELETE FROM stop_times")
             connection.commit()
-        with self.assertRaisesRegex(CityCoverageError, "hash/size"):
+        with self.assertRaisesRegex(CityCoverageError, "hash does not match"):
             self.validate()
 
     def test_calendar_that_expires_today_is_rejected(self):

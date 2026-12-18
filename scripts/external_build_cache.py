@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -736,6 +737,20 @@ def _stable_ast_dump(node: ast.AST) -> str:
         return ast.dump(node, annotate_fields=True, include_attributes=False)
 
 
+def _stable_generator_call_dump(node: ast.AST) -> str:
+    """Ignore cache-only semantic evidence arguments when fingerprinting outputs."""
+    import copy
+
+    normalized = copy.deepcopy(node)
+    for child in ast.walk(normalized):
+        if isinstance(child, ast.Call):
+            child.keywords = [
+                keyword for keyword in child.keywords
+                if keyword.arg != "semantic_fingerprints"
+            ]
+    return _stable_ast_dump(normalized)
+
+
 def _symbol_dependency_payload(
     path: Path,
     entrypoints: tuple[str, ...],
@@ -842,7 +857,7 @@ def _callsite_dependency_payload(
             parent = parent_by_node.get(parent)
         calls.append({
             "builders": matched,
-            "call": _stable_ast_dump(node),
+            "call": _stable_generator_call_dump(node),
             "controls": controls,
         })
     if not calls:
@@ -1130,6 +1145,7 @@ def _manifest_matches(
     artifacts: tuple[tuple[str, str], ...],
     *,
     compatibility: bool = False,
+    raw_sha_compatibility: bool = False,
 ) -> tuple[bool, str]:
     if not isinstance(manifest, dict):
         return False, "manifest is not an object"
@@ -1169,14 +1185,21 @@ def _manifest_matches(
     if compatibility:
         if manifest.get("semanticFingerprint") not in (None, expected.semantic_fingerprint):
             return False, "semantic fingerprint mismatch"
-        if manifest_schema == CACHE_SCHEMA_VERSION and (
-            manifest.get("inputFingerprintMode") != expected.input_fingerprint_mode
-            or manifest.get("inputFingerprintSchemaVersion")
-            != expected.input_fingerprint_schema_version
-            or manifest.get("inputDependencyContract") != EXTERNAL_STATIC_OUTPUT_CONTRACT
-            or manifest.get("inputFingerprint") != expected.input_fingerprint
-        ):
-            return False, "input fingerprint mismatch"
+        if manifest_schema == CACHE_SCHEMA_VERSION:
+            same_raw_semantic_input = bool(
+                raw_sha_compatibility
+                and expected.input_fingerprint_mode == "raw-sha256"
+                and manifest.get("inputFingerprintMode") == "semantic"
+                and raw_provenance == expected.raw_sha256
+            )
+            if not same_raw_semantic_input and (
+                manifest.get("inputFingerprintMode") != expected.input_fingerprint_mode
+                or manifest.get("inputFingerprintSchemaVersion")
+                != expected.input_fingerprint_schema_version
+                or manifest.get("inputDependencyContract") != EXTERNAL_STATIC_OUTPUT_CONTRACT
+                or manifest.get("inputFingerprint") != expected.input_fingerprint
+            ):
+                return False, "input fingerprint mismatch"
     else:
         if manifest.get("inputFingerprintMode") != expected.input_fingerprint_mode:
             return False, "input fingerprint mode mismatch"
@@ -1234,13 +1257,84 @@ def _manifest_matches(
             and not _immutable_trip_index_base_is_valid(artifact)
         ):
             return False, f"immutable trip index base is invalid for {name}"
-        try:
-            digest, size = artifact_provenance(artifact)
-        except (OSError, ValueError):
-            return False, f"cached artifact cannot be read for {name}"
-        if digest != entry.get("sha256") or size != entry.get("size"):
-            return False, f"cached artifact digest mismatch for {name}"
+        identity = _cache_file_identity(artifact)
+        if identity is None or identity != entry.get("fileIdentity"):
+            try:
+                digest, size = artifact_provenance(artifact)
+            except (OSError, ValueError):
+                return False, f"cached artifact cannot be read for {name}"
+            if digest != entry.get("sha256") or size != entry.get("size"):
+                return False, f"cached artifact digest mismatch for {name}"
     return True, "validated manifest and artifacts"
+
+
+def _cache_file_identity(path: Path) -> dict[str, int] | None:
+    try:
+        value = path.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(value.st_mode)
+        or stat.S_IMODE(value.st_mode) & 0o222
+        or value.st_nlink != 1
+    ):
+        return None
+    return {
+        "device": value.st_dev,
+        "inode": value.st_ino,
+        "size": value.st_size,
+        "mtimeNs": value.st_mtime_ns,
+        "ctimeNs": value.st_ctime_ns,
+        "mode": stat.S_IMODE(value.st_mode),
+        "links": value.st_nlink,
+    }
+
+
+def _seal_cache_manifest(manifest_path: Path, manifest: dict[str, object], directory: Path) -> None:
+    """Record immutable file identities after their checksums have been validated."""
+    outputs = manifest.get("cachedOutputs")
+    if not isinstance(outputs, list):
+        return
+    changed = False
+    for item in outputs:
+        if not isinstance(item, dict):
+            continue
+        relative = _safe_relative_path(item.get("path"))
+        if relative is None:
+            continue
+        artifact = directory / relative
+        try:
+            artifact.chmod(0o444)
+        except OSError:
+            continue
+        identity = _cache_file_identity(artifact)
+        if identity is not None and item.get("fileIdentity") != identity:
+            item["fileIdentity"] = identity
+            changed = True
+    if not changed:
+        return
+    descriptor, name = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=directory)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            json.dump(manifest, stream, ensure_ascii=False, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o444)
+        os.replace(temporary, manifest_path)
+        directory_descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
+    except OSError:
+        return
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
 
 
 class ExternalBuildCache:
@@ -1271,7 +1365,7 @@ class ExternalBuildCache:
         return self._lookup(key, allow_legacy=True, remove_invalid=True)
 
     def probe(self, key: CacheKey) -> CacheLookup:
-        """Validate only the exact current key without building or mutating cache state."""
+        """Validate a matching cache entry without building or mutating cache state."""
         return self._lookup(key, allow_legacy=False, remove_invalid=False)
 
     def _lookup(
@@ -1326,6 +1420,61 @@ class ExternalBuildCache:
                         manifest,
                     )
             directory = self._directory(key)
+        if (
+            not directory.exists()
+            and key.input_fingerprint_mode == "raw-sha256"
+            and self.root.is_dir()
+            and not self.root.is_symlink()
+        ):
+            for candidate_directory in sorted(self.root.iterdir()):
+                if (
+                    candidate_directory.is_symlink()
+                    or not candidate_directory.is_dir()
+                    or candidate_directory.name.startswith(".")
+                ):
+                    continue
+                manifest_path = candidate_directory / "manifest.json"
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    continue
+                if (
+                    not isinstance(manifest, dict)
+                    or manifest.get("key") != candidate_directory.name
+                    or manifest.get("rawGTFSsha256") != key.raw_sha256
+                    or manifest.get("inputFingerprintMode") != "semantic"
+                    or manifest.get("inputDependencyContract") != EXTERNAL_STATIC_OUTPUT_CONTRACT
+                    or not _is_sha256(manifest.get("inputFingerprint"))
+                    or type(manifest.get("inputFingerprintSchemaVersion")) is not int
+                ):
+                    continue
+                compatible_key = replace(
+                    key,
+                    value=candidate_directory.name,
+                    input_fingerprint=str(manifest["inputFingerprint"]),
+                    input_fingerprint_mode="semantic",
+                    input_fingerprint_schema_version=manifest["inputFingerprintSchemaVersion"],
+                )
+                valid, reason = _manifest_matches(
+                    manifest,
+                    compatible_key,
+                    candidate_directory,
+                    self.provider_id,
+                    self.artifacts,
+                    compatibility=True,
+                    raw_sha_compatibility=True,
+                )
+                if not valid:
+                    continue
+                if remove_invalid:
+                    _seal_cache_manifest(manifest_path, manifest, candidate_directory)
+                return CacheLookup(
+                    "HIT_COMPATIBLE",
+                    "reused same raw GTFS input from the previous cache key",
+                    compatible_key,
+                    candidate_directory,
+                    manifest,
+                )
         if allow_legacy and not directory.exists() and key.legacy_value:
             legacy_key = CacheKey(
                 value=key.legacy_value,
@@ -1369,6 +1518,8 @@ class ExternalBuildCache:
             return CacheLookup("INVALID", reason, key)
         if migration:
             reason = "validated legacy manifest after fingerprint boundary change"
+        if remove_invalid:
+            _seal_cache_manifest(manifest_path, manifest, directory)
         return CacheLookup("HIT", reason, validation_key, directory, manifest)
 
     def restore(self, lookup: CacheLookup, output: Path) -> CacheRestore:
@@ -1495,13 +1646,16 @@ class ExternalBuildCache:
 
             cached_outputs: list[dict[str, object]] = []
             for name, relative_value in self.artifacts:
-                digest, size = artifact_provenance(temporary_directory / relative_value)
+                artifact = temporary_directory / relative_value
+                artifact.chmod(0o444)
+                digest, size = artifact_provenance(artifact)
                 cached_outputs.append(
                     {
                         "name": name,
                         "path": relative_value,
                         "sha256": digest,
                         "size": size,
+                        "fileIdentity": _cache_file_identity(artifact),
                     }
                 )
             manifest = {
@@ -1534,6 +1688,7 @@ class ExternalBuildCache:
                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+            manifest_path.chmod(0o444)
             published = False
             try:
                 os.replace(temporary_directory, final_directory)

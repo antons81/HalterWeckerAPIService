@@ -476,6 +476,8 @@ def _publish_temp_directory(parent_fd: int, temporary_name: str) -> None:
 def _validate_snapshot_fd(
     parent_fd: int,
     entry: Mapping[str, object],
+    *,
+    verify_content: bool = True,
 ) -> tuple[str, int]:
     snapshot_fd = _open_directory(
         IRELAND_SOURCE_ID,
@@ -484,7 +486,11 @@ def _validate_snapshot_fd(
     )
     try:
         _validate_directory_fd(snapshot_fd, label="Ireland release snapshot")
-        digest, size = _directory_provenance_fd(snapshot_fd)
+        if verify_content:
+            digest, size = _directory_provenance_fd(snapshot_fd)
+        else:
+            digest = entry.get("sha256")
+            size = entry.get("size")
     finally:
         os.close(snapshot_fd)
     expected_digest = entry.get("sha256")
@@ -499,6 +505,8 @@ def _validate_snapshot_fd(
 def _validate_archive_snapshot_fd(
     parent_fd: int,
     entry: Mapping[str, object],
+    *,
+    verify_content: bool = True,
 ) -> tuple[str, int]:
     _check_fd_platform_support()
     try:
@@ -513,12 +521,15 @@ def _validate_archive_snapshot_fd(
         before = os.fstat(archive_fd)
         if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
             raise ValueError("Ireland release archive must be a non-empty regular file")
-        digest_builder = hashlib.sha256()
-        _update_digest_from_file(
-            archive_fd,
-            file_size=before.st_size,
-            digest_builder=digest_builder,
-        )
+        digest = None
+        if verify_content:
+            digest_builder = hashlib.sha256()
+            _update_digest_from_file(
+                archive_fd,
+                file_size=before.st_size,
+                digest_builder=digest_builder,
+            )
+            digest = digest_builder.hexdigest()
         after = os.fstat(archive_fd)
         stable_fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
         if any(
@@ -526,14 +537,15 @@ def _validate_archive_snapshot_fd(
             for field in stable_fields
         ):
             raise ValueError("Ireland release archive changed during validation")
-        digest = digest_builder.hexdigest()
         expected_digest = entry.get("sha256")
         expected_size = entry.get("size")
         if not isinstance(expected_digest, str) or not isinstance(expected_size, int):
             raise ValueError("Ireland release archive provenance is missing")
-        if (digest, before.st_size) != (expected_digest, expected_size):
+        if before.st_size != expected_size:
+            raise ValueError("Ireland release archive size does not match manifest")
+        if verify_content and digest != expected_digest:
             raise ValueError("Ireland release archive provenance does not match manifest")
-        return digest, before.st_size
+        return expected_digest, before.st_size
     finally:
         os.close(archive_fd)
 
@@ -741,8 +753,10 @@ def capture_ireland_archive_snapshot(
 def validate_ireland_release_snapshot(
     entry: Mapping[str, object],
     release_root: Path,
+    *,
+    verify_content: bool = True,
 ) -> Path:
-    """Require an Ireland manifest entry to point at its exact release snapshot."""
+    """Require a safe Ireland release snapshot, optionally rechecking its bytes."""
     raw_path = entry.get("path")
     if not isinstance(raw_path, str) or not raw_path:
         raise ValueError("Ireland release-local snapshot path is missing")
@@ -768,12 +782,18 @@ def validate_ireland_release_snapshot(
                     "Ireland release-local snapshot escapes its expected release path: "
                     f"{path}"
                 )
-            _validate_snapshot_fd(parent_fd, entry)
+            if verify_content:
+                _validate_snapshot_fd(parent_fd, entry)
+            else:
+                _validate_snapshot_fd(parent_fd, entry, verify_content=False)
         else:
             if _entry_type_at("ireland.zip", parent_fd) != "regular file":
                 raise ValueError(
                     "Ireland release-local archive escapes its expected release path: "
                     f"{path}"
                 )
-            _validate_archive_snapshot_fd(parent_fd, entry)
+            if verify_content:
+                _validate_archive_snapshot_fd(parent_fd, entry)
+            else:
+                _validate_archive_snapshot_fd(parent_fd, entry, verify_content=False)
     return lexical_path

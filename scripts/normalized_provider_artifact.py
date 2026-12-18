@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 import zipfile
@@ -41,6 +42,7 @@ CACHE_ROOT_ENV = "HALTEWECKER_NORMALIZED_PROVIDER_CACHE_ROOT"
 ARTIFACT_SCHEMA_VERSION = 2
 SEMANTIC_FINGERPRINT_SCHEMA_VERSION = 1
 SEMANTIC_FINGERPRINT_CHUNK_ROWS = 100_000
+RAW_SHA_CACHE_KIND = "raw-sha-v1"
 
 # These names include reviewed standard GTFS tables and provider-specific
 # extensions. Unrecognized members are retained as provider dependencies and
@@ -238,6 +240,29 @@ BUILDER_SYMBOLS = {
         "_semantic_key",
         "builder_fingerprint",
     ),
+}
+
+# The old builder fingerprint is retained only to read existing semantic-keyed
+# cache entries. New cache keys track the actual normalization implementation.
+NORMALIZATION_BUILDER_SYMBOLS = {
+    "scripts/external_staging.py": (
+        "legacy_int_or_none",
+        "SOURCE_FILENAMES",
+        "SOURCE_COLUMNS",
+        "_serialize_source_row",
+        "_deserialize_source_row",
+        "NormalizedProviderContext.__init__",
+        "NormalizedProviderContext.from_archive",
+        "NormalizedProviderContext._populate",
+    ),
+    "scripts/gtfs_csv.py": (
+        "_skip_leading_blank_lines",
+        "_normalized_fieldnames",
+        "NormalizedGTFSReader",
+        "normalized_dict_reader",
+    ),
+    "scripts/gtfs_stop_metadata.py": ("display_stop_metadata",),
+    "scripts/build_german_departure_index.py": ("parse_gtfs_time",),
 }
 
 
@@ -1008,6 +1033,23 @@ def builder_fingerprint(repository_root: Path) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _normalization_fingerprint(repository_root: Path) -> str:
+    payload: list[dict[str, object]] = []
+    for relative, names in sorted(NORMALIZATION_BUILDER_SYMBOLS.items()):
+        path = repository_root / relative
+        if not path.is_file():
+            raise NormalizedArtifactError(f"Missing normalized builder input: {relative}")
+        payload.append({"path": relative, "symbols": _ast_symbol_payload(path, names)})
+    payload.append({
+        "sourceFiles": NORMALIZED_FILES,
+        "tables": NORMALIZED_SCHEMA_COLUMNS,
+        "requiredTables": REQUIRED_TABLES,
+        "requiredIndexes": REQUIRED_INDEXES,
+    })
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _semantic_key(
     *,
     provider_id: str,
@@ -1023,6 +1065,32 @@ def _semantic_key(
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _raw_sha_key(*, provider_id: str, raw_sha256: str, normalization: str) -> str:
+    payload = {
+        "schemaVersion": ARTIFACT_SCHEMA_VERSION,
+        "cacheKeyKind": RAW_SHA_CACHE_KIND,
+        "providerID": provider_id,
+        "rawArtifactSHA256": raw_sha256,
+        "normalizationFingerprint": normalization,
+        "normalizedSchemaFingerprint": _normalized_schema_fingerprint(),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _file_identity(path: Path) -> dict[str, int]:
+    value = path.stat(follow_symlinks=False)
+    return {
+        "device": value.st_dev,
+        "inode": value.st_ino,
+        "size": value.st_size,
+        "mtimeNs": value.st_mtime_ns,
+        "ctimeNs": value.st_ctime_ns,
+        "mode": value.st_mode,
+        "links": value.st_nlink,
+    }
 
 
 def _normalized_schema_fingerprint() -> str:
@@ -1048,6 +1116,11 @@ def _artifact_provenance(path: Path) -> tuple[str, int]:
 
 def _validate_sqlite(path: Path) -> None:
     try:
+        if path.is_symlink() or not path.is_file():
+            raise NormalizedArtifactError("normalized SQLite is not a regular file")
+        for suffix in ("-wal", "-shm", "-journal"):
+            if path.with_name(path.name + suffix).exists():
+                raise NormalizedArtifactError("normalized SQLite has sidecar files")
         connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         tables = {
             str(row[0])
@@ -1095,31 +1168,37 @@ def _manifest_for(
     *,
     provider_id: str,
     semantic_key: str,
-    semantic: SemanticManifest,
+    semantic: SemanticManifest | None,
     builder: str,
     raw_artifact_sha256: str,
     database_path: Path,
     created_at: str,
+    cache_key_kind: str = "semantic-v1",
+    normalization_fingerprint: str | None = None,
 ) -> dict[str, object]:
     digest, size = _artifact_provenance(database_path)
-    return {
+    manifest = {
         "artifactSchemaVersion": ARTIFACT_SCHEMA_VERSION,
         "providerID": provider_id,
         "semanticKey": semantic_key,
+        "cacheKeyKind": cache_key_kind,
         "rawArtifactSHA256": raw_artifact_sha256 or None,
-        "fileFingerprints": semantic.file_fingerprints,
-        "rowCounts": semantic.row_counts,
-        "fileColumns": semantic.file_columns,
+        "fileFingerprints": semantic.file_fingerprints if semantic is not None else {},
+        "rowCounts": semantic.row_counts if semantic is not None else {},
+        "fileColumns": semantic.file_columns if semantic is not None else {},
         "normalizedSchemaFingerprint": _normalized_schema_fingerprint(),
         "builderFingerprint": builder,
+        "normalizationFingerprint": normalization_fingerprint,
         "createdAt": created_at,
         "status": "complete",
         "normalizedSQLite": {
             "path": "normalized.sqlite",
             "sha256": digest,
             "size": size,
+            "fileIdentity": _file_identity(database_path),
         },
     }
+    return manifest
 
 
 def _validate_manifest(
@@ -1131,6 +1210,7 @@ def _validate_manifest(
     builder: str,
     expected_semantic: SemanticManifest | None = None,
     expected_raw_sha256: str | None = None,
+    normalization_fingerprint: str | None = None,
 ) -> dict[str, object]:
     if not isinstance(manifest, dict):
         raise NormalizedArtifactError("manifest is not an object")
@@ -1144,28 +1224,44 @@ def _validate_manifest(
         raise NormalizedArtifactError("raw artifact provenance mismatch")
     if manifest.get("normalizedSchemaFingerprint") != _normalized_schema_fingerprint():
         raise NormalizedArtifactError("normalized schema fingerprint mismatch")
-    if manifest.get("builderFingerprint") != builder and not _manifest_allows_compatible_builder(
-        manifest,
-        builder,
-    ):
-        raise NormalizedArtifactError("normalized builder fingerprint mismatch")
+    cache_key_kind = manifest.get("cacheKeyKind", "semantic-v1")
+    if cache_key_kind == RAW_SHA_CACHE_KIND:
+        if not expected_raw_sha256 or manifest.get("rawArtifactSHA256") != expected_raw_sha256:
+            raise NormalizedArtifactError("raw artifact provenance mismatch")
+        if (normalization_fingerprint is None
+                or manifest.get("normalizationFingerprint") != normalization_fingerprint
+                or semantic_key != _raw_sha_key(
+                    provider_id=provider_id,
+                    raw_sha256=expected_raw_sha256,
+                    normalization=normalization_fingerprint,
+                )):
+            raise NormalizedArtifactError("normalized transformation fingerprint mismatch")
+    elif cache_key_kind == "semantic-v1":
+        if manifest.get("builderFingerprint") != builder and not _manifest_allows_compatible_builder(
+            manifest,
+            builder,
+        ):
+            raise NormalizedArtifactError("normalized builder fingerprint mismatch")
+    else:
+        raise NormalizedArtifactError("normalized cache key kind is unsupported")
     if manifest.get("status") != "complete":
         raise NormalizedArtifactError("artifact is not complete")
     fingerprints = manifest.get("fileFingerprints")
     row_counts = manifest.get("rowCounts")
-    if not isinstance(fingerprints, dict) or set(fingerprints) != set(NORMALIZED_FILES):
-        raise NormalizedArtifactError("file fingerprints are incomplete")
-    if not isinstance(row_counts, dict) or set(row_counts) != set(NORMALIZED_FILES):
-        raise NormalizedArtifactError("row counts are incomplete")
     file_columns = manifest.get("fileColumns")
-    if not isinstance(file_columns, dict) or set(file_columns) != set(NORMALIZED_FILES):
-        raise NormalizedArtifactError("file columns are incomplete")
-    for filename in ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt"):
-        columns = file_columns.get(filename)
-        if not isinstance(columns, list) or not columns:
-            raise NormalizedArtifactError(
-                f"required normalized source file is absent: {filename}"
-            )
+    if cache_key_kind == "semantic-v1":
+        if not isinstance(fingerprints, dict) or set(fingerprints) != set(NORMALIZED_FILES):
+            raise NormalizedArtifactError("file fingerprints are incomplete")
+        if not isinstance(row_counts, dict) or set(row_counts) != set(NORMALIZED_FILES):
+            raise NormalizedArtifactError("row counts are incomplete")
+        if not isinstance(file_columns, dict) or set(file_columns) != set(NORMALIZED_FILES):
+            raise NormalizedArtifactError("file columns are incomplete")
+        for filename in ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt"):
+            columns = file_columns.get(filename)
+            if not isinstance(columns, list) or not columns:
+                raise NormalizedArtifactError(
+                    f"required normalized source file is absent: {filename}"
+                )
     if expected_semantic is not None:
         if fingerprints != expected_semantic.file_fingerprints:
             raise NormalizedArtifactError("semantic file fingerprints mismatch")
@@ -1177,12 +1273,32 @@ def _validate_manifest(
     if not isinstance(database, dict) or database.get("path") != "normalized.sqlite":
         raise NormalizedArtifactError("normalized SQLite provenance is invalid")
     database_path = directory / "normalized.sqlite"
-    if not database_path.is_file():
+    if database_path.is_symlink() or not database_path.is_file():
         raise NormalizedArtifactError("normalized SQLite is missing")
-    digest, size = _artifact_provenance(database_path)
-    if digest != database.get("sha256") or size != database.get("size"):
-        raise NormalizedArtifactError("normalized SQLite provenance mismatch")
-    _validate_sqlite(database_path)
+    expected_digest = database.get("sha256")
+    expected_size = database.get("size")
+    if (not isinstance(expected_digest, str) or len(expected_digest) != 64
+            or any(character not in "0123456789abcdef" for character in expected_digest)
+            or type(expected_size) is not int or expected_size <= 0):
+        raise NormalizedArtifactError("normalized SQLite provenance is malformed")
+    identity = database.get("fileIdentity")
+    identity_matches = False
+    if isinstance(identity, dict):
+        try:
+            identity_matches = (
+                identity == _file_identity(database_path)
+                and stat.S_ISREG(identity.get("mode", 0))
+                and identity.get("size") == expected_size
+                and identity.get("links") == 1
+                and not (identity.get("mode", 0) & 0o222)
+            )
+        except OSError:
+            identity_matches = False
+    if not identity_matches:
+        digest, size = _artifact_provenance(database_path)
+        if digest != expected_digest or size != expected_size:
+            raise NormalizedArtifactError("normalized SQLite provenance mismatch")
+        _validate_sqlite(database_path)
     return manifest
 
 
@@ -1234,6 +1350,40 @@ def _write_raw_index(path: Path, values: dict[str, str]) -> None:
     os.replace(temporary, path)
 
 
+def _seal_legacy_cache_entry(directory: Path, manifest: dict[str, object]) -> dict[str, object]:
+    """Record immutable file identity after a legacy artifact has passed its full check."""
+    database_path = directory / "normalized.sqlite"
+    manifest_path = directory / "manifest.json"
+    if database_path.is_symlink() or manifest_path.is_symlink():
+        return manifest
+    try:
+        database_stat = database_path.stat(follow_symlinks=False)
+        if not database_path.is_file() or database_stat.st_nlink != 1:
+            return manifest
+        database_path.chmod(database_stat.st_mode & ~0o222)
+        database_record = manifest.get("normalizedSQLite")
+        if not isinstance(database_record, dict):
+            return manifest
+        sealed = dict(manifest)
+        sealed_database = dict(database_record)
+        sealed_database["fileIdentity"] = _file_identity(database_path)
+        sealed["normalizedSQLite"] = sealed_database
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".manifest.json.tmp-", dir=directory,
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+                json.dump(sealed, target, ensure_ascii=False, sort_keys=True, indent=2)
+                target.write("\n")
+            os.replace(temporary_name, manifest_path)
+            manifest_path.chmod(manifest_path.stat().st_mode & ~0o222)
+        finally:
+            Path(temporary_name).unlink(missing_ok=True)
+        return sealed
+    except OSError:
+        return manifest
+
+
 def _live_raw_index(path: Path) -> dict[str, str]:
     """Retire references to missing directories, never damaged artifacts."""
     values = _read_raw_index(path)
@@ -1259,8 +1409,9 @@ def resolve_normalized_artifact(
     gtfs_cache_root: Path | None,
     environ: dict[str, str] | None = None,
     archive=None,
+    seal_legacy_cache_entries: bool = False,
 ) -> NormalizedArtifactUse:
-    """Resolve one normalized artifact without building or mutating cache state."""
+    """Resolve one exact raw-archive artifact without building it."""
     if not provider_enabled(provider_id, repository_root):
         raise NormalizedArtifactError(f"provider is not enabled: {provider_id}")
     raw_sha = str(raw_artifact_sha256 or "").strip()
@@ -1273,32 +1424,18 @@ def resolve_normalized_artifact(
         environ=environ,
     )
     raw_index = _read_raw_index(provider_root / "raw-sha-index.json")
-    semantic_key = raw_index.get(raw_sha)
-    indexed_resolution = semantic_key is not None
-    expected_semantic = None
-    if not semantic_key and archive is not None:
-        expected_semantic = _semantic_manifest(archive)
-        semantic_key = _semantic_key(
-            provider_id=provider_id,
-            builder=builder_fingerprint(repository_root),
-            semantic=expected_semantic,
-        )
-    if not semantic_key:
-        return NormalizedArtifactUse(
-            status="MISS",
-            reason="persistent normalized artifact is absent for raw artifact SHA-256",
-            semantic_key="",
-            artifact_directory=provider_root,
-            database_path=provider_root / "normalized.sqlite",
-            manifest={},
-            duration_seconds=time.monotonic() - started,
-            resolution_status="MISS",
-        )
+    indexed_key = raw_index.get(raw_sha)
+    semantic_key = indexed_key or _raw_sha_key(
+        provider_id=provider_id,
+        raw_sha256=raw_sha,
+        normalization=_normalization_fingerprint(repository_root),
+    )
     directory = provider_root / semantic_key
-    if not directory.is_dir():
+    if directory.is_symlink() or not directory.is_dir():
         return NormalizedArtifactUse(
             status="MISS",
-            reason=f"normalized artifact directory is absent for key {semantic_key}",
+            reason=("normalized artifact directory is absent for exact raw SHA-256"
+                    if indexed_key else "normalized artifact is absent for exact raw SHA-256"),
             semantic_key=semantic_key,
             artifact_directory=directory,
             database_path=directory / "normalized.sqlite",
@@ -1308,18 +1445,25 @@ def resolve_normalized_artifact(
         )
     try:
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        if (directory / "manifest.json").is_symlink():
+            raise NormalizedArtifactError("normalized manifest is a symlink")
         builder = builder_fingerprint(repository_root)
+        normalization = _normalization_fingerprint(repository_root)
         validated = _validate_manifest(
             manifest,
             directory=directory,
             provider_id=provider_id,
             semantic_key=semantic_key,
             builder=builder,
-            expected_semantic=expected_semantic,
-            expected_raw_sha256=raw_sha if indexed_resolution else None,
+            expected_raw_sha256=raw_sha,
+            normalization_fingerprint=normalization,
         )
     except NormalizedArtifactError as error:
-        if "normalized builder fingerprint mismatch" in str(error):
+        if any(reason in str(error) for reason in (
+            "normalized builder fingerprint mismatch",
+            "normalized transformation fingerprint mismatch",
+            "normalized schema fingerprint mismatch",
+        )):
             return NormalizedArtifactUse(
                 status="MISS",
                 reason=f"normalized artifact is incompatible: {error}",
@@ -1335,13 +1479,18 @@ def resolve_normalized_artifact(
         raise NormalizedArtifactError(
             f"persistent normalized artifact INVALID: {error}"
         ) from error
-    exact = manifest.get("builderFingerprint") == builder_fingerprint(repository_root)
+    exact = manifest.get("cacheKeyKind") == RAW_SHA_CACHE_KIND
+    if not exact and seal_legacy_cache_entries and not (
+        isinstance(validated.get("normalizedSQLite"), dict)
+        and isinstance(validated["normalizedSQLite"].get("fileIdentity"), dict)
+    ):
+        validated = _seal_legacy_cache_entry(directory, validated)
     return NormalizedArtifactUse(
         status="HIT" if exact else "HIT_COMPATIBLE",
         reason=(
-            "raw SHA index matched; semantic manifest validated"
+            "exact raw SHA and normalization fingerprint matched"
             if exact
-            else "raw SHA index matched; explicitly compatible manifest validated"
+            else "legacy semantic cache matched exact raw SHA and was validated"
         ),
         semantic_key=semantic_key,
         artifact_directory=directory,
@@ -1426,56 +1575,55 @@ def load_or_build(
     provider_root.mkdir(parents=True, exist_ok=True)
     builder = builder_fingerprint(repository_root)
     raw_sha = str(raw_artifact_sha256 or "")
+    if (len(raw_sha) != 64
+            or any(character not in "0123456789abcdef" for character in raw_sha)):
+        raise NormalizedArtifactError("a verified raw archive SHA-256 is required")
+    normalization = _normalization_fingerprint(repository_root)
     started = time.monotonic()
 
-    if raw_sha:
-        resolution = resolve_normalized_artifact(
-            repository_root=repository_root,
-            provider_id=provider_id,
-            raw_artifact_sha256=raw_sha,
-            gtfs_cache_root=gtfs_cache_root,
-            environ=environ,
-            archive=archive,
-        )
-        if resolution.resolution_status != "MISS":
-            context = NormalizedProviderContext.from_database(
-                resolution.database_path
-            )
-            return context, resolution
+    resolution = resolve_normalized_artifact(
+        repository_root=repository_root,
+        provider_id=provider_id,
+        raw_artifact_sha256=raw_sha,
+        gtfs_cache_root=gtfs_cache_root,
+        environ=environ,
+        seal_legacy_cache_entries=True,
+    )
+    if resolution.resolution_status != "MISS":
+        context = NormalizedProviderContext.from_database(resolution.database_path)
+        return context, resolution
 
     raw_index_path = provider_root / "raw-sha-index.json"
     raw_index = _live_raw_index(raw_index_path)
 
-    semantic = _semantic_manifest(archive)
-    semantic_key = _semantic_key(
+    semantic_key = _raw_sha_key(
         provider_id=provider_id,
-        builder=builder,
-        semantic=semantic,
+        raw_sha256=raw_sha,
+        normalization=normalization,
     )
     directory = provider_root / semantic_key
-    manifest_path = directory / "manifest.json"
     if directory.exists():
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
             validated = _validate_manifest(
                 manifest,
                 directory=directory,
                 provider_id=provider_id,
                 semantic_key=semantic_key,
                 builder=builder,
-                expected_semantic=semantic,
+                expected_raw_sha256=raw_sha,
+                normalization_fingerprint=normalization,
             )
         except (OSError, TypeError, ValueError, NormalizedArtifactError) as error:
             raise NormalizedArtifactError(
-                f"normalized artifact INVALID for semantic key {semantic_key[:12]}: {error}"
+                f"normalized artifact INVALID for raw SHA key {semantic_key[:12]}: {error}"
             ) from error
         context = NormalizedProviderContext.from_database(directory / "normalized.sqlite")
-        if raw_sha:
-            raw_index[raw_sha] = semantic_key
-            _write_raw_index(raw_index_path, raw_index)
+        raw_index[raw_sha] = semantic_key
+        _write_raw_index(raw_index_path, raw_index)
         return context, NormalizedArtifactUse(
             status="HIT",
-            reason="semantic manifest matched",
+            reason="exact raw SHA cache entry matched",
             semantic_key=semantic_key,
             artifact_directory=directory,
             database_path=directory / "normalized.sqlite",
@@ -1492,14 +1640,18 @@ def load_or_build(
             database_path=database_path,
         )
         context.close()
+        _validate_sqlite(database_path)
+        database_path.chmod(database_path.stat().st_mode & ~0o222)
         manifest = _manifest_for(
             provider_id=provider_id,
             semantic_key=semantic_key,
-            semantic=semantic,
+            semantic=None,
             builder=builder,
             raw_artifact_sha256=raw_sha,
             database_path=database_path,
             created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            cache_key_kind=RAW_SHA_CACHE_KIND,
+            normalization_fingerprint=normalization,
         )
         manifest_temporary = temporary / ".manifest.json.tmp"
         manifest_temporary.write_text(
@@ -1513,21 +1665,22 @@ def load_or_build(
             provider_id=provider_id,
             semantic_key=semantic_key,
             builder=builder,
-            expected_semantic=semantic,
+            expected_raw_sha256=raw_sha,
+            normalization_fingerprint=normalization,
         )
+        (temporary / "manifest.json").chmod(0o444)
         if directory.exists():
             raise NormalizedArtifactError(
                 f"normalized artifact appeared concurrently: {semantic_key[:12]}"
             )
         os.replace(temporary, directory)
         temporary = Path()
-        if raw_sha:
-            raw_index[raw_sha] = semantic_key
-            _write_raw_index(raw_index_path, raw_index)
+        raw_index[raw_sha] = semantic_key
+        _write_raw_index(raw_index_path, raw_index)
         context = NormalizedProviderContext.from_database(directory / "normalized.sqlite")
         return context, NormalizedArtifactUse(
             status="MISS",
-            reason="semantic key not found; artifact built and published",
+            reason="raw SHA key not found; artifact built and published",
             semantic_key=semantic_key,
             artifact_directory=directory,
             database_path=directory / "normalized.sqlite",

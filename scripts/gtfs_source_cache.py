@@ -12,6 +12,7 @@ import os
 import re
 import socket
 import shutil
+import stat
 import tempfile
 import time
 import urllib.error
@@ -269,6 +270,19 @@ class GTFSArtifactCache:
             return None
         return payload if isinstance(payload, dict) else None
 
+    @staticmethod
+    def _file_identity(path: Path) -> dict[str, int]:
+        value = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(value.st_mode):
+            raise ValueError("cached GTFS artifact is not a regular file")
+        return {
+            "device": value.st_dev,
+            "inode": value.st_ino,
+            "size": value.st_size,
+            "mtimeNs": value.st_mtime_ns,
+            "ctimeNs": value.st_ctime_ns,
+        }
+
     def _checked_result(
         self, source_id, artifact, status, reason, state, *, http_status=None,
     ) -> ArtifactResult:
@@ -290,6 +304,16 @@ class GTFSArtifactCache:
         """Return persisted provenance without performing a source request."""
         _, state_path, _ = self._paths(source_id)
         return self._read_state(state_path)
+
+    def validate_cached_archive(self, source_id: str) -> bool:
+        """Trust the stored digest only while the validated file identity is unchanged."""
+        artifact, state_path, lock_path = self._paths(source_id)
+        if not lock_path.is_file():
+            return False
+        with lock_path.open("r") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            state = self._read_state(state_path)
+            return self._state_artifact_is_valid(artifact, state)
 
     @staticmethod
     def _compact_semantic_fingerprints(value: object) -> dict[str, object] | None:
@@ -429,10 +453,30 @@ class GTFSArtifactCache:
         if not state or state.get("validated") is not True:
             return False
         try:
-            digest, size = validate_gtfs_archive(artifact, validator=validator)
-        except (OSError, ValueError, zipfile.BadZipFile):
+            identity = self._file_identity(artifact)
+        except (OSError, ValueError):
             return False
-        return digest == state.get("sha256") and size == state.get("size")
+        if identity["size"] <= 0 or identity["size"] != state.get("size"):
+            return False
+        if state.get("fileIdentity") == identity:
+            if validator is not None:
+                try:
+                    cached_validation = getattr(validator, "validate_cached", None)
+                    if callable(cached_validation):
+                        cached_validation(artifact, state.get("earlyValidation"))
+                    else:
+                        validator(artifact)
+                except (OSError, ValueError, zipfile.BadZipFile):
+                    return False
+            return True
+        else:
+            try:
+                digest, size = validate_gtfs_archive(artifact, validator=validator)
+            except (OSError, ValueError, zipfile.BadZipFile):
+                return False
+            if digest != state.get("sha256") or size != state.get("size"):
+                return False
+        return True
 
     def _write_state(self, path: Path, state: dict[str, object]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -507,6 +551,7 @@ class GTFSArtifactCache:
         os.replace(candidate, artifact)
         self._fsync_directory(artifact.parent)
         try:
+            state["fileIdentity"] = self._file_identity(artifact)
             self._write_state(state_path, state)
         except BaseException:
             if previous is not None and self._read_state(state_path) == previous_state:
@@ -730,6 +775,14 @@ class GTFSArtifactCache:
                 nonlocal coverage
                 coverage = validator(path)
 
+            def check_cached(path, previous):
+                nonlocal coverage
+                cached_validation = getattr(validator, "validate_cached", None)
+                coverage = cached_validation(path, previous) if callable(cached_validation) else validator(path)
+                return coverage
+
+            check.validate_cached = check_cached
+
             valid = self._state_artifact_is_valid(artifact, state, check)
             if not valid:
                 valid = self._recover_validated_archive(artifact, state, check)
@@ -791,12 +844,34 @@ class GTFSArtifactCache:
                 coverage = validator(path)
                 return coverage
 
+            def check_cached(path, previous):
+                nonlocal coverage
+                cached_validation = getattr(validator, "validate_cached", None)
+                coverage = cached_validation(path, previous) if callable(cached_validation) else validator(path)
+                return coverage
+
+            check.validate_cached = check_cached
+
             coverage = None
             check_input = check if validator is not None else None
             valid_cache = self._state_artifact_is_valid(artifact, state, check_input)
             if not valid_cache and validation_enabled():
                 valid_cache = self._recover_validated_archive(artifact, state, check_input)
             cache_coverage = coverage if valid_cache else None
+            previous_coverage = state.get("earlyValidation") if isinstance(state, dict) else None
+            comparable_previous = (
+                {key: value for key, value in previous_coverage.items() if key != "elapsedSeconds"}
+                if isinstance(previous_coverage, dict) else previous_coverage
+            )
+            comparable_current = (
+                {key: value for key, value in cache_coverage.items() if key != "elapsedSeconds"}
+                if isinstance(cache_coverage, dict) else cache_coverage
+            )
+            if (valid_cache and isinstance(cache_coverage, dict) and isinstance(state, dict)
+                    and comparable_previous != comparable_current):
+                state = dict(state)
+                state["earlyValidation"] = cache_coverage
+                self._write_state(state_path, state)
 
             def report_failure(error, candidate=None):
                 if not validation_enabled():

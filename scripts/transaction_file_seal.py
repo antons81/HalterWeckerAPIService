@@ -34,7 +34,7 @@ class TransactionFileSeal:
 
     path: Path
     identity: tuple[int, ...]
-    sha256: str
+    sha256: str | None
 
     @classmethod
     def capture(
@@ -60,7 +60,27 @@ class TransactionFileSeal:
         seal.record(path)
         return seal
 
+    @classmethod
+    def capture_identity(cls, path: Path) -> TransactionFileSeal:
+        value = _check_database(path)
+        seal = cls(path.absolute(), _identity(value), None)
+        seal.record(path)
+        return seal
+
     def record(self, path: Path) -> dict[str, object]:
         if path.absolute() != self.path or _identity(_check_database(path)) != self.identity:
             raise ValueError("transaction database seal is no longer valid")
-        return {"sha256": self.sha256, "size": self.identity[2]}
+        if self.sha256 is not None:
+            return {"sha256": self.sha256, "size": self.identity[2]}
+        value = _check_database(path)
+        return {
+            "fileIdentity": {
+                "device": value.st_dev,
+                "inode": value.st_ino,
+                "size": value.st_size,
+                "mtimeNs": value.st_mtime_ns,
+                "ctimeNs": value.st_ctime_ns,
+                "links": value.st_nlink,
+            },
+            "size": value.st_size,
+        }

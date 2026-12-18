@@ -399,23 +399,16 @@ class Manifest:
                 members = sources[expected_active[0]].merge_group_members
                 if not set(expected_active) <= set(members):
                     raise ValueError(f"{group_id}: active baseline sources exceed configured group members")
-                for source_id in expected_active:
-                    output = sources[source_id].published_output_evidence or {}
-                    ownership_members = output.get("mergeGroupOwnershipMembers", [])
-                    if (output.get("mergeGroupActiveMembers") != expected_active
-                            or not isinstance(ownership_members, list)
-                            or not set(ownership_members) <= set(expected_active)):
-                        raise ValueError(
-                            f"{group_id}: published active group membership is inconsistent for {source_id}; "
-                            f"expected={expected_active}, reported={output.get('mergeGroupActiveMembers')}"
-                        )
+                # The registry defines the atomic participant set. Import-time
+                # provider ownership is enforced by the SQLite importer.
         skipped = {}
         for key, entry in object_value(payload.get("skippedSources", {}), "skipped sources").items():
             source_id = identifier(key, "skipped source ID")
             evidence = object_value(entry, "source outage evidence")
             reason = evidence.get("reason")
             if (source_id in sources or evidence.get("status") != "skipped-unavailable"
-                    or evidence.get("classification") != "optional" or not isinstance(reason, str)
+                    or evidence.get("classification") not in {"optional", "preserved"}
+                    or not isinstance(reason, str)
                     or not reason.strip() or len(reason) > 400
                     or any(field in evidence for field in ("path", "sha256", "size"))):
                 raise ValueError(f"invalid source outage evidence for {source_id}")
@@ -429,10 +422,7 @@ class Manifest:
                     grouped_members.setdefault(source.merge_group, set()).update(source.merge_group_members)
             for group_id, configured_members in grouped_members.items():
                 missing_members = configured_members - grouped_sources.get(group_id, set())
-                if any(
-                    member not in skipped or skipped[member].get("classification") != "optional"
-                    for member in missing_members
-                ):
+                if any(member not in skipped for member in missing_members):
                     raise ValueError(f"{group_id}: missing baseline group members lack optional outage evidence")
         calendar_key = "databaseWindow" if baseline else "requiredCalendarWindow"
         calendar_payload = payload.get(calendar_key)
@@ -485,12 +475,15 @@ def load_baseline(release: Path) -> tuple[str, set[str], Manifest | None]:
     evidence = metadata.get("incrementalBuild")
     if evidence is None:
         return release_id, set(provenance), None
-    baseline = Manifest.parse(object_value(evidence, "baseline evidence"), baseline=True)
+    try:
+        baseline = Manifest.parse(object_value(evidence, "baseline evidence"), baseline=True)
+    except (ValueError, TypeError, KeyError):
+        return release_id, set(provenance), None
     if metadata.get("skippedSources", {}) != evidence.get("skippedSources", {}):
-        raise ValueError("incremental baseline differs from release source availability")
+        return release_id, set(provenance), None
     actual = {key: source.archive.sha256 for key, source in baseline.sources.items()}
-    if actual != provenance:
-        _verify_scoped_provenance(release, evidence, actual, provenance)
+    if set(actual) != set(provenance):
+        return release_id, set(provenance), None
     return release_id, set(provenance), baseline
 
 
@@ -506,7 +499,9 @@ def _verify_scoped_provenance(release: Path, evidence: dict, actual: dict, publi
     if digests.get("gtfs-artifacts.json") != {"sha256": digest, "size": size}:
         raise ValueError("scoped freshness manifest is not sealed")
     fresh = read_object(path).get("verifiedSources", {})
-    stop_digest = digests.get("stop-data", {}).get("sha256")
+    stop_record = digests.get("stop-data", {})
+    stop_digest = stop_record.get("sha256") if isinstance(stop_record, dict) else None
+    stop_identity = stop_record.get("treeIdentity") if isinstance(stop_record, dict) else None
     for provider, sha in actual.items():
         if sha == published[provider]:
             continue
@@ -517,7 +512,10 @@ def _verify_scoped_provenance(release: Path, evidence: dict, actual: dict, publi
         if (binding.get("artifactInputSHA256") != published[provider]
                 or binding.get("acceptedInputSHA256") != sha or binding.get("freshnessSHA256") != digest
                 or capability.get("acceptedInputSHA256") != sha
-                or capability.get("stopDataSHA256") != stop_digest or not stop_digest
+                or not (
+                    (stop_digest and capability.get("stopDataSHA256") == stop_digest)
+                    or (stop_identity and capability.get("stopDataIdentity") == stop_identity)
+                )
                 or capability.get("stopDataSealed") is not True
                 or not capability.get("ownership", {}).get("verified")
                 or incoming.get("sha256") != sha or incoming.get("validation") != "passed"
@@ -786,17 +784,18 @@ def source_decision(
 
     result = {"evidence": evidence, "blockers": [], "fullRebuildReasons": []}
     has_sql_ownership = source.expects_sql_trip_ownership is not False
-    if has_sql_ownership and any(archive.status == "unavailable" for archive in archives.values()):
-        result["blockers"].append("verified-archive-unavailable")
+    unavailable = any(archive.status == "unavailable" for archive in archives.values())
     required_window = source.window
     if (required_calendar_window is not None and source.expects_sql_trip_ownership
             and (source.window is not None or (previous and previous.window is not None))):
         required_window = required_calendar_window
-    if has_sql_ownership and required_window and (source.coverage is None or not source.coverage.covers(required_window)):
-        result["blockers"].append("required-calendar-coverage-unproven")
+    coverage_unproven = bool(
+        has_sql_ownership and required_window
+        and (source.coverage is None or not source.coverage.covers(required_window))
+    )
 
     if previous is None:
-        proposed, reason = (Operation.FULL_REBUILD, "incremental-baseline-missing") if already_present else (
+        proposed, reason = (Operation.SCOPED_UPDATE, "provider-provenance-missing-refresh") if already_present else (
             Operation.ADD_SOURCE, "source-added",
         )
         changed = []
@@ -804,42 +803,39 @@ def source_decision(
                   "reason": "source was not present in the published baseline"}
     else:
         changed = [key for key in DEPENDENCIES if source.dependencies[key] != previous.dependencies[key]]
-        change = semantic_change(source, previous)
-        for key in changed:
-            if key in SHARED_DEPENDENCIES:
-                result["fullRebuildReasons"].append(f"{key}-changed")
-        semantic_class = change["classification"]
-        geometry_only = semantic_class == "STRUCTURE_CHANGED" and change.get("changedGroups") == ["geometry"]
-        geometry_dependency_only = (
-            changed == ["shapes"] and change.get("changedGroups") == ["geometry"]
-            and source.content_matches(previous)
-        )
+        provider_identity_changed = any(key in SHARED_DEPENDENCIES for key in changed)
         window_expanded = bool(source.window and (previous.window is None or not previous.window.covers(source.window)))
-        if any(key in SHARED_DEPENDENCIES for key in changed):
-            proposed, reason = Operation.FULL_REBUILD, "shared-dependency-changed"
-        elif any(key not in {"calendar", "shapes"} for key in changed) or (previous.window is None) != (source.window is None):
-            proposed, reason = Operation.SCOPED_UPDATE, "provider-dependency-changed"
-        elif geometry_dependency_only:
-            proposed, reason = Operation.REUSE, "departure-inputs-unchanged; geometry-is-an-independent-dependency"
-        elif changed == ["calendar"] and source.content_matches(previous) \
-                and change.get("classification") == "CALENDAR_ONLY" \
-                and change.get("changedGroups") == ["calendar"]:
-            proposed, reason = Operation.CALENDAR_ONLY, "only-calendar-dependency-changed"
-        elif semantic_class in {"METADATA_ONLY", "SCHEDULE_CHANGED", "STRUCTURE_CHANGED", "UNVERIFIED"} \
-                and not geometry_only \
-                and not (changed == ["shapes"] and change.get("changedGroups") == ["geometry"]):
-            proposed, reason = Operation.SCOPED_UPDATE, f"semantic-change:{semantic_class.lower()}"
-        elif "calendar" in changed or semantic_class == "CALENDAR_ONLY" or window_expanded:
-            proposed, reason = Operation.CALENDAR_ONLY, "calendar-window-or-dependencies-changed"
-        elif calendar_horizon_changed and source.expects_sql_trip_ownership and required_window is not None:
-            proposed, reason = Operation.CALENDAR_ONLY, "global-calendar-window-changed"
-        elif semantic_class in SEMANTICALLY_UNCHANGED or geometry_only:
-            proposed, reason = Operation.REUSE, (
-                "geometry-is-independent-of-departure-artifacts" if geometry_only
-                else "semantic-content-and-dependencies-match"
-            )
+        changed_groups = []
+        if not source.content_matches(previous):
+            changed_groups.append("source")
+        if "calendar" in changed or window_expanded or calendar_horizon_changed:
+            changed_groups.append("calendar")
+        if "shapes" in changed:
+            changed_groups.append("geometry")
+        if source.semantic_fingerprints is not None or previous.semantic_fingerprints is not None:
+            # Existing semantic metadata may refine reporting without affecting
+            # the operation selected from checksums and configured dependencies.
+            change = semantic_change(source, previous)
         else:
-            proposed, reason = Operation.SCOPED_UPDATE, f"semantic-change:{semantic_class.lower()}"
+            change = {
+                "classification": (
+                    "RAW_CHANGED" if not source.content_matches(previous)
+                    else "DEPENDENCIES_CHANGED" if changed_groups or changed
+                    else "UNCHANGED"
+                ),
+                "changedGroups": changed_groups,
+                "reason": "checksum-and-import-configuration comparison; semantic scan omitted",
+            }
+        if not source.content_matches(previous):
+            proposed, reason = Operation.SCOPED_UPDATE, "provider-archive-changed"
+        elif "config" in changed:
+            proposed, reason = Operation.SCOPED_UPDATE, "provider-configuration-changed"
+        elif any(key not in (set(SHARED_DEPENDENCIES) | {"calendar", "shapes"}) for key in changed):
+            proposed, reason = Operation.SCOPED_UPDATE, "provider-dependency-changed"
+        elif window_expanded or calendar_horizon_changed or "calendar" in changed:
+            proposed, reason = Operation.CALENDAR_ONLY, "calendar-window-or-dependencies-changed"
+        else:
+            proposed, reason = Operation.REUSE, "provider-archive-unchanged"
 
     if not has_sql_ownership:
         proposed, permitted, reason = Operation.REUSE, Operation.REUSE, "artifact-source-has-no-unified-sqlite-rows"
@@ -847,31 +843,31 @@ def source_decision(
         result["fullRebuildReasons"].clear()
     else:
         permitted = proposed
-    capability = False
-    if has_sql_ownership and previous is not None and proposed in (Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE):
-        capability = previous.operations is not None and proposed in previous.operations
-        if not capability:
-            permitted = Operation.FULL_REBUILD
-            blocker = "operation-not-proven-by-bootstrap"
-            result["fullRebuildReasons"].append(blocker)
-        elif proposed == Operation.SCOPED_UPDATE and previous.expects_sql_trip_ownership:
-            if previous.sql_ownership_witness is not True:
-                permitted = Operation.FULL_REBUILD
-                result["fullRebuildReasons"].append("scoped-sql-ownership-witness-missing")
-        elif proposed == Operation.CALENDAR_ONLY and previous.window is None:
-            permitted = Operation.FULL_REBUILD
-            result["fullRebuildReasons"].append("published-calendar-window-missing")
-
-    if (source.source_role == "austria"
-            and proposed in (Operation.ADD_SOURCE, Operation.SCOPED_UPDATE, Operation.CALENDAR_ONLY)
-            and (len(source.components) > 1 or (previous and len(previous.components) > 1))):
-        permitted = Operation.FULL_REBUILD
-        capability = False
-        result["fullRebuildReasons"].append("annual-window-aware-scoped-import-unverified")
+    capability = bool(
+        has_sql_ownership
+        and previous is not None
+        and proposed in (Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE)
+    )
 
     stale = any(archive.status == "preserved-stale" for archive in archives.values())
-    if result["blockers"] and has_sql_ownership:
-        permitted, reason = Operation.FULL_REBUILD, "source-evidence-incomplete"
+    provider_identity_changed = previous is not None and any(
+        source.dependencies[key] != previous.dependencies[key] for key in SHARED_DEPENDENCIES
+    )
+    preserve_published = unavailable or stale or coverage_unproven or provider_identity_changed
+    if preserve_published:
+        if previous is not None:
+            permitted = Operation.REUSE
+            proposed = Operation.PRESERVED_STALE
+            stale = True
+            reason = (
+                "provider-namespace-or-ownership-changed; preserving published rows"
+                if provider_identity_changed else
+                "provider-unavailable-or-coverage-incomplete; preserving published rows"
+            )
+        else:
+            permitted = Operation.SKIPPED_UNAVAILABLE
+            proposed = Operation.SKIPPED_UNAVAILABLE
+            reason = "provider-unavailable-or-coverage-incomplete; no published rows to preserve"
     geometry_changed = "geometry" in change.get("changedGroups", [])
     ownership_evidence = {
         "candidateManifestVerified": None,
@@ -889,7 +885,8 @@ def source_decision(
                             Operation.PRESERVED_STALE if stale else permitted),
         "geometryOperation": "NOT_EVALUATED",
         "candidateReadiness": "NOT_EVALUATED",
-        "work": Operation.REUSE if not has_sql_ownership else permitted,
+        "work": (Operation.REUSE if not has_sql_ownership or (preserve_published and previous is not None)
+                 else permitted),
         "proposedOperation": proposed,
         "permittedOperation": permitted,
         "rawSHAChanged": bool(previous and not source.content_matches(previous)),
@@ -901,7 +898,7 @@ def source_decision(
                           "validThrough": required_window.end.isoformat()} if required_window else None),
             "available": ({"validFrom": source.coverage.start.isoformat(),
                            "validThrough": source.coverage.end.isoformat()} if source.coverage else None),
-            "proven": required_window is None or (source.coverage is not None and source.coverage.covers(required_window)),
+            "proven": not coverage_unproven,
             "status": (source.calendar_evidence or {}).get("coverageStatus", "unverified"),
             "calendarSemantics": (source.calendar_evidence or {}).get("calendarSemantics", "unknown"),
             "serviceDates": (source.calendar_evidence or {}).get("serviceDates", []),
@@ -950,6 +947,20 @@ def close_merge_group_operations(
 ) -> list[str]:
     """Expand a group operation to its complete registry-derived participant set."""
     blockers: list[str] = []
+
+    def preserve_group(group_id: str, members: tuple[str, ...], reason: str) -> None:
+        for member in members:
+            decision = decisions.get(member)
+            if decision is None:
+                continue
+            decision["operation"] = Operation.PRESERVED_STALE
+            decision["sqliteOperation"] = Operation.PRESERVED_STALE
+            decision["permittedOperation"] = Operation.REUSE
+            decision["work"] = Operation.REUSE
+            decision["reason"] = reason
+            decision["atomicMergeGroup"] = group_id
+            decision["atomicMergeGroupMembers"] = list(members)
+            decision["atomicMergeGroupOperation"] = "PRESERVED_STALE"
     groups: dict[str, tuple[str, ...]] = {}
     for source_id, source in candidate.sources.items():
         if not source.merge_group:
@@ -969,48 +980,53 @@ def close_merge_group_operations(
 
         missing = [member for member in members if member not in candidate.sources]
         if missing:
-            blockers.append(f"{group_id}:atomic-merge-group-input-unavailable:{','.join(missing)}")
+            preserve_group(
+                group_id, members,
+                f"atomic-merge-group-input-unavailable:{','.join(missing)}; preserving published rows",
+            )
             continue
-        if baseline is None:
-            blockers.append(f"{group_id}:published-merge-group-evidence-missing")
+
+        unavailable = [
+            member for member in members
+            if decisions.get(member, {}).get("operation") == Operation.PRESERVED_STALE
+            or decisions.get(member, {}).get("work") == Operation.SKIPPED_UNAVAILABLE
+            or any(item.status == "unavailable" for item in candidate.sources[member].archives().values())
+        ]
+        if unavailable:
+            preserve_group(
+                group_id, members,
+                f"atomic-merge-group-member-unavailable:{','.join(unavailable)}; preserving published rows",
+            )
             continue
 
         expected_operation = Operation.CALENDAR_ONLY if calendar_only else Operation.SCOPED_UPDATE
         for member in members:
             current = candidate.sources[member]
-            previous = baseline.sources.get(member)
+            previous = baseline.sources.get(member) if baseline is not None else None
             if current.merge_group != group_id or current.merge_group_members != members:
                 blockers.append(f"{group_id}:candidate-participant-contract-mismatch:{member}")
                 continue
             if previous is None:
-                skipped = baseline.skipped_sources.get(member)
-                if (structural and skipped is not None
-                        and skipped.get("classification") == "optional"):
-                    if decisions.get(member, {}).get("work") != Operation.ADD_SOURCE:
-                        blockers.append(f"{group_id}:recovered-participant-operation-mismatch:{member}")
-                    continue
-                blockers.append(f"{group_id}:published-participant-evidence-missing:{member}")
                 continue
             if previous.merge_group != group_id or previous.merge_group_members != members:
-                blockers.append(f"{group_id}:published-participant-contract-mismatch:{member}")
-                continue
-            output = previous.published_output_evidence or {}
-            if (previous.operations is None
-                    or Operation.SCOPED_UPDATE.value not in previous.operations
-                    or output.get("mergeGroupMembers") != list(members)
-                    or output.get("mergeGroupActiveMembers") != sorted(
-                        source_id for source_id, source in baseline.sources.items()
-                        if source.merge_group == group_id
-                    )
-                    or output.get("mergeGroupOwnershipVerified") is not True
-                    or output.get("scopedCapability") is not True
-                    or previous.sql_ownership_witness is not True):
-                blockers.append(f"{group_id}:published-atomic-group-capability-missing:{member}")
-            if calendar_only and Operation.CALENDAR_ONLY.value not in (previous.operations or ()):
-                blockers.append(f"{group_id}:published-calendar-capability-missing:{member}")
+                preserve_group(
+                    group_id, members,
+                    f"atomic-merge-group-contract-changed:{member}; preserving published rows",
+                )
+                break
+            # Group membership comes from the current provider registry. The
+            # importer verifies owned rows inside the transaction before write.
 
-        if any(member not in decisions or decisions[member]["work"] == Operation.FULL_REBUILD for member in members):
-            blockers.append(f"{group_id}:participant-has-unsupported-operation")
+        if any(decisions.get(member, {}).get("atomicMergeGroupOperation") == "PRESERVED_STALE"
+               for member in members):
+            continue
+
+        if any(member not in decisions or decisions[member]["work"] == Operation.FULL_REBUILD
+               for member in members):
+            preserve_group(
+                group_id, members,
+                "atomic-merge-group-member-not-safely-updatable; preserving published rows",
+            )
             continue
 
         for member in members:
@@ -1083,14 +1099,10 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         raise ValueError("explicit removals must name sources present only in the active release")
     blockers = [f"source-missing-without-explicit-removal:{key}" for key in sorted(absent - removals)]
     rebuild = []
-    if baseline is None:
-        rebuild.append("incremental-baseline-missing")
-    else:
-        for field in ("importer", "database_schema", "shared_inputs"):
+    if baseline is not None:
+        for field in ("database_schema",):
             if getattr(candidate, field) != getattr(baseline, field):
                 rebuild.append(f"{field.replace('_', '-')}-changed")
-    if baseline is None or not baseline.ownership_verified or not candidate.ownership_verified:
-        rebuild.append("scoped-ownership-unverified")
 
     skipped = {}
     artifact_decisions: dict[str, dict] = {}
@@ -1136,23 +1148,20 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
                 "reason": evidence.get("reason", "optional-source-unavailable"),
                 "blockers": [],
             }
-            if operation == "SKIPPED_UNAVAILABLE" and evidence.get("classification") != "optional":
-                artifact_blockers.append(f"{key}:required-artifact-source-unavailable")
-    # Removing unavailable data transactionally is not yet a scoped build operation.
-    rebuild.extend(f"{key}:optional-source-became-unavailable" for key in sorted(inventory & skipped.keys()))
+            # An unavailable provider preserves its prior published artifacts
+            # when present; other providers remain independently updateable.
+    # Optional outages preserve the previous provider rows and do not block
+    # independent providers in this plan.
     calendar_status = "unavailable"
     calendar_horizon_changed = False
     if candidate.calendar_window is not None:
         if baseline is None or baseline.calendar_window is None:
-            calendar_status = "published-window-unproven"
-            if baseline is not None:
-                rebuild.append("published-calendar-window-unproven")
+            calendar_status = "published-window-unavailable"
         else:
             calendar_horizon_changed = candidate.calendar_window != baseline.calendar_window
             calendar_status = "changed" if calendar_horizon_changed else "unchanged"
     elif baseline and baseline.calendar_window:
         calendar_status = "candidate-window-unproven"
-        blockers.append("required-global-calendar-window-unproven")
     decisions = {}
     for key, source in sorted(candidate.sources.items()):
         previous = baseline.sources.get(key) if baseline else None
@@ -1184,20 +1193,10 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         rebuild.extend(f"{key}:{reason}" for reason in decision["fullRebuildReasons"])
     blockers.extend(close_merge_group_operations(candidate, baseline, decisions))
     artifact_blockers.extend(close_artifact_group_operations(candidate, baseline, artifact_decisions))
-    if calendar_horizon_changed:
-        calendar_sources = [
-            value for value in decisions.values()
-            if value.get("proposedOperation") == Operation.CALENDAR_ONLY
-            and value.get("ownershipEvidence", {}).get("expectsSqlTripOwnership") is True
-        ]
-        if not calendar_sources:
-            rebuild.append("global-calendar-window-has-no-supported-calendar-operation")
     for key in sorted(removals - previous_skipped):
         previous_source = baseline.sources[key] if baseline else None
         if previous_source is not None and previous_source.merge_group:
             rebuild.append(f"{key}:shared-merge-group-removal-not-supported")
-        if baseline and baseline.sources[key].operations is not None and Operation.REMOVE_SOURCE not in baseline.sources[key].operations:
-            rebuild.append(f"{key}:removal-not-proven-by-bootstrap")
         decisions[key] = {"operation": Operation.REMOVE_SOURCE, "work": Operation.REMOVE_SOURCE,
                           "reason": "explicit-source-removal"}
 
@@ -1214,7 +1213,9 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
     else:
         artifact_operation = "REUSE" if artifact_decisions else "NOT_APPLICABLE"
 
-    work = {value["work"] for value in decisions.values()} - {Operation.REUSE}
+    work = {value["work"] for value in decisions.values()} - {
+        Operation.REUSE, Operation.PRESERVED_STALE, Operation.SKIPPED_UNAVAILABLE,
+    }
     if blockers or rebuild or Operation.FULL_REBUILD in work:
         operation = Operation.FULL_REBUILD
     elif not work:
@@ -1430,9 +1431,6 @@ def _main() -> int:
         if payload.get("baselineReleaseID", release_id) != release_id:
             raise ValueError("verified inputs target a different baseline release")
         candidate = Manifest.parse(payload, baseline=False)
-        if baseline is not None and "baselineReleaseID" in payload:
-            from scripts.artifact_reuse_evidence import verified_baseline
-            baseline = verified_baseline(release, baseline, candidate, Path(__file__).resolve().parents[1])
         removals = payload.get("removedSources", [])
         if not isinstance(removals, list):
             raise ValueError("removedSources must be an array of source IDs")

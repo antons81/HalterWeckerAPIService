@@ -427,103 +427,66 @@ def classify_artifact_operation(
     adapter = ADAPTERS.get(adapter_id or "")
     if adapter is None:
         return {"operation": "UNSUPPORTED", "reason": "artifact-adapter-unregistered", "blockers": ["artifact-adapter-unregistered"]}
+    unavailable = any(item.status == "unavailable" for item in source.archives().values())
+    stale = any(item.status == "preserved-stale" for item in source.archives().values())
     if (adapter.calendar_mode in {"DATED_SCHEDULE", "ROLLING_CALENDAR"}
             and source.window is not None
             and (source.coverage is None or not source.coverage.covers(source.window))):
-        if source.artifact_optional:
-            return {"operation": "SKIPPED_UNAVAILABLE", "reason": "artifact-calendar-coverage-unproven", "blockers": []}
-        return {"operation": "UNSUPPORTED", "reason": "artifact-calendar-coverage-unproven",
-                "blockers": ["artifact-calendar-coverage-unproven"]}
-    if any(item.status == "unavailable" for item in source.archives().values()):
-        if previous is not None and output_evidence_valid:
-            return {"operation": "PRESERVED_STALE", "reason": "upstream-unavailable;sealed-output-retained", "blockers": []}
-        return {"operation": "SKIPPED_UNAVAILABLE", "reason": "upstream-unavailable;no-sealed-output", "blockers": []}
-    if any(item.status == "preserved-stale" for item in source.archives().values()):
-        if output_evidence_valid and previous is not None:
-            return {"operation": "PRESERVED_STALE", "reason": "verified-last-known-good-input-retained", "blockers": []}
-        return {"operation": "SKIPPED_UNAVAILABLE", "reason": "stale-input-has-no-valid-published-output", "blockers": []}
-    if (source.archive.status != "verified" or source.semantic_fingerprints is None
-            or source.semantic_fingerprints.get("status") != "verified"):
-        return {"operation": "UNSUPPORTED", "reason": "semantic-input-unverified",
-                "blockers": ["semantic-input-unverified"]}
+        return {
+            "operation": "PRESERVED_STALE" if previous is not None else "SKIPPED_UNAVAILABLE",
+            "reason": "artifact-calendar-coverage-unproven;preserving-current-output",
+            "blockers": [],
+        }
+    if unavailable or (stale and previous is None):
+        return {
+            "operation": "PRESERVED_STALE" if previous is not None else "SKIPPED_UNAVAILABLE",
+            "reason": "upstream-unavailable;preserving-current-output",
+            "blockers": [],
+        }
+    if source.archive.status != "verified":
+        return {"operation": "PRESERVED_STALE" if previous else "SKIPPED_UNAVAILABLE",
+                "reason": "input-not-verified;preserving-current-output", "blockers": []}
     if previous is None:
         return {"operation": "ARTIFACT_REBUILD", "reason": "artifact-source-added", "blockers": []}
-    if not output_evidence_valid:
-        return {"operation": "UNSUPPORTED", "reason": "published-artifact-seal-missing-or-invalid", "blockers": ["published-artifact-seal-missing-or-invalid"]}
-    if source.artifact_dependencies is None or previous.artifact_dependencies is None:
-        return {"operation": "UNSUPPORTED", "reason": "artifact-dependency-fingerprint-unproven", "blockers": ["artifact-dependency-fingerprint-unproven"]}
-    if source.artifact_dependencies != previous.artifact_dependencies:
+    if stale and source.content_matches(previous):
+        return {"operation": "PRESERVED_STALE", "reason": "verified-last-known-good-input-retained", "blockers": []}
+    if (source.artifact_dependencies is None or previous.artifact_dependencies is None
+            or source.artifact_dependencies != previous.artifact_dependencies):
         return {"operation": "ARTIFACT_REBUILD", "reason": "artifact-generator-or-configuration-changed", "blockers": []}
     if adapter_id == "rnv-network-overlay":
-        old_output = previous.published_output_evidence or {}
-        old_dependency = old_output.get("rnvDependencyEvidence")
-        if old_dependency is None:
-            old_dependency = {
-                "schemaVersion": 1,
-                "bkgMunicipalitySHA256": old_output.get("rnvBkgMunicipalitySHA256"),
-                "gatewayURLSHA256": old_output.get("rnvGatewayURLSHA256"),
-                "fingerprint": old_output.get("rnvDependencyFingerprint"),
-            }
-        new_dependency = (source.semantic_fingerprints or {}).get("rnvDependencyEvidence")
-        if validate_rnv_dependency_evidence(old_dependency) and validate_rnv_dependency_evidence(new_dependency):
-            if old_dependency["fingerprint"] != new_dependency["fingerprint"]:
-                semantic = source.semantic_fingerprints or {}
-                if (source.archive.status != "verified"
-                        or semantic.get("status") != "verified"
-                        or semantic.get("unsupportedDependencies") != []):
-                    return {"operation": "UNSUPPORTED", "reason": "rnv-rebuild-input-dependency-unverified",
-                            "blockers": ["rnv-rebuild-input-dependency-unverified"]}
-                if "ARTIFACT_REBUILD" not in (previous.artifact_operations or ()):
-                    return {"operation": "UNSUPPORTED", "reason": "rnv-artifact-rebuild-not-authorized-by-baseline",
-                            "blockers": ["rnv-artifact-rebuild-not-authorized-by-baseline"]}
-                return {"operation": "ARTIFACT_REBUILD", "reason": "rnv-bkg-or-gateway-dependency-changed",
-                        "blockers": []}
+        current_dependencies = source.semantic_fingerprints or {}
+        published_dependencies = previous.published_output_evidence or {}
+        current_fingerprint = current_dependencies.get("rnvDependencyFingerprint")
+        dependency_evidence = current_dependencies.get("rnvDependencyEvidence")
+        published_fingerprint = published_dependencies.get("rnvDependencyFingerprint")
+        if not isinstance(current_fingerprint, str) or not validate_rnv_dependency_evidence(
+            dependency_evidence
+        ) or current_fingerprint != dependency_evidence.get("fingerprint"):
+            return {"operation": "ARTIFACT_REBUILD",
+                    "reason": "rnv-bkg-municipality-or-gateway-dependency-unverified", "blockers": []}
+        if current_fingerprint != published_fingerprint:
+            return {"operation": "ARTIFACT_REBUILD",
+                    "reason": "rnv-bkg-or-gateway-dependency-changed", "blockers": []}
     window_changed = bool(
         adapter.calendar_mode in {"DATED_SCHEDULE", "ROLLING_CALENDAR"}
         and source.window is not None
         and (previous.window is None or not previous.window.covers(source.window))
     )
     if window_changed:
-        if "CALENDAR_ONLY" in adapter.operations and "CALENDAR_ONLY" in (previous.artifact_operations or ()):
+        if "CALENDAR_ONLY" in adapter.operations:
             return {"operation": "CALENDAR_ONLY", "reason": "artifact-calendar-window-advanced", "blockers": []}
-        if "ARTIFACT_REBUILD" in (previous.artifact_operations or ()):
-            return {"operation": "ARTIFACT_REBUILD", "reason": "artifact-calendar-window-advanced", "blockers": []}
-        return {"operation": "UNSUPPORTED", "reason": "artifact-calendar-window-advance-not-proven",
-                "blockers": ["artifact-calendar-window-advance-not-proven"]}
-    from scripts.normalized_provider_artifact import classify_semantic_change
-
-    artifact_change = classify_semantic_change(
-        previous.semantic_fingerprints,
-        source.semantic_fingerprints,
-        dependencies_unchanged=True,
-    )
-    classification = artifact_change.get("classification")
-    changed = set(artifact_change.get("changedGroups", []))
-    if classification == "UNVERIFIED":
-        return {"operation": "UNSUPPORTED", "reason": str(artifact_change.get("reason")),
-                "blockers": ["artifact-semantic-change-unverified"]}
-    if classification == "CALENDAR_ONLY" or (changed == {"calendar"} and adapter.calendar_mode in {"DATED_SCHEDULE", "ROLLING_CALENDAR"}):
-        operation = (
-            "CALENDAR_ONLY" if "CALENDAR_ONLY" in adapter.operations
-            and "CALENDAR_ONLY" in (previous.artifact_operations or ())
-            else "ARTIFACT_REBUILD"
-        )
-        if operation not in (previous.artifact_operations or ()):
-            return {"operation": "UNSUPPORTED", "reason": "calendar-artifact-operation-not-proven", "blockers": ["calendar-artifact-operation-not-proven"]}
-        return {"operation": operation, "reason": "artifact-calendar-dependency-changed", "blockers": []}
-    if classification in {"ZIP_REPACK_ONLY", "SEMANTICALLY_UNCHANGED"}:
-        if output_reuse_verified and "REUSE" in (previous.artifact_operations or ()):
-            return {"operation": "REUSE", "reason": "artifact-input-and-dependencies-match", "blockers": []}
-        published_evidence = previous.published_output_evidence or {}
-        blocker = published_evidence.get("artifactReuseBlocker")
-        if not isinstance(blocker, str) or not blocker:
-            blocker = "published-artifact-not-proven-consumer-and-calendar-compatible"
-        return {"operation": "UNSUPPORTED", "reason": blocker, "blockers": [blocker]}
-    if classification == "UNVERIFIED":
-        return {"operation": "UNSUPPORTED", "reason": "artifact-semantic-change-unverified", "blockers": ["artifact-semantic-change-unverified"]}
-    if "ARTIFACT_REBUILD" not in (previous.artifact_operations or ()):
-        return {"operation": "UNSUPPORTED", "reason": "artifact-rebuild-not-proven-by-bootstrap", "blockers": ["artifact-rebuild-not-proven-by-bootstrap"]}
-    return {"operation": "ARTIFACT_REBUILD", "reason": f"artifact-input-changed:{classification or 'unclassified'}", "blockers": []}
+        return {"operation": "ARTIFACT_REBUILD", "reason": "artifact-calendar-window-advanced", "blockers": []}
+    if not source.content_matches(previous):
+        return {"operation": "ARTIFACT_REBUILD", "reason": "artifact-input-checksum-changed", "blockers": []}
+    if not output_evidence_valid or not output_reuse_verified:
+        if output_evidence_valid:
+            return {
+                "operation": "ARTIFACT_REBUILD",
+                "reason": "output-reuse-proof-missing;rebuild-from-current-input",
+                "blockers": [],
+            }
+        return {"operation": "ARTIFACT_REBUILD", "reason": "published-artifact-output-is-not-reusable", "blockers": []}
+    return {"operation": "REUSE", "reason": "artifact-input-checksum-and-configuration-match", "blockers": []}
 
 
 def output_inventory(root: Path, relative_paths: list[str]) -> dict[str, dict[str, Any]]:

@@ -1,5 +1,6 @@
 import io
 import json
+import hashlib
 import tempfile
 import unittest
 import zipfile
@@ -144,7 +145,10 @@ class GermanStopPackageCacheTests(unittest.TestCase):
         self.assertFalse(package.stat().st_mode & 0o222)
 
         new_output = self.root / "new" / "stop-data"
-        result, status = self.cache.load(key, new_output)
+        with mock.patch.object(
+            self.cache, "_digest", side_effect=AssertionError("warm cache must not rehash packages"),
+        ):
+            result, status = self.cache.load(key, new_output)
         self.assertEqual("hit", status)
         self.assertEqual((manifest, 0, package_stops), result)
         reused = new_output / "stops" / "city.json"
@@ -226,6 +230,29 @@ class GermanStopPackageCacheTests(unittest.TestCase):
         self.assertEqual(original, existing.read_bytes())
         self.assertFalse((self.cache.root / new_key).exists())
 
+    def test_route_catalog_cache_hits_only_for_same_archive_and_stop_scope(self):
+        source_sha256 = "f" * 64
+        stop_ids = {"stop-1", "stop-2"}
+        lines = {
+            "stop-1": {
+                "route-1": {"routeID": "route-1", "names": ["1"], "routeType": 3},
+            },
+        }
+        self.assertEqual(
+            "stored",
+            self.cache.store_route_catalog(source_sha256, stop_ids, 1, lines),
+        )
+        cached, status = self.cache.load_route_catalog(source_sha256, stop_ids, 1)
+        self.assertEqual((lines, "hit"), (cached, status))
+        self.assertEqual(
+            (None, "not-found"),
+            self.cache.load_route_catalog("e" * 64, stop_ids, 1),
+        )
+        self.assertEqual(
+            (None, "not-found"),
+            self.cache.load_route_catalog(source_sha256, {"stop-1"}, 1),
+        )
+
     def test_corrupt_receipt_or_package_fails_closed(self):
         output = self.root / "old" / "stop-data"
         (output / "stops").mkdir(parents=True)
@@ -255,6 +282,15 @@ class GermanStopPackageCacheTests(unittest.TestCase):
                 "stop_id,stop_name,stop_lat,stop_lon\n"
                 "stop-1,Town Center,0.0,0.0\n",
             )
+            archive.writestr("routes.txt", "route_id,route_short_name,route_type\nr1,1,3\n")
+            archive.writestr("trips.txt", "route_id,service_id,trip_id,trip_headsign\nr1,s,t1,Town\n")
+            archive.writestr(
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "t1,10:00:00,10:00:00,stop-1,1\n",
+            )
+        with archive_path.open("rb") as stream:
+            archive_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         cities_path = self.root / "cities.json"
         cities_path.write_text(json.dumps([{
             "id": "town",
@@ -278,6 +314,7 @@ class GermanStopPackageCacheTests(unittest.TestCase):
         def arguments(output: Path) -> list[str]:
             return [
                 "--gtfs-url", str(archive_path),
+                "--gtfs-sha256", archive_sha256,
                 "--cities", str(cities_path),
                 "--output", str(output),
                 "--gtfs-cache-root", str(self.root / "cache" / "gtfs"),
@@ -287,6 +324,8 @@ class GermanStopPackageCacheTests(unittest.TestCase):
             ]
 
         generator_fingerprint = german_stop_package_generator_fingerprint()
+        line_catalog_calls = []
+        original_line_builder = builders.build_lines_by_stop_id
 
         first_output = self.root / "first" / "stop-data"
         first_output.mkdir(parents=True)
@@ -306,6 +345,11 @@ class GermanStopPackageCacheTests(unittest.TestCase):
         ), mock.patch(
             "scripts.build_stop_packages.build_vbb_network_indexes",
             return_value=None,
+        ), mock.patch(
+            "scripts.build_stop_packages.build_lines_by_stop_id",
+            side_effect=lambda *args, **kwargs: (
+                line_catalog_calls.append(True), original_line_builder(*args, **kwargs)
+            )[1],
         ), redirect_stdout(first_log):
             build_stop_packages_main(arguments(first_output))
 
@@ -313,6 +357,7 @@ class GermanStopPackageCacheTests(unittest.TestCase):
         first_package = first_output / "stops" / "town.json"
         self.assertTrue(first_package.is_file())
         self.assertTrue((self.root / "cache" / "stop-packages").is_dir())
+        self.assertEqual(len(line_catalog_calls), 1)
 
         second_output = self.root / "second" / "stop-data"
         second_output.mkdir(parents=True)
@@ -335,10 +380,14 @@ class GermanStopPackageCacheTests(unittest.TestCase):
         ), mock.patch(
             "scripts.build_stop_packages.build_stop_packages",
             side_effect=AssertionError("warm run executed the expensive package builder"),
+        ), mock.patch(
+            "scripts.build_stop_packages.build_lines_by_stop_id",
+            side_effect=AssertionError("warm run scanned GTFS stop_times again"),
         ), redirect_stdout(second_log):
             build_stop_packages_main(arguments(second_output))
 
         self.assertIn("source=germany status=HIT", second_log.getvalue())
+        self.assertIn("operation=line-catalog status=HIT", second_log.getvalue())
         second_package = second_output / "stops" / "town.json"
         self.assertTrue(second_package.samefile(first_package))
         self.assertEqual(second_package.read_bytes(), first_package.read_bytes())

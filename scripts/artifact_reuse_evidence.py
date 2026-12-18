@@ -54,10 +54,17 @@ def file_record(path: Path) -> dict:
 
 def verify_output_seals(
     release: Path, metadata: dict, *, database_seal: TransactionFileSeal | None = None,
+    verify_stop_data: bool = True,
 ) -> None:
     digests = metadata["incrementalBuild"].get("artifactDigests", {})
     database = release / "departures.sqlite"
     seals = _database_seals.get()
+    expected_database = digests.get("departures.sqlite")
+    if database_seal is None and isinstance(expected_database, dict) \
+            and isinstance(expected_database.get("fileIdentity"), dict):
+        from scripts.transaction_file_seal import TransactionFileSeal
+
+        database_seal = TransactionFileSeal.capture_identity(database)
     if database_seal is None and seals is not None:
         from scripts.transaction_file_seal import TransactionFileSeal
         from scripts.pipeline_observability import ProgressReporter
@@ -80,7 +87,7 @@ def verify_output_seals(
         release / "release-metadata.json"
     ):
         raise ValueError("published metadata is not bound to a committed checkpoint")
-    verify_candidate_stop_data(release)
+    verify_candidate_stop_data(release, verify_checksum=verify_stop_data)
 
 
 def generator_receipt(release: Path, source_id: str) -> dict:
@@ -275,11 +282,19 @@ def recover_published_sql_operations(
     from scripts.scoped_provider_operations import classify_sql_adapter
 
     stop_data = baseline.artifact_digests.get("stop-data")
+    stop_data_is_sealed = bool(
+        isinstance(stop_data, dict)
+        and type(stop_data.get("size")) is int
+        and stop_data.get("size", 0) > 0
+        and (
+            (isinstance(stop_data.get("sha256"), str)
+             and re.fullmatch(r"[0-9a-f]{64}", stop_data["sha256"]))
+            or (isinstance(stop_data.get("treeIdentity"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", stop_data["treeIdentity"]))
+        )
+    )
     if (not baseline.ownership_verified or baseline.database_schema != candidate.database_schema
-            or not isinstance(stop_data, dict)
-            or not isinstance(stop_data.get("sha256"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", stop_data["sha256"])
-            or type(stop_data.get("size")) is not int or stop_data["size"] <= 0):
+            or not stop_data_is_sealed):
         return baseline
     receipt_path = release / "stop-data/provenance/input-artifacts.json"
     if not receipt_path.is_file():

@@ -5,6 +5,7 @@ Created by Anton on 2026-12-02.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -27,6 +28,84 @@ WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", 
 VALIDATION_DAYS = 7
 MAX_INDEX_BYTES = 1024**3
 MAX_CONTROL_IDS = 500_000
+
+
+def validation_contract(timezone_name, cities=(), agency_id="", source_scope=None):
+    payload = {
+        "version": 1,
+        "timezone": timezone_name,
+        "agencyID": agency_id,
+        "sourceScope": source_scope,
+        "cities": cities,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def validate_calendar_window(path, *, days, scheduled_service_ids):
+    """Refresh rolling calendar coverage for an unchanged, previously validated feed."""
+    with zipfile.ZipFile(path) as archive:
+        periods, known_services, metadata = {}, set(), {}
+        service_masks = service_date_masks(
+            archive, days, periods=periods, calendar_metadata=metadata,
+            calendar_service_ids=known_services,
+        )
+        feed_window = feed_info_window(archive)
+        if feed_window is not None:
+            first, last = feed_window
+            feed_mask = sum(1 << index for index, day in enumerate(days) if first <= day <= last)
+            for service_id in known_services:
+                periods[service_id] = periods.get(service_id, 0) | feed_mask
+            metadata["feedInfoValidFrom"] = first.strftime("%Y%m%d")
+            metadata["feedInfoValidThrough"] = last.strftime("%Y%m%d")
+        else:
+            metadata["feedInfoValidFrom"] = None
+            metadata["feedInfoValidThrough"] = None
+
+    service_ids = set(scheduled_service_ids)
+    covered = 0
+    scheduled = 0
+    for service_id in service_ids:
+        covered |= periods.get(service_id, 0)
+        scheduled |= service_masks.get(service_id, 0)
+    requested = [day.isoformat() for day in days]
+    coverage_dates = [day.isoformat() for index, day in enumerate(days) if covered & (1 << index)]
+    service_dates = [day.isoformat() for index, day in enumerate(days) if scheduled & (1 << index)]
+    uncovered_dates = sorted(set(requested) - set(coverage_dates))
+    no_service_dates = sorted(set(coverage_dates) - set(service_dates))
+    if len(coverage_dates) == len(requested):
+        status = "confirmed-full" if service_dates else "confirmed-no-service"
+    elif coverage_dates:
+        status = "partial"
+    else:
+        lower = min(value for value in (
+            metadata["calendarValidFrom"], metadata["exceptionValidFrom"],
+            metadata["feedInfoValidFrom"],
+        ) if value is not None) if any((metadata["calendarValidFrom"], metadata["exceptionValidFrom"],
+                                       metadata["feedInfoValidFrom"])) else None
+        upper = max(value for value in (
+            metadata["calendarValidThrough"], metadata["exceptionValidThrough"],
+            metadata["feedInfoValidThrough"],
+        ) if value is not None) if any((metadata["calendarValidThrough"], metadata["exceptionValidThrough"],
+                                       metadata["feedInfoValidThrough"])) else None
+        status = (
+            "expired" if upper is not None and upper < days[0].strftime("%Y%m%d")
+            else "future" if lower is not None and lower > days[-1].strftime("%Y%m%d")
+            else "unknown"
+        )
+    return {
+        "checkedFrom": days[0].isoformat(),
+        "checkedThrough": days[-1].isoformat(),
+        "serviceDates": service_dates,
+        "noServiceDates": no_service_dates,
+        "uncoveredDates": uncovered_dates,
+        "coverageDates": coverage_dates,
+        "coverageStatus": status,
+        "calendarSemantics": metadata["semantics"],
+        "calendarMetadata": metadata,
+        "scheduledServiceIDs": sorted(service_ids),
+        "calendarOnlyRefresh": True,
+    }
 
 
 class UnusableGTFS(ValueError):
@@ -208,7 +287,7 @@ def _trip_rows(archive, routes, service, periods):
             trip = _value(row, "trip_id")
             if trip and _value(row, "route_id") in routes:
                 service_id = _value(row, "service_id")
-                yield trip, service.get(service_id, 0), periods.get(service_id, 0)
+                yield trip, service_id, service.get(service_id, 0), periods.get(service_id, 0)
 
 
 def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
@@ -258,7 +337,7 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
             database.execute("PRAGMA cache_size=-8192")
             database.execute(f"PRAGMA max_page_count={MAX_INDEX_BYTES // 4096}")
             database.execute("CREATE TABLE stops (id TEXT PRIMARY KEY, cities TEXT, parent TEXT) WITHOUT ROWID")
-            database.execute("CREATE TABLE trips (id TEXT PRIMARY KEY, days INTEGER, period INTEGER) WITHOUT ROWID")
+            database.execute("CREATE TABLE trips (id TEXT PRIMARY KEY, service_id TEXT, days INTEGER, period INTEGER) WITHOUT ROWID")
             matched = set()
             count = database.executemany("INSERT OR IGNORE INTO stops VALUES (?, ?, ?)",
                                          _stop_rows(archive, cities, find_cities, matched)).rowcount
@@ -267,12 +346,13 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
             expected = {str(city["id"]) for city in cities}
             if expected - matched:
                 raise UnusableGTFS(f"no stops in geographic scope: {', '.join(sorted(expected - matched))}")
-            count = database.executemany("INSERT OR IGNORE INTO trips VALUES (?, ?, ?)",
+            count = database.executemany("INSERT OR IGNORE INTO trips VALUES (?, ?, ?, ?)",
                                          _trip_rows(archive, routes, service, periods)).rowcount
             if not count:
                 raise UnusableGTFS("no linked trips in scope")
 
             covered = covered_period = linked_stop_time_count = 0
+            scheduled_service_ids = set()
             served_cities = set()
             with _table(archive, "stop_times.txt", ("trip_id", "stop_id", "stop_sequence")) as rows:
                 if not {"arrival_time", "departure_time"}.intersection(rows.fieldnames):
@@ -282,13 +362,14 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
                     if not (trip_id and stop_id and (_value(row, "arrival_time") or _value(row, "departure_time"))):
                         continue
                     linked = database.execute(
-                        "SELECT trips.days, trips.period, stops.cities, stops.parent FROM trips, stops "
+                        "SELECT trips.days, trips.period, stops.cities, stops.parent, trips.service_id FROM trips, stops "
                         "WHERE trips.id=? AND stops.id=?", (trip_id, stop_id),
                     ).fetchone()
                     if linked is None:
                         continue
                     linked_stop_time_count += 1
-                    mask, period, city_names, parent = linked
+                    mask, period, city_names, parent, service_id = linked
+                    scheduled_service_ids.add(service_id)
                     # The stop package can retain a valid parent of a served platform.
                     if period and expected - served_cities:
                         served_cities.update(json.loads(city_names))
@@ -364,6 +445,7 @@ def _check_archive(archive, workspace, days, cities, find_cities, agency_id):
         "coverageDates": coverage_dates, "coverageStatus": coverage_status,
         "calendarSemantics": calendar_metadata["semantics"],
         "calendarMetadata": calendar_metadata, "scratchBytes": pages * page_size,
+        "scheduledServiceIDs": sorted(scheduled_service_ids),
     }
 
 
@@ -406,7 +488,9 @@ def validation_enabled():
 
 def make_validator(source_id, *, timezone_name, cities=(), find_cities=None, agency_id="", extra=None,
                    days=VALIDATION_DAYS, require_complete=False, source_scope=None):
-    def validate(path):
+    contract_sha = validation_contract(timezone_name, cities, agency_id, source_scope)
+
+    def requested_window():
         start = None
         check_days = days
         if os.environ.get("HALTEWECKER_UPSTREAM_VERIFICATION") == "1":
@@ -415,9 +499,14 @@ def make_validator(source_id, *, timezone_name, cities=(), find_cities=None, age
             check_days = (end - start).days + 1
             if not 1 <= check_days <= 31:
                 raise ValueError("invalid upstream verification window")
+        return start, check_days
+
+    def validate(path):
+        start, check_days = requested_window()
         result = validate_timetable(path, timezone_name=timezone_name, cities=cities,
                                     find_cities=find_cities, agency_id=agency_id, days=check_days, today=start,
                                     source_scope=source_scope)
+        result["validationContractSHA256"] = contract_sha
         if require_complete and result["coverageStatus"] not in ("confirmed-full", "confirmed-no-service"):
             raise CalendarCoverageUnproven(
                 result["coverageStatus"], result["calendarMetadata"],
@@ -427,5 +516,37 @@ def make_validator(source_id, *, timezone_name, cities=(), find_cities=None, age
             extra(path)
         print(f"[GTFSEarlyValidation] source={source_id} " + json.dumps(result, sort_keys=True), flush=True)
         return result
+
+    def validate_cached(path, previous):
+        services = previous.get("scheduledServiceIDs") if isinstance(previous, dict) else None
+        if (not isinstance(previous, dict)
+                or previous.get("validationContractSHA256") != contract_sha
+                or not isinstance(services, list)
+                or any(not isinstance(item, str) or not item for item in services)):
+            return validate(path)
+        start, check_days = requested_window()
+        if start is None:
+            started_at = int(os.environ.get(
+                "HALTEWECKER_GTFS_VALIDATION_STARTED", str(int(time.time())),
+            ))
+            start = datetime.fromtimestamp(
+                started_at, ZoneInfo(timezone_name),
+            ).date()
+        days_to_check = [start + timedelta(days=offset) for offset in range(check_days)]
+        result = validate_calendar_window(
+            path, days=days_to_check, scheduled_service_ids=services,
+        )
+        result["validationContractSHA256"] = contract_sha
+        if require_complete and result["coverageStatus"] not in ("confirmed-full", "confirmed-no-service"):
+            raise CalendarCoverageUnproven(
+                result["coverageStatus"], result["calendarMetadata"],
+                f"calendar coverage is incomplete for {result['checkedFrom']} through {result['checkedThrough']}",
+            )
+        if extra is not None:
+            extra(path)
+        print(f"[GTFSEarlyValidation] source={source_id} " + json.dumps(result, sort_keys=True), flush=True)
+        return result
+
+    validate.validate_cached = validate_cached
 
     return validate

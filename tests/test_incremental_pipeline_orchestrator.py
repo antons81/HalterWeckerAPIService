@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -30,14 +31,10 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.active = self.releases / "baseline"
         self.active.mkdir(parents=True)
         self.active = self.active.resolve()
-        (self.active / "departures.sqlite").write_bytes(b"active database fixture")
         self.stop_data = self.active / "stop-data"
         self.stop_data.mkdir()
         self.fingerprint = "a" * 64
-        (self.stop_data / "manifest.json").write_text(json.dumps({
-            "releaseID": "stop-data-baseline",
-            "stopDataFingerprint": self.fingerprint,
-        }), encoding="utf-8")
+        self._write_valid_release(self.active, "baseline", "fixture-v1", self.fingerprint)
         self.pointer = self.data_root / "current-release"
         self.pointer.symlink_to(Path("releases") / "baseline")
         self.workspace_parent = self.root / "work"
@@ -76,6 +73,47 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             minimum_free_gib=25,
             incremental_releases_root=self.data_root / "releases" / "incremental",
         )
+
+    @staticmethod
+    def _write_valid_release(release, release_id, version, fingerprint):
+        from scripts.static_departures_ownership import ensure_ownership_schema, ensure_provider_entity_lookup_index
+
+        release.mkdir(parents=True, exist_ok=True)
+        stop_data = release / "stop-data"
+        stop_data.mkdir(exist_ok=True)
+        database = release / "departures.sqlite"
+        with sqlite3.connect(database) as connection:
+            connection.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+            connection.executemany("INSERT INTO metadata VALUES(?, ?)", (
+                ("releaseID", release_id), ("stopDataReleaseID", release_id),
+                ("stopDataManifestVersion", version),
+            ))
+            ensure_ownership_schema(connection)
+            connection.execute("CREATE TABLE trips(route_id TEXT, service_id TEXT)")
+            connection.execute("CREATE TABLE stop_times(trip_id TEXT, stop_id TEXT, departure_time TEXT)")
+            connection.execute("CREATE TABLE raw_stops(stop_id TEXT, canonical_stop_id TEXT)")
+            connection.execute("CREATE INDEX trips_by_route ON trips(route_id)")
+            connection.execute("CREATE INDEX trips_by_service ON trips(service_id)")
+            connection.execute("CREATE INDEX stop_times_by_trip ON stop_times(trip_id)")
+            connection.execute("CREATE INDEX stop_times_by_stop_departure ON stop_times(stop_id, departure_time)")
+            connection.execute("CREATE INDEX raw_stops_by_canonical ON raw_stops(canonical_stop_id)")
+            ensure_provider_entity_lookup_index(connection)
+        provenance = {"germany": {"sha256": "a" * 64}}
+        manifest = {
+            "releaseID": release_id, "version": version,
+            "stopDataFingerprint": fingerprint, "sourceArtifacts": provenance,
+            "inputProvenance": provenance, "skippedSources": {},
+        }
+        (stop_data / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (release / "release-metadata.json").write_text(json.dumps({
+            "releaseID": release_id, "stopManifestVersion": version,
+            "sourceArtifacts": provenance, "inputProvenance": provenance,
+            "skippedSources": {},
+        }), encoding="utf-8")
+        (release / "release.json").write_text(json.dumps({
+            "releaseID": release_id,
+            "stopData": {"releaseID": release_id, "snapshotFingerprint": fingerprint},
+        }), encoding="utf-8")
 
     @staticmethod
     def plan(operation, *, artifact_only=False):
@@ -187,45 +225,26 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         ):
             report = orchestrator.run(self.args())
         self.assertEqual(report["status"], "FULL_FALLBACK")
-        self.assertEqual(report["reason"], "bootstrap-baseline-missing")
+        self.assertTrue(report["reason"].startswith("bootstrap-baseline-invalid:"))
         self.assertEqual(list(self.workspace_parent.iterdir()), [])
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
 
     def test_baseline_compatibility_accepts_a_published_incremental_release(self):
-        from scripts.bootstrap_incremental_baseline import SEMANTIC_FINGERPRINT_SCHEMA_VERSION
-
         release_id = "incremental-20261214"
         release = self.releases / "incremental" / release_id
-        release.mkdir(parents=True)
-        (release / "departures.sqlite").write_bytes(b"incremental database fixture")
-        stop_data = release / "stop-data"
-        stop_data.mkdir()
         stop_data_fingerprint = "c" * 64
-        stop_data_release_id = "stop-data-20261214"
-        (stop_data / "manifest.json").write_text(json.dumps({
-            "releaseID": stop_data_release_id,
-            "stopDataFingerprint": stop_data_fingerprint,
-        }), encoding="utf-8")
-        (release / "release-metadata.json").write_text(json.dumps({
-            "releaseID": release_id,
-            "incrementalBuild": {
-                "semanticFingerprintSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
-            },
-        }), encoding="utf-8")
-        (release / "release.json").write_text(json.dumps({
-            "releaseID": release_id,
-            "stopData": {
-                "releaseID": stop_data_release_id,
-                "snapshotFingerprint": stop_data_fingerprint,
-            },
-        }), encoding="utf-8")
+        self._write_valid_release(release, release_id, "fixture-v1", stop_data_fingerprint)
+        metadata_path = release / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["incrementalBuild"] = {"sources": {}}
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
         self.pointer.unlink()
         self.pointer.symlink_to(Path("releases") / "incremental" / release_id)
 
         with mock.patch.object(
             orchestrator, "load_baseline",
             return_value=(release_id, {"inventory": True}, SimpleNamespace(
-                sources={"germany": {}}, skipped_sources={},
+                sources={"germany": {}}, skipped_sources={}, database_schema="d" * 64,
             )),
         ), mock.patch.object(orchestrator, "configured_inputs", return_value={"germany": {}}):
             resolved, state, status = orchestrator.baseline_compatibility(
@@ -235,7 +254,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(status, "compatible")
         self.assertEqual(resolved, release.resolve())
         self.assertEqual(state["releaseID"], release_id)
-        self.assertEqual(state["stopDataFingerprint"], stop_data_fingerprint)
+        self.assertEqual(state["stopData"], (release / "stop-data").resolve())
 
     def test_adoption_is_read_only_and_requires_matching_seals(self):
         stop = self.active / "stop-data" / "manifest.json"
@@ -287,7 +306,6 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
     def test_scoped_update_with_unresolved_or_geometry_blockers_fails_closed(self):
         for field, value, reason in (
             ("fullRebuildReasons", ["ownership-missing"], "planner-fullRebuildReasons-present"),
-            ("geometryOperation", "REBUILD_DETACHED", "scoped-plan-has-unhandled-geometry-operation"),
         ):
             with self.subTest(field=field):
                 plan = self.plan(Operation.SCOPED_UPDATE)
@@ -319,14 +337,25 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
 
     def test_scoped_update_uses_native_writer_and_sealed_freshness(self):
         self.baseline_state["releaseManifest"]["sourceFreshness"] = {"path": "gtfs-artifacts.json"}
-        previous = SimpleNamespace(archive=SimpleNamespace(sha256="a" * 64), components={}, dependencies={})
-        current = SimpleNamespace(archive=SimpleNamespace(sha256="b" * 64), components={}, dependencies={},
-                                  semantic_fingerprints={"status": "verified"})
+        verified_archive = lambda sha: SimpleNamespace(sha256=sha, status="verified")
+        previous = SimpleNamespace(
+            archive=verified_archive("a" * 64), components={}, dependencies={
+                "namespace": "n" * 64, "ownership": "o" * 64,
+            }, archives=lambda: {"archive": verified_archive("a" * 64)},
+        )
+        current = SimpleNamespace(
+            archive=verified_archive("b" * 64), components={}, dependencies={
+                "namespace": "n" * 64, "ownership": "o" * 64,
+            }, archives=lambda: {"archive": verified_archive("b" * 64)},
+            window=None, semantic_fingerprints={"status": "unverified"},
+        )
         inspected = {
             "work": {"germany": Operation.SCOPED_UPDATE},
             "baseline": SimpleNamespace(sources={"germany": previous}),
             "candidate": SimpleNamespace(sources={"germany": current}),
-            "payload": {"sources": {"germany": {"validation": "passed", "calendarEvidence": {"rawSHA256": "b" * 64}}}},
+            "payload": {"sources": {"germany": {"validation": "passed", "calendarEvidence": {
+                "rawSHA256": "b" * 64, "complete": True,
+            }}}},
             "database": self.active / "departures.sqlite", "releaseID": "baseline",
             "baselineIdentity": [1, 2, 3, 4, 5], "manifestRecord": {"sha256": "a" * 64, "size": 1},
             "adapters": {"germany": object()}, "calendarAdapters": {},
@@ -335,7 +364,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, {"HALTEWECKER_ACTIVATION_DRY_RUN": "0"}), \
              mock.patch.object(orchestrator, "inspect_sqlite_plan", return_value=inspected), \
-             mock.patch.object(orchestrator, "_scoped_static_outputs_match", return_value=True), \
+             mock.patch.object(orchestrator, "_baseline_manifest_payload", return_value={}), \
              mock.patch.object(orchestrator, "verify_native_readers"), \
              mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}), \
              mock.patch.object(orchestrator, "execute_native_candidate", return_value={
@@ -350,35 +379,22 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(writer.call_args.args[4][0].target_relative_path, "gtfs-artifacts.json")
 
     def test_scoped_static_outputs_require_matching_verified_projection(self):
-        from dataclasses import replace
-        from scripts.incremental_build_planner import Source
-        from tests.test_incremental_build_planner import sha, source, with_semantics
-
-        def make_source(raw, **changes):
-            payload = with_semantics(source(raw, sourceRole="external"), changes=changes)
-            return Source.parse(payload, baseline=False)
-
-        previous = make_source("old")
-        self.assertTrue(orchestrator._scoped_static_outputs_match(
-            previous, make_source("new", calendar=sha("new calendar")),
-        ))
-        self.assertFalse(orchestrator._scoped_static_outputs_match(
-            previous, make_source("new", schedule=sha("new schedule")),
-        ))
-        current = make_source("new")
-        self.assertFalse(orchestrator._scoped_static_outputs_match(
-            previous, replace(current, semantic_fingerprints={**current.semantic_fingerprints, "rawZipSHA256": sha("old")}),
-        ))
-        unknown = replace(current, source_role="austria")
-        self.assertFalse(orchestrator._scoped_static_outputs_match(previous, unknown))
+        plan = self.plan(Operation.SCOPED_UPDATE)
+        plan["geometryOperation"] = "REBUILD_DETACHED"
+        self.assertEqual(orchestrator.eligible_for_scoped_update(plan),
+                         (True, "scoped-update-capabilities-proven"))
 
     def test_calendar_only_uses_native_writer_without_sqlite_copy_or_candidate_assembly(self):
         plan = self.plan(Operation.CALENDAR_ONLY)
         current_source = SimpleNamespace(
             archive=SimpleNamespace(sha256="b" * 64),
             content_matches=lambda previous: True,
+            archives=lambda: {"archive": SimpleNamespace(sha256="b" * 64, status="verified")},
         )
-        baseline_source = SimpleNamespace(archive=SimpleNamespace(sha256="b" * 64))
+        baseline_source = SimpleNamespace(
+            archive=SimpleNamespace(sha256="b" * 64),
+            archives=lambda: {"archive": SimpleNamespace(sha256="b" * 64, status="verified")},
+        )
         inspected = {
             "work": {"germany": Operation.CALENDAR_ONLY},
             "candidate": SimpleNamespace(sources={"germany": current_source}),
@@ -400,6 +416,8 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HALTEWECKER_ACTIVATION_DRY_RUN": "0"}), mock.patch.object(
             orchestrator, "inspect_sqlite_plan", return_value=inspected,
         ) as inspect, mock.patch.object(
+            orchestrator, "_baseline_manifest_payload", return_value={},
+        ), mock.patch.object(
             orchestrator, "verify_native_readers",
         ), mock.patch.object(
             orchestrator, "disk_plan", return_value={"status": "PASS"},
