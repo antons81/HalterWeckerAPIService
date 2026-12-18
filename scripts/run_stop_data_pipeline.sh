@@ -807,18 +807,28 @@ persist_release_stage() {
 
 inspect_resume() {
   local resume_info
+  local resume_calendar_window_override="${HALTEWECKER_RESUME_ALLOW_CURRENT_CALENDAR_WINDOW:-0}"
+  local -a resume_args
+  if [[ "$resume_calendar_window_override" != "0" && "$resume_calendar_window_override" != "1" ]]; then
+    echo "[StopData] ERROR: HALTEWECKER_RESUME_ALLOW_CURRENT_CALENDAR_WINDOW must be 0 or 1" >&2
+    return 1
+  fi
   BUILD_FINGERPRINT="$(python3 "$REPO/scripts/build_fingerprint.py" --repository "$REPO")"
-  if ! resume_info="$(python3 "$RELEASE_STATE_SCRIPT" inspect-resume \
-    --releases-root "$RELEASES" \
-    --release-id "$RELEASE_ID" \
-    --repository "$REPO" \
-    --current-fingerprint "$BUILD_FINGERPRINT" \
-    --current "$CURRENT" \
-    --current-release "$CURRENT_RELEASE" \
-    --static-departures-release "$STATIC_DEPARTURES_RELEASE" \
-    --departures-current "$DEPARTURES_CURRENT" \
-    --previous "$PREVIOUS" \
-    --format tsv)"; then
+  resume_args=(python3 "$RELEASE_STATE_SCRIPT" inspect-resume
+    --releases-root "$RELEASES"
+    --release-id "$RELEASE_ID"
+    --repository "$REPO"
+    --current-fingerprint "$BUILD_FINGERPRINT"
+    --current "$CURRENT"
+    --current-release "$CURRENT_RELEASE"
+    --static-departures-release "$STATIC_DEPARTURES_RELEASE"
+    --departures-current "$DEPARTURES_CURRENT"
+    --previous "$PREVIOUS"
+    --format tsv)
+  if [[ "$resume_calendar_window_override" == "1" ]]; then
+    resume_args+=(--allow-current-calendar-window-resume)
+  fi
+  if ! resume_info="$("${resume_args[@]}")"; then
     return 1
   fi
   IFS=$'\t' read -r RESUME_STATUS RESUME_COMPLETED_STAGE RESUME_NEXT_STAGE <<<"$resume_info"

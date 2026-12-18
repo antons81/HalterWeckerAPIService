@@ -2,11 +2,14 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -314,6 +317,64 @@ class ReleaseStateTests(unittest.TestCase):
             previous=self.previous,
         )
 
+    def _resume_test_repository(self, *, unsafe_importer_change: bool = False) -> tuple[Path, str]:
+        repository = self.root / "resume-repository"
+        repository.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repository)], check=True)
+        subprocess.run(["git", "-C", str(repository), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repository), "config", "user.email", "test@example.invalid"], check=True)
+        (repository / "config").mkdir()
+        (repository / "scripts").mkdir()
+        (repository / "tests").mkdir()
+        (repository / "config/external-gtfs-sources.json").write_text("[]", encoding="utf-8")
+        (repository / "scripts/bootstrap_incremental_baseline.py").write_text("base\n", encoding="utf-8")
+        (repository / "scripts/import_static_departures_database.py").write_text("base\n", encoding="utf-8")
+        (repository / "tests/test_release_state.py").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repository), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repository), "commit", "-qm", "base"], check=True)
+        original_sha = subprocess.check_output(
+            ["git", "-C", str(repository), "rev-parse", "HEAD"], text=True,
+        ).strip()
+        (repository / "scripts/bootstrap_incremental_baseline.py").write_text("updated\n", encoding="utf-8")
+        (repository / "tests/test_release_state.py").write_text("updated\n", encoding="utf-8")
+        if unsafe_importer_change:
+            (repository / "scripts/import_static_departures_database.py").write_text("changed\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repository), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repository), "commit", "-qm", "update"], check=True)
+        return repository, original_sha
+
+    def _write_resume_preflight(self, repository: Path, original_sha: str, *, valid_through_offset: int = 7) -> None:
+        from gtfs_failure_report import _window_dates
+
+        now = datetime.now(timezone.utc).timestamp()
+        old_dates = _window_dates(repository, now - 86400)
+        today = datetime.now(ZoneInfo("Europe/Berlin")).date()
+        valid_through = today + timedelta(days=valid_through_offset)
+
+        metadata_path = self.candidate / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["validFrom"] = today.isoformat()
+        metadata["validThrough"] = valid_through.isoformat()
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        database = self.candidate / "departures.sqlite"
+        connection = sqlite3.connect(database)
+        connection.execute("CREATE TABLE active_services (service_id TEXT, service_date TEXT)")
+        connection.executemany(
+            "INSERT INTO metadata VALUES (?, ?)",
+            [("validFrom", today.isoformat()), ("validThrough", valid_through.isoformat())],
+        )
+        connection.execute(
+            "INSERT INTO active_services VALUES (?, ?)",
+            ("service-current", today.strftime("%Y%m%d")),
+        )
+        connection.commit()
+        connection.close()
+        (self.candidate / "gtfs-early-validation.json").write_text(
+            json.dumps({"gitSHA": original_sha, "localBuildDates": old_dates}),
+            encoding="utf-8",
+        )
+
     def _write_old_primary_pointers(self, *, incremental: bool = False) -> None:
         old = self.releases_root / ("incremental/old" if incremental else "old")
         (old / "stop-data").mkdir(parents=True)
@@ -342,6 +403,65 @@ class ReleaseStateTests(unittest.TestCase):
         self.assertEqual(info.status, "candidate-not-activated")
         self.assertEqual(info.completed_stage, "build")
         self.assertEqual(info.next_stage, "candidate-validation")
+
+    def test_explicit_resume_accepts_sealed_candidate_covering_current_date(self) -> None:
+        repository, original_sha = self._resume_test_repository()
+        self._write_resume_preflight(repository, original_sha)
+        self._write_state("static-departures")
+
+        info = inspect_resume(
+            releases_root=self.releases_root,
+            release_id=self.release_id,
+            repository_root=repository,
+            current_fingerprint=self.build_fingerprint,
+            current=self.current,
+            current_release=self.current_release,
+            static_departures_release=self.static_departures_release,
+            departures_current=self.departures_current,
+            previous=self.previous,
+            allow_current_calendar_window_resume=True,
+        )
+
+        self.assertEqual(info.status, "candidate-not-activated")
+        self.assertEqual(info.next_stage, "handoff-readiness")
+
+    def test_explicit_resume_rejects_candidate_without_current_calendar_coverage(self) -> None:
+        repository, original_sha = self._resume_test_repository()
+        self._write_resume_preflight(repository, original_sha, valid_through_offset=-1)
+        self._write_state("static-departures")
+
+        with self.assertRaisesRegex(ResumeError, "GTFS preflight Git SHA mismatch"):
+            inspect_resume(
+                releases_root=self.releases_root,
+                release_id=self.release_id,
+                repository_root=repository,
+                current_fingerprint=self.build_fingerprint,
+                current=self.current,
+                current_release=self.current_release,
+                static_departures_release=self.static_departures_release,
+                departures_current=self.departures_current,
+                previous=self.previous,
+                allow_current_calendar_window_resume=True,
+            )
+
+    def test_explicit_resume_rejects_changes_to_importer_code(self) -> None:
+        repository, original_sha = self._resume_test_repository(unsafe_importer_change=True)
+        self._write_resume_preflight(repository, original_sha)
+        self._write_state("static-departures")
+
+        with self.assertRaisesRegex(ResumeError, "GTFS preflight Git SHA mismatch"):
+            inspect_resume(
+                releases_root=self.releases_root,
+                release_id=self.release_id,
+                repository_root=repository,
+                current_fingerprint=self.build_fingerprint,
+                current=self.current,
+                current_release=self.current_release,
+                static_departures_release=self.static_departures_release,
+                departures_current=self.departures_current,
+                previous=self.previous,
+                allow_current_calendar_window_resume=True,
+            )
 
     def test_missing_previous_with_valid_current_allows_resume(self) -> None:
         self._write_state("build")

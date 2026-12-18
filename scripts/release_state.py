@@ -7,12 +7,13 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
@@ -21,12 +22,12 @@ if TYPE_CHECKING:
 
 if __package__:
     from .artifact_provenance import artifact_provenance, stop_data_artifact_provenance
-    from .gtfs_failure_report import verify_preflight_checkpoint
+    from .gtfs_failure_report import _window_dates, verify_preflight_checkpoint
     from .ireland_artifact_snapshot import validate_ireland_release_snapshot
     from .pipeline_observability import OperationMonitor, ProgressReporter
 else:
     from artifact_provenance import artifact_provenance, stop_data_artifact_provenance
-    from gtfs_failure_report import verify_preflight_checkpoint
+    from gtfs_failure_report import _window_dates, verify_preflight_checkpoint
     from ireland_artifact_snapshot import validate_ireland_release_snapshot
     from pipeline_observability import OperationMonitor, ProgressReporter
 
@@ -49,6 +50,14 @@ NEXT_STAGE = {
     "commit": "commit",
 }
 RELEASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SAFE_RESUME_CODE_PATHS = frozenset({
+    "scripts/bootstrap_incremental_baseline.py",
+    "scripts/release_state.py",
+    "scripts/scoped_provider_operations.py",
+    "tests/test_bootstrap_incremental_baseline.py",
+    "tests/test_release_state.py",
+    "tests/test_scoped_provider_operations.py",
+})
 
 REQUIRED_DIRECTORIES = (
     "stops",
@@ -770,13 +779,35 @@ def _validate_candidate(
     *,
     current_fingerprint: str,
     validation_stage: str,
+    allow_current_calendar_window_resume: bool = False,
 ) -> None:
+    if state.get("buildFingerprint") != current_fingerprint:
+        raise ResumeError("build fingerprint does not match current pipeline")
+
     try:
         verify_preflight_checkpoint(release_dir, repository_root)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if (
+            allow_current_calendar_window_resume
+            and STAGE_ORDER[validation_stage] >= STAGE_ORDER["candidate-validation"]
+        ):
+            _verify_candidate_integrity(release_dir, validation_stage, state)
+            artifacts_path = release_dir / "gtfs-artifacts.json"
+            artifacts = _read_object(artifacts_path)
+            _validate_artifact_manifest(release_dir, repository_root, artifacts)
+            if _current_calendar_window_resume_is_safe(
+                release_dir,
+                repository_root,
+                validation_stage=validation_stage,
+                current_fingerprint=current_fingerprint,
+            ):
+                print(
+                    "[StopData] resume=true preflight=STALE_ACCEPTED "
+                    "reason=sealed-candidate-covers-current-service-date",
+                    file=sys.stderr,
+                )
+                return
         raise ResumeError(str(error)) from error
-    if state.get("buildFingerprint") != current_fingerprint:
-        raise ResumeError("build fingerprint does not match current pipeline")
 
     if STAGE_ORDER[validation_stage] >= STAGE_ORDER["candidate-validation"]:
         _verify_candidate_integrity(release_dir, validation_stage, state)
@@ -802,6 +833,114 @@ def _validate_candidate(
     _validate_artifact_manifest(release_dir, repository_root, artifacts)
 
     return
+
+
+def _current_calendar_window_resume_is_safe(
+    release_dir: Path,
+    repository_root: Path,
+    *,
+    validation_stage: str,
+    current_fingerprint: str,
+) -> bool:
+    """Allow an explicit resume only when sealed output still serves today."""
+    if STAGE_ORDER[validation_stage] < STAGE_ORDER["candidate-validation"]:
+        return False
+
+    receipt_path = release_dir / "gtfs-early-validation.json"
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        return False
+    receipt = _read_object(receipt_path)
+    original_sha = receipt.get("gitSHA")
+    if not isinstance(original_sha, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", original_sha):
+        return False
+
+    try:
+        head = subprocess.check_output(
+            ["git", "-C", str(repository_root), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        subprocess.run(
+            ["git", "-C", str(repository_root), "merge-base", "--is-ancestor", original_sha, head],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        dirty = subprocess.check_output(
+            ["git", "-C", str(repository_root), "status", "--porcelain", "--untracked-files=all"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        changed_paths = set(subprocess.check_output(
+            ["git", "-C", str(repository_root), "diff", "--name-only", f"{original_sha}..{head}"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).splitlines())
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if dirty or not changed_paths.issubset(SAFE_RESUME_CODE_PATHS):
+        return False
+
+    original_dates = receipt.get("localBuildDates")
+    if not isinstance(original_dates, Mapping):
+        return False
+    try:
+        current_dates = _window_dates(repository_root, datetime.now(timezone.utc).timestamp())
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if set(original_dates) != set(current_dates):
+        return False
+    try:
+        for zone, current_value in current_dates.items():
+            original_value = date.fromisoformat(str(original_dates[zone]))
+            current_value_date = date.fromisoformat(current_value)
+            if original_value > current_value_date:
+                return False
+    except (TypeError, ValueError):
+        return False
+
+    metadata_path = release_dir / "release-metadata.json"
+    if metadata_path.is_symlink() or not metadata_path.is_file():
+        return False
+    metadata = _read_object(metadata_path)
+    if (
+        metadata.get("releaseID") != release_dir.name
+        or metadata.get("buildFingerprint") != current_fingerprint
+    ):
+        return False
+
+    database_path = release_dir / "departures.sqlite"
+    if database_path.is_symlink() or not database_path.is_file():
+        return False
+    current_service_date = date.fromisoformat(current_dates["Europe/Berlin"])
+    connection = None
+    try:
+        connection = sqlite3.connect(
+            f"file:{database_path.resolve().as_posix()}?mode=ro",
+            uri=True,
+            timeout=5,
+        )
+        connection.execute("PRAGMA query_only=ON")
+        database_metadata = dict(connection.execute(
+            "SELECT key, value FROM metadata WHERE key IN "
+            "('releaseID', 'validFrom', 'validThrough')"
+        ))
+        if database_metadata.get("releaseID") != release_dir.name:
+            return False
+        valid_from = date.fromisoformat(database_metadata["validFrom"])
+        valid_through = date.fromisoformat(database_metadata["validThrough"])
+        if not valid_from <= current_service_date <= valid_through:
+            return False
+        active_service_count = connection.execute(
+            "SELECT count(*) FROM active_services WHERE service_date=?",
+            (current_service_date.strftime("%Y%m%d"),),
+        ).fetchone()[0]
+        return active_service_count > 0
+    except (KeyError, OSError, sqlite3.Error, TypeError, ValueError):
+        return False
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def _pointer_kind(
@@ -997,6 +1136,7 @@ def inspect_resume(
     static_departures_release: Path,
     departures_current: Path,
     previous: Path,
+    allow_current_calendar_window_resume: bool = False,
 ) -> ResumeInfo:
     _validate_release_id(release_id)
     release_dir = releases_root / release_id
@@ -1011,6 +1151,7 @@ def inspect_resume(
         state,
         current_fingerprint=current_fingerprint,
         validation_stage=completed_stage,
+        allow_current_calendar_window_resume=allow_current_calendar_window_resume,
     )
     status = detect_activation_state(
         releases_root=releases_root,
@@ -1052,6 +1193,11 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("--static-departures-release", type=Path, required=True)
     inspect_parser.add_argument("--departures-current", type=Path, required=True)
     inspect_parser.add_argument("--previous", type=Path, required=True)
+    inspect_parser.add_argument(
+        "--allow-current-calendar-window-resume",
+        action="store_true",
+        help="allow a sealed stale preflight only when the exact GTFS build inputs are unchanged and the candidate covers today",
+    )
     inspect_parser.add_argument("--format", choices=("json", "tsv"), default="json")
     return parser
 
@@ -1081,6 +1227,7 @@ def main() -> int:
             static_departures_release=args.static_departures_release,
             departures_current=args.departures_current,
             previous=args.previous,
+            allow_current_calendar_window_resume=args.allow_current_calendar_window_resume,
         )
         if args.format == "tsv":
             print(f"{info.status}\t{info.completed_stage}\t{info.next_stage}")
