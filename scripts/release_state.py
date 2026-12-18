@@ -1203,7 +1203,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    args = _build_parser().parse_args()
+    parser = _build_parser()
+    args = parser.parse_args()
     try:
         if args.command == "write-state":
             if args.bootstrap_repository is not None:
@@ -1217,6 +1218,9 @@ def main() -> int:
             )
             return 0
 
+        resume_override = os.environ.get("HALTEWECKER_RESUME_ALLOW_CURRENT_CALENDAR_WINDOW", "0")
+        if resume_override not in {"0", "1"}:
+            parser.error("HALTEWECKER_RESUME_ALLOW_CURRENT_CALENDAR_WINDOW must be 0 or 1")
         info = inspect_resume(
             releases_root=args.releases_root,
             release_id=args.release_id,
@@ -1227,7 +1231,9 @@ def main() -> int:
             static_departures_release=args.static_departures_release,
             departures_current=args.departures_current,
             previous=args.previous,
-            allow_current_calendar_window_resume=args.allow_current_calendar_window_resume,
+            allow_current_calendar_window_resume=(
+                args.allow_current_calendar_window_resume or resume_override == "1"
+            ),
         )
         if args.format == "tsv":
             print(f"{info.status}\t{info.completed_stage}\t{info.next_stage}")
