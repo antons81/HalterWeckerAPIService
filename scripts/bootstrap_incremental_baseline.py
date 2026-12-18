@@ -26,7 +26,7 @@ from scripts.normalized_provider_artifact import (
     unverified_semantic_fingerprints,
 )
 from scripts.gtfs_source_cache import validate_gtfs_archive
-from scripts.disk_budget import free_bytes, guard_threshold_bytes
+from scripts.disk_budget import MINIMUM_FREE_GIB, free_bytes, guard_threshold_bytes
 from scripts.incremental_workspace import workspace
 from scripts.validate_release_consistency import validate_release
 from scripts.pipeline_observability import OperationMonitor, ProgressReporter, emit_event
@@ -244,8 +244,12 @@ def _fingerprint_published_input(entry, source_id, release):
     expected_size = entry.get("size")
     if path is None or not isinstance(expected_sha, str):
         return None
-    with workspace(release, ".semantic-fingerprint-") as (temporary_root, _lease):
-        temporary_budget = max(0, free_bytes(release) - guard_threshold_bytes(20))
+    workspace_parent = _semantic_workspace_parent(release)
+    with workspace(workspace_parent, ".semantic-fingerprint-") as (temporary_root, _lease):
+        temporary_budget = max(
+            0,
+            free_bytes(temporary_root) - guard_threshold_bytes(MINIMUM_FREE_GIB),
+        )
         if path.is_dir():
             observed_sha, observed_size = artifact_provenance(path)
             if observed_sha != expected_sha or (isinstance(expected_size, int) and observed_size != expected_size):
@@ -263,6 +267,19 @@ def _fingerprint_published_input(entry, source_id, release):
             if observed_sha != expected_sha or (isinstance(expected_size, int) and observed_size != expected_size):
                 return None
     return observed_sha, observed_size, semantic
+
+
+def _semantic_workspace_parent(release: Path) -> Path:
+    """Keep large fingerprint spill files outside published release trees."""
+    release = release.resolve(strict=True)
+    for ancestor in (release.parent, *release.parent.parents):
+        candidate = ancestor / "temp"
+        if not candidate.is_dir() or candidate.is_symlink():
+            continue
+        resolved = candidate.resolve(strict=True)
+        if release not in resolved.parents and resolved != release:
+            return resolved
+    return release
 
 
 def _cached_semantic_fingerprints(entry, expected_sha, expected_size):
@@ -874,7 +891,7 @@ def make_evidence(
 
 def bootstrap(
     release, repository, *, verified_candidate_integrity=None,
-    reuse_cached_semantics=False, database_seal=None,
+    reuse_cached_semantics=False, database_seal=None, publish_metadata=True,
 ):
     validate_release(release)
     path = release / "release-metadata.json"
@@ -889,6 +906,8 @@ def bootstrap(
         reuse_cached_semantics=reuse_cached_semantics,
         database_seal=database_seal,
     )
+    if not publish_metadata:
+        return evidence
     metadata["incrementalBuild"] = evidence
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".incremental-baseline-",
                                      dir=release, delete=False) as stream:

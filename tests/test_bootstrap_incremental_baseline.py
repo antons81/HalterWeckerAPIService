@@ -292,6 +292,15 @@ class BootstrapTests(unittest.TestCase):
             ])
         before = fixtures.content(f.db)
         before_files = set(f.release.iterdir())
+        original_metadata = metadata_path.read_bytes()
+        with patch.object(bootstrap, "make_evidence", return_value={"test": "prepared"}):
+            prepared = bootstrap.bootstrap(
+                f.release,
+                bootstrap.Path(__file__).resolve().parents[1],
+                publish_metadata=False,
+            )
+        self.assertEqual(prepared, {"test": "prepared"})
+        self.assertEqual(metadata_path.read_bytes(), original_metadata)
         bootstrap.bootstrap(f.release, bootstrap.Path(__file__).resolve().parents[1])
         self.assertEqual(before, fixtures.content(f.db))
         self.assertEqual(before_files, set(f.release.iterdir()))

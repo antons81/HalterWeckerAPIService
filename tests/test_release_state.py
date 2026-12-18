@@ -17,6 +17,7 @@ from release_state import ResumeError
 from release_state import detect_activation_state
 from release_state import inspect_resume
 from release_state import write_state
+from release_state import bootstrap_active_release
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -740,6 +741,99 @@ class ReleaseStateTests(unittest.TestCase):
         self.assertEqual(first["completedStage"], "build")
         self.assertEqual(second["completedStage"], "candidate-validation")
         self.assertFalse(list(self.candidate.glob(".release-state-*.tmp")))
+
+    def _active_bootstrap_fixture(self) -> tuple[Path, dict[str, object]]:
+        (self.root / "temp").mkdir(exist_ok=True)
+        self._link(self.root / "current-release", self.candidate)
+        self._write_state("commit")
+        state_path = self.candidate / "release-state.json"
+        metadata_path = self.candidate / "release-metadata.json"
+        original_state = json.loads(state_path.read_text())
+        original_metadata = json.loads(metadata_path.read_text())
+        integrity = original_state["candidateIntegrity"]
+        updated_metadata = dict(original_metadata)
+        updated_metadata["incrementalBuild"] = {"testEvidence": "verified"}
+        metadata_bytes = (json.dumps(updated_metadata, sort_keys=True, indent=2) + "\n").encode()
+        integrity["files"]["release-metadata.json"] = {
+            "sha256": hashlib.sha256(metadata_bytes).hexdigest(),
+            "size": len(metadata_bytes),
+        }
+
+        return state_path, integrity
+
+    def test_active_bootstrap_reseals_metadata_without_changing_sqlite(self) -> None:
+        import release_state as release_state_module
+
+        state_path, integrity = self._active_bootstrap_fixture()
+        database = self.candidate / "departures.sqlite"
+        original_database_bytes = database.read_bytes()
+        original_database_identity = (database.stat().st_dev, database.stat().st_ino, database.stat().st_size)
+        with patch.object(release_state_module, "_bootstrap_transition",
+                          side_effect=self._active_bootstrap_transition()):
+            result = bootstrap_active_release(self.root, self.release_id, REPOSITORY_ROOT)
+
+        self.assertEqual(result, "published")
+        self.assertEqual(json.loads(state_path.read_text())["candidateIntegrity"], integrity)
+        self.assertIn("incrementalBuild", json.loads((self.candidate / "release-metadata.json").read_text()))
+        self.assertEqual(
+            (database.stat().st_dev, database.stat().st_ino, database.stat().st_size),
+            original_database_identity,
+        )
+        self.assertEqual(database.read_bytes(), original_database_bytes)
+        self.assertFalse((self.root / "temp" / f".bootstrap-reseal-{self.release_id}").exists())
+
+    def _active_bootstrap_transition(self):
+        prepared: dict[str, bytes] = {}
+
+        def transition(release, repository, previous, **kwargs):
+            self.assertEqual(release, self.candidate.resolve())
+            self.assertEqual(repository, REPOSITORY_ROOT.resolve())
+            self.assertEqual(previous["completedStage"], "commit")
+            self.assertFalse(kwargs["publish_metadata"])
+            metadata = json.loads((release / "release-metadata.json").read_text())
+            metadata["incrementalBuild"] = {"testEvidence": "verified"}
+            value = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode()
+            kwargs["metadata_bytes_out"]["release-metadata.json"] = value
+            old = previous["candidateIntegrity"]
+            result = {
+                "schemaVersion": old["schemaVersion"],
+                "files": dict(old["files"]),
+            }
+            result["files"]["release-metadata.json"] = {
+                "sha256": hashlib.sha256(value).hexdigest(),
+                "size": len(value),
+            }
+            return result
+
+        return transition
+
+    def test_active_bootstrap_recovers_prepared_metadata_state_pair(self) -> None:
+        import release_state as release_state_module
+
+        state_path, integrity = self._active_bootstrap_fixture()
+        publish = release_state_module._atomic_publish_reseal_file
+        first_call = True
+
+        def publish_metadata_then_interrupt(release, name, value):
+            nonlocal first_call
+            publish(release, name, value)
+            if name == "release-metadata.json" and first_call:
+                first_call = False
+                raise OSError("simulated interruption after metadata replace")
+
+        with patch.object(release_state_module, "_bootstrap_transition",
+                          side_effect=self._active_bootstrap_transition()), \
+             patch.object(release_state_module, "_atomic_publish_reseal_file",
+                          side_effect=publish_metadata_then_interrupt):
+            with self.assertRaisesRegex(ResumeError, "active baseline bootstrap failed"):
+                bootstrap_active_release(self.root, self.release_id, REPOSITORY_ROOT)
+
+        self.assertIn("incrementalBuild", json.loads((self.candidate / "release-metadata.json").read_text()))
+        self.assertNotEqual(json.loads(state_path.read_text())["candidateIntegrity"], integrity)
+        result = bootstrap_active_release(self.root, self.release_id, REPOSITORY_ROOT)
+        self.assertEqual(result, "recovered-and-published")
+        self.assertEqual(json.loads(state_path.read_text())["candidateIntegrity"], integrity)
+        self.assertFalse((self.root / "temp" / f".bootstrap-reseal-{self.release_id}").exists())
 
 
 if __name__ == "__main__":

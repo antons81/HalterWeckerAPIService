@@ -215,6 +215,7 @@ def _candidate_integrity_evidence(
     *,
     database_seal: TransactionFileSeal | None = None,
     reuse_verified_files: Mapping[str, Mapping[str, object]] | None = None,
+    file_overrides: Mapping[str, Mapping[str, object]] | None = None,
     expected_stop_data_identity: str | None = None,
     stop_data_identity_out: dict[str, str] | None = None,
 ) -> dict[str, object]:
@@ -261,6 +262,7 @@ def _candidate_integrity_evidence(
                 release_id=release_dir.name,
                 artifact=relative,
             )
+            override = (file_overrides or {}).get(relative)
             cached = (reuse_verified_files or {}).get(relative)
             if relative == "stop-data" and cached is not None:
                 if expected_stop_data_identity is None:
@@ -278,6 +280,16 @@ def _candidate_integrity_evidence(
             elif relative == "departures.sqlite" and database_seal is not None:
                 record = database_seal.record(path)
                 digest, size = record["sha256"], record["size"]
+            elif override is not None:
+                digest, size = override.get("sha256"), override.get("size")
+                if (
+                    not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or not isinstance(size, int)
+                    or isinstance(size, bool)
+                    or size <= 0
+                ):
+                    raise ResumeError(f"prepared integrity evidence is invalid: {relative}")
             elif relative == "stop-data":
                 digest, size = stop_data_artifact_provenance(path, progress=progress)
             else:
@@ -448,17 +460,37 @@ def _bootstrap_transition(
     release_dir: Path,
     repository: Path,
     previous: dict[str, object],
+    *,
+    reuse_cached_semantics: bool = False,
+    publish_metadata: bool = True,
+    metadata_bytes_out: dict[str, bytes] | None = None,
 ) -> dict[str, object]:
     from scripts.bootstrap_incremental_baseline import bootstrap
     from scripts.incremental_build_planner import Manifest
     from scripts.pipeline_observability import ProgressReporter
     from scripts.transaction_file_seal import TransactionFileSeal
 
-    stage = "candidate-validation"
+    stage = str(previous.get("completedStage"))
+    if stage not in {"candidate-validation", "commit"}:
+        raise ResumeError("bootstrap requires a validated candidate or an active committed release")
+    output_stage = "static-departures" if stage == "candidate-validation" else "commit"
     stored = _validated_integrity_payload(previous.get("candidateIntegrity"), stage)
     stop_data_identity: dict[str, str] = {}
+    database = release_dir / "departures.sqlite"
+    database_seal = TransactionFileSeal.capture(
+        database,
+        ProgressReporter(
+            "bootstrap-database-hash",
+            stage="baseline-bootstrap",
+            release_id=release_dir.name,
+            artifact=database.name,
+        ),
+    )
     current_inputs = _candidate_integrity_evidence(
-        release_dir, stage, stop_data_identity_out=stop_data_identity,
+        release_dir,
+        stage,
+        database_seal=database_seal,
+        stop_data_identity_out=stop_data_identity,
     )
     stored = _accept_austrian_import_receipts(release_dir, stored, current_inputs)
     if stored != current_inputs:
@@ -476,38 +508,32 @@ def _bootstrap_transition(
     if not isinstance(metadata, dict) or "incrementalBuild" in metadata:
         raise ResumeError("bootstrap requires original metadata without incrementalBuild")
 
-    database = release_dir / "departures.sqlite"
-    database_seal = TransactionFileSeal.capture(
-        database,
-        ProgressReporter(
-            "bootstrap-database-hash",
-            stage="baseline-bootstrap",
-            release_id=release_dir.name,
-            artifact=database.name,
-        ),
-    )
     evidence = bootstrap(
         release_dir,
         repository,
         verified_candidate_integrity=current_inputs,
-        reuse_cached_semantics=True,
+        reuse_cached_semantics=reuse_cached_semantics,
         database_seal=database_seal,
+        publish_metadata=publish_metadata,
     )
     Manifest.parse(evidence, baseline=True)
     metadata["incrementalBuild"] = evidence
     expected = (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    expected_entry = {"sha256": hashlib.sha256(expected).hexdigest(), "size": len(expected)}
+    if metadata_bytes_out is not None:
+        metadata_bytes_out["release-metadata.json"] = expected
     current = _candidate_integrity_evidence(
         release_dir,
-        "static-departures",
+        output_stage,
         database_seal=database_seal,
         reuse_verified_files={
             "stop-data": current_inputs["files"]["stop-data"],
         },
+        file_overrides=None if publish_metadata else {relative: expected_entry},
         expected_stop_data_identity=stop_data_identity.get("stop-data"),
     )
     if current["files"]["departures.sqlite"] != evidence["artifactDigests"]["departures.sqlite"]:
         raise ResumeError("bootstrap SQLite evidence does not match the candidate database")
-    expected_entry = {"sha256": hashlib.sha256(expected).hexdigest(), "size": len(expected)}
     if current["files"][relative] != expected_entry:
         raise ResumeError("bootstrap changed metadata outside the expected incrementalBuild addition")
 
@@ -515,6 +541,344 @@ def _bootstrap_transition(
     previous_files[relative] = expected_entry
     _ensure_integrity_compatible({**stored, "files": previous_files}, current)
     return current
+
+
+_ACTIVE_RESEAL_SCHEMA = 1
+_RESEAL_FILES = (
+    "original-release-metadata.json",
+    "original-release-state.json",
+    "prepared-release-metadata.json",
+    "prepared-release-state.json",
+    "journal.json",
+    "journal.json.next",
+)
+
+
+def _file_sha256_bytes(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _write_private_file(path: Path, value: bytes, *, mode: int = 0o600) -> None:
+    descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        mode,
+    )
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ResumeError(f"unsafe transaction file: {path.name}")
+        with os.fdopen(descriptor, "wb", closefd=False) as output:
+            output.write(value)
+            output.flush()
+            os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_journal_write(directory: Path, payload: Mapping[str, object]) -> None:
+    target = directory / "journal.json"
+    temporary = directory / "journal.json.next"
+    if temporary.exists() or temporary.is_symlink():
+        _remove_owned_reseal_file(temporary, directory)
+    encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    _write_private_file(temporary, encoded)
+    os.replace(temporary, target)
+    _fsync_directory(directory)
+
+
+def _owned_reseal_directory(directory: Path, parent: Path) -> None:
+    info = directory.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_dev != parent.stat().st_dev
+        or directory.parent.resolve(strict=True) != parent
+    ):
+        raise ResumeError("active baseline recovery directory is unsafe")
+
+
+def _remove_owned_reseal_file(path: Path, directory: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or info.st_dev != directory.stat().st_dev
+    ):
+        raise ResumeError(f"active baseline recovery file is unsafe: {path.name}")
+    path.unlink()
+
+
+def _read_reseal_release_file(release_dir: Path, name: str) -> bytes:
+    path = release_dir / name
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 32 * 1024 * 1024:
+        raise ResumeError(f"active release recovery file is unsafe: {name}")
+    return path.read_bytes()
+
+
+def _remove_reseal_directory(directory: Path, parent: Path) -> None:
+    _owned_reseal_directory(directory, parent)
+    paths = sorted(directory.iterdir(), key=lambda item: item.name == "journal.json")
+    for path in paths:
+        if path.name not in _RESEAL_FILES:
+            raise ResumeError(f"unexpected file in active baseline recovery directory: {path.name}")
+        _remove_owned_reseal_file(path, directory)
+    directory.rmdir()
+    _fsync_directory(parent)
+
+
+def _atomic_publish_reseal_file(release_dir: Path, name: str, value: bytes) -> None:
+    target = release_dir / name
+    source_info = target.lstat()
+    if not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1:
+        raise ResumeError(f"active release file cannot be resealed safely: {name}")
+    temporary = release_dir / f".bootstrap-reseal-{release_dir.name}-{name}.tmp"
+    if temporary.exists() or temporary.is_symlink():
+        raise ResumeError(f"stale active baseline publication file exists: {temporary.name}")
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        stat.S_IMODE(source_info.st_mode),
+    )
+    try:
+        with os.fdopen(descriptor, "wb", closefd=False) as output:
+            output.write(value)
+            output.flush()
+            os.fsync(descriptor)
+        os.replace(temporary, target)
+        _fsync_directory(release_dir)
+    finally:
+        os.close(descriptor)
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _reseal_pointer_target(data_root: Path, release_id: str) -> Path:
+    releases_root = data_root / "releases"
+    release_dir = releases_root / release_id
+    current_release = data_root / "current-release"
+    if release_dir.is_symlink() or not release_dir.is_dir():
+        raise ResumeError("requested release is not a real release directory")
+    if current_release.is_symlink():
+        target = current_release.resolve(strict=True)
+    elif current_release.is_dir():
+        target = current_release.resolve(strict=True)
+    else:
+        raise ResumeError("active current-release pointer is missing")
+    if target != release_dir.resolve(strict=True) or target.parent != releases_root.resolve(strict=True):
+        raise ResumeError("requested release is not the active current-release target")
+    return release_dir.resolve(strict=True)
+
+
+def _recover_active_reseal(data_root: Path, release_id: str, release_dir: Path) -> bool:
+    temporary_root = data_root / "temp"
+    if temporary_root.is_symlink() or not temporary_root.is_dir():
+        raise ResumeError("active release temp directory is missing or unsafe")
+    directory = temporary_root / f".bootstrap-reseal-{release_id}"
+    if not directory.exists() and not directory.is_symlink():
+        return False
+    _owned_reseal_directory(directory, temporary_root.resolve(strict=True))
+    journal_path = directory / "journal.json"
+    if not journal_path.exists() and not journal_path.is_symlink():
+        metadata = json.loads(_read_reseal_release_file(release_dir, "release-metadata.json"))
+        state = read_state(release_dir, release_id)
+        if "incrementalBuild" in metadata or state.get("completedStage") != "commit":
+            raise ResumeError("active release changed during incomplete baseline preparation")
+        _remove_reseal_directory(directory, temporary_root.resolve(strict=True))
+        return False
+    if journal_path.is_symlink() or not journal_path.is_file():
+        raise ResumeError("active baseline recovery journal is unsafe")
+    journal_info = journal_path.lstat()
+    if (
+        not stat.S_ISREG(journal_info.st_mode)
+        or journal_info.st_uid != os.getuid()
+        or journal_info.st_nlink != 1
+        or journal_info.st_size > 64 * 1024
+    ):
+        raise ResumeError("active baseline recovery journal is unsafe")
+    journal = _read_object(journal_path)
+    if journal.get("schemaVersion") != _ACTIVE_RESEAL_SCHEMA or journal.get("releaseID") != release_id:
+        raise ResumeError("active baseline recovery journal does not match the release")
+
+    def read_payload(name: str, digest_key: str) -> bytes:
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ResumeError(f"active baseline recovery payload is missing: {name}")
+        info = path.lstat()
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ResumeError(f"active baseline recovery payload is unsafe: {name}")
+        value = path.read_bytes()
+        if _file_sha256_bytes(value) != journal.get(digest_key):
+            raise ResumeError(f"active baseline recovery payload checksum mismatch: {name}")
+        return value
+
+    phase = journal.get("phase")
+    if phase not in {"building", "ready", "committed"}:
+        raise ResumeError("active baseline recovery phase is invalid")
+    prepared = phase in {"ready", "committed"}
+    if phase == "committed":
+        if journal.get("sqliteIdentity") != _sqlite_identity(release_dir / "departures.sqlite"):
+            raise ResumeError("active SQLite identity changed during baseline reseal")
+        if (
+            _file_sha256_bytes(_read_reseal_release_file(release_dir, "release-metadata.json"))
+            != journal.get("preparedMetadataSHA256")
+            or _file_sha256_bytes(_read_reseal_release_file(release_dir, STATE_FILE_NAME))
+            != journal.get("preparedStateSHA256")
+        ):
+            raise ResumeError("committed active baseline no longer matches its recovery journal")
+    elif phase == "ready":
+        original_metadata = read_payload("original-release-metadata.json", "originalMetadataSHA256")
+        original_state = read_payload("original-release-state.json", "originalStateSHA256")
+        new_metadata = read_payload("prepared-release-metadata.json", "preparedMetadataSHA256")
+        new_state = read_payload("prepared-release-state.json", "preparedStateSHA256")
+        if journal.get("sqliteIdentity") != _sqlite_identity(release_dir / "departures.sqlite"):
+            raise ResumeError("active SQLite identity changed during baseline reseal")
+        current_metadata = _read_reseal_release_file(release_dir, "release-metadata.json")
+        current_state = _read_reseal_release_file(release_dir, STATE_FILE_NAME)
+        allowed_metadata = {_file_sha256_bytes(original_metadata), _file_sha256_bytes(new_metadata)}
+        allowed_state = {_file_sha256_bytes(original_state), _file_sha256_bytes(new_state)}
+        if _file_sha256_bytes(current_metadata) not in allowed_metadata:
+            raise ResumeError("active release metadata changed during baseline recovery")
+        if _file_sha256_bytes(current_state) not in allowed_state:
+            raise ResumeError("active release state changed during baseline recovery")
+        if current_metadata != new_metadata:
+            temporary = release_dir / f".bootstrap-reseal-{release_id}-release-metadata.json.tmp"
+            if temporary.exists() or temporary.is_symlink():
+                _remove_owned_reseal_file(temporary, release_dir)
+            _atomic_publish_reseal_file(release_dir, "release-metadata.json", new_metadata)
+        if current_state != new_state:
+            temporary = release_dir / f".bootstrap-reseal-{release_id}-{STATE_FILE_NAME}.tmp"
+            if temporary.exists() or temporary.is_symlink():
+                _remove_owned_reseal_file(temporary, release_dir)
+            _atomic_publish_reseal_file(release_dir, STATE_FILE_NAME, new_state)
+    else:
+        original_metadata = read_payload("original-release-metadata.json", "originalMetadataSHA256")
+        original_state = read_payload("original-release-state.json", "originalStateSHA256")
+        current_metadata = _read_reseal_release_file(release_dir, "release-metadata.json")
+        current_state = _read_reseal_release_file(release_dir, STATE_FILE_NAME)
+        if current_metadata != original_metadata or current_state != original_state:
+            raise ResumeError("active release changed during incomplete baseline preparation")
+
+    if phase == "ready":
+        journal["phase"] = "committed"
+        _atomic_journal_write(directory, journal)
+    for name in ("release-metadata.json", STATE_FILE_NAME):
+        temporary = release_dir / f".bootstrap-reseal-{release_id}-{name}.tmp"
+        if temporary.exists() or temporary.is_symlink():
+            _remove_owned_reseal_file(temporary, release_dir)
+    _remove_reseal_directory(directory, temporary_root.resolve(strict=True))
+    return prepared
+
+
+def _sqlite_identity(path: Path) -> dict[str, int]:
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ResumeError("active SQLite file identity is unsafe")
+    return {
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "size": info.st_size,
+        "mtimeNs": info.st_mtime_ns,
+        "ctimeNs": info.st_ctime_ns,
+    }
+
+
+def bootstrap_active_release(data_root: Path, release_id: str, repository: Path) -> str:
+    from scripts.disk_budget import MINIMUM_FREE_GIB, operation_context
+
+    _validate_release_id(release_id)
+    data_root = data_root.resolve(strict=True)
+    repository = repository.resolve(strict=True)
+    try:
+        with operation_context(data_root, minimum_gib=MINIMUM_FREE_GIB):
+            release_dir = _reseal_pointer_target(data_root, release_id)
+            if _recover_active_reseal(data_root, release_id, release_dir):
+                return "recovered-and-published"
+            temporary_root = data_root / "temp"
+            transaction_dir = temporary_root / f".bootstrap-reseal-{release_id}"
+            state = read_state(release_dir, release_id)
+            if state.get("completedStage") != "commit":
+                raise ResumeError("active baseline bootstrap requires a committed release")
+            original_state = _read_reseal_release_file(release_dir, STATE_FILE_NAME)
+            original_metadata = _read_reseal_release_file(release_dir, "release-metadata.json")
+            metadata = json.loads(original_metadata)
+            if not isinstance(metadata, dict):
+                raise ResumeError("active release metadata is not an object")
+            if "incrementalBuild" in metadata:
+                raise ResumeError("active release already contains an incremental baseline")
+            sqlite_identity = _sqlite_identity(release_dir / "departures.sqlite")
+            transaction_dir.mkdir(mode=0o700)
+            _write_private_file(transaction_dir / "original-release-metadata.json", original_metadata)
+            _write_private_file(transaction_dir / "original-release-state.json", original_state)
+            journal: dict[str, object] = {
+                "schemaVersion": _ACTIVE_RESEAL_SCHEMA,
+                "releaseID": release_id,
+                "phase": "building",
+                "sqliteIdentity": sqlite_identity,
+                "originalMetadataSHA256": _file_sha256_bytes(original_metadata),
+                "originalStateSHA256": _file_sha256_bytes(original_state),
+            }
+            _atomic_journal_write(transaction_dir, journal)
+            prepared_metadata: dict[str, bytes] = {}
+            try:
+                with OperationMonitor(
+                    "bootstrap-active-release",
+                    stage="baseline-bootstrap",
+                    release_id=release_id,
+                ):
+                    integrity = _bootstrap_transition(
+                        release_dir,
+                        repository,
+                        state,
+                        reuse_cached_semantics=False,
+                        publish_metadata=False,
+                        metadata_bytes_out=prepared_metadata,
+                    )
+                if _sqlite_identity(release_dir / "departures.sqlite") != sqlite_identity:
+                    raise ResumeError("active SQLite changed during baseline bootstrap")
+                new_metadata = prepared_metadata.get("release-metadata.json")
+                if not isinstance(new_metadata, bytes):
+                    raise ResumeError("active baseline metadata was not prepared")
+                next_state = json.loads(original_state)
+                next_state["candidateIntegrity"] = integrity
+                next_state["updatedAt"] = datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"
+                ).replace("+00:00", "Z")
+                new_state = (json.dumps(next_state, ensure_ascii=False, indent=2) + "\n").encode()
+                _write_private_file(transaction_dir / "prepared-release-metadata.json", new_metadata)
+                _write_private_file(transaction_dir / "prepared-release-state.json", new_state)
+                journal.update({
+                    "phase": "ready",
+                    "preparedMetadataSHA256": _file_sha256_bytes(new_metadata),
+                    "preparedStateSHA256": _file_sha256_bytes(new_state),
+                })
+                _atomic_journal_write(transaction_dir, journal)
+            except BaseException:
+                if transaction_dir.exists() and (transaction_dir / "journal.json").is_file():
+                    current_journal = _read_object(transaction_dir / "journal.json")
+                    if current_journal.get("phase") != "ready":
+                        _remove_reseal_directory(transaction_dir, temporary_root.resolve(strict=True))
+                raise
+            _recover_active_reseal(data_root, release_id, release_dir)
+            committed = read_state(release_dir, release_id)
+            if "incrementalBuild" not in json.loads(
+                _read_reseal_release_file(release_dir, "release-metadata.json")
+            ):
+                raise ResumeError("active baseline metadata was not published")
+            if committed.get("candidateIntegrity") != integrity:
+                raise ResumeError("active baseline state was not resealed")
+            return "published"
+    except ResumeError:
+        raise
+    except (OSError, ValueError, RuntimeError) as error:
+        raise ResumeError(f"active baseline bootstrap failed: {error}") from error
 
 
 def write_state(
@@ -1199,6 +1563,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="allow a sealed stale preflight only when the exact GTFS build inputs are unchanged and the candidate covers today",
     )
     inspect_parser.add_argument("--format", choices=("json", "tsv"), default="json")
+
+    bootstrap_active_parser = subparsers.add_parser("bootstrap-active")
+    bootstrap_active_parser.add_argument("--data-root", type=Path, required=True)
+    bootstrap_active_parser.add_argument("--release-id", required=True)
+    bootstrap_active_parser.add_argument("--repository", type=Path, required=True)
     return parser
 
 
@@ -1216,6 +1585,12 @@ def main() -> int:
                 build_fingerprint=args.build_fingerprint,
                 bootstrap_repository=args.bootstrap_repository,
             )
+            return 0
+
+        if args.command == "bootstrap-active":
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            result = bootstrap_active_release(args.data_root, args.release_id, args.repository)
+            print(json.dumps({"releaseID": args.release_id, "baseline": result}, separators=(",", ":")))
             return 0
 
         resume_override = os.environ.get("HALTEWECKER_RESUME_ALLOW_CURRENT_CALENDAR_WINDOW", "0")
