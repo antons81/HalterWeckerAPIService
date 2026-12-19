@@ -1388,6 +1388,69 @@ class ExternalBuildCacheTests(unittest.TestCase):
             self.assertEqual(lookup.status, "HIT_COMPATIBLE")
             self.assertEqual(lookup.key.builder_fingerprint, previous_builder)
 
+    def test_phase_six_raw_key_reuses_reviewed_semantic_cache_entry(self) -> None:
+        from external_build_cache import REVIEWED_BUILDER_MIGRATIONS
+
+        current_builder = "a202dfee18b4dd4c34cd30b19692a47c1a1cf4e01d175e6b07795bceab94b693"
+        previous_builder = "6bb06f15dee168ed9c730f29d3262b001e212c3dbd26d10e1c8c4959642876c9"
+        previous_code = "bba9dac9cfaee1a4c92574bfb22244a93688fd9fbb85658d247b971d587c5778"
+        self.assertEqual(
+            REVIEWED_BUILDER_MIGRATIONS[current_builder][previous_builder],
+            previous_code,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "cta.zip"
+            _write_feed(feed)
+            source = self._source(feed)
+            output, _logs = self._run(
+                root,
+                feed,
+                source,
+                output_name="semantic-source",
+            )
+            cache = ExternalBuildCache(
+                root / "gtfs-cache" / "external-build",
+                provider_id="cta-chicago",
+                city_id="chicago",
+                include_trip_index=bool(source.get("buildTripIndex", True)),
+            )
+
+            with mock.patch(
+                "external_build_cache.builder_fingerprint",
+                return_value=previous_builder,
+            ), mock.patch(
+                "external_build_cache.code_fingerprint",
+                return_value=previous_code,
+            ):
+                semantic_key = _semantic_cache_key(
+                    root,
+                    feed,
+                    source,
+                    provider_id="cta-chicago",
+                    city_id="chicago",
+                )
+                cache.persist(semantic_key, output, {})
+
+            with mock.patch(
+                "external_build_cache.builder_fingerprint",
+                return_value=current_builder,
+            ):
+                raw_key = _raw_cache_key(
+                    feed,
+                    source,
+                    provider_id="cta-chicago",
+                    city_id="chicago",
+                )
+            shutil.rmtree(cache._directory(raw_key), ignore_errors=True)
+
+            lookup = cache.probe(raw_key, allow_compatible=True)
+
+            self.assertEqual(lookup.status, "HIT_COMPATIBLE")
+            self.assertIn("same raw GTFS input", lookup.reason)
+            self.assertEqual(lookup.key.builder_fingerprint, previous_builder)
+
     def test_exact_probe_rejects_922847_fingerprint_and_hits_current_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

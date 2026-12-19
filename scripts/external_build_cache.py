@@ -1461,9 +1461,23 @@ class ExternalBuildCache:
                     or type(manifest.get("inputFingerprintSchemaVersion")) is not int
                 ):
                     continue
+                manifest_builder = manifest.get("builderFingerprint")
+                if manifest_builder != key.builder_fingerprint:
+                    reviewed_builders = {
+                        builder for _value, builder in key.compatibility_values
+                    }
+                    if not isinstance(manifest_builder, str) or manifest_builder not in reviewed_builders:
+                        continue
+                    reviewed_code = REVIEWED_BUILDER_MIGRATIONS.get(
+                        key.builder_fingerprint, {}
+                    ).get(manifest_builder)
+                    if manifest.get("codeFingerprint") != reviewed_code:
+                        continue
                 compatible_key = replace(
                     key,
                     value=candidate_directory.name,
+                    builder_fingerprint=str(manifest_builder),
+                    semantic_fingerprint=str(manifest_builder),
                     input_fingerprint=str(manifest["inputFingerprint"]),
                     input_fingerprint_mode="semantic",
                     input_fingerprint_schema_version=manifest["inputFingerprintSchemaVersion"],
