@@ -185,6 +185,8 @@ def collect_online(args, workspace: Path) -> dict:
     os.environ["HALTEWECKER_KYIV_STALE_CACHE_ROOT"] = str(cache)
     os.environ["HALTEWECKER_GTFS_EARLY_VALIDATION"] = "1"
     os.environ["HALTEWECKER_UPSTREAM_VERIFICATION"] = "1"
+    os.environ["HALTEWECKER_UPSTREAM_VALID_FROM"] = args.valid_from
+    os.environ["HALTEWECKER_UPSTREAM_VALID_THROUGH"] = args.valid_through
     isolate_provider_failures = os.environ.get("HALTEWECKER_INCREMENTAL_INPUT_ISOLATION") == "1"
     austrian_command = [
         sys.executable, "-B", str(REPO / "scripts/download_austrian_gtfs.py"),

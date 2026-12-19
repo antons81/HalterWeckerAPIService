@@ -38,6 +38,8 @@ class VerifiedUpstreamTests(unittest.TestCase):
 
         def fail_launcher(*_args, **_kwargs):
             self.assertEqual(os.environ["HALTEWECKER_EXTERNAL_BUILD_CACHE_PROVIDERS"], "cta-chicago")
+            self.assertEqual(os.environ["HALTEWECKER_UPSTREAM_VALID_FROM"], args.valid_from)
+            self.assertEqual(os.environ["HALTEWECKER_UPSTREAM_VALID_THROUGH"], args.valid_through)
             raise RuntimeError("launcher failed")
 
         with patch.dict(os.environ, environment), patch.object(builder.subprocess, "run"), patch.object(
