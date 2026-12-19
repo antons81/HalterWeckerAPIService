@@ -1157,8 +1157,84 @@ class AustrianRolloverTests(unittest.TestCase):
             self.assertEqual(component["feedVersion"]["versionId"], f"version-{year}")
             self.assertTrue(component["calendarValidity"])
         self.assertEqual(receipt["serviceCalendarEvidence"]["requiredWindow"]["validFrom"], "2026-12-12")
-        self.assertEqual(requested_years, [2025, 2026, 2027])
-        self.assertTrue(cache.state("fixture-2025")["validated"])
+        self.assertEqual(requested_years, [2027, 2026])
+        self.assertIsNone(cache.state("fixture-2025"))
+
+    def test_downloader_uses_only_listed_new_year_when_window_is_covered(self):
+        current = self.archive("current-2027", "20261213", "20271231", departure="25:30:00")
+        requested_years = []
+
+        def response(request, **_kwargs):
+            year = int(request.full_url.split("/")[-2])
+            requested_years.append(year)
+            if year != 2027:
+                raise AssertionError(f"unnecessary annual download: {year}")
+            result = io.BytesIO(current.read_bytes())
+            result.status = 200
+            result.headers = {}
+            return result
+
+        dataset = {"id": "55", "activeVersions": [{
+            "year": "2027", "dataSetVersion": {"id": "version-2027", "created": "2026-12-18T04:31:00Z",
+                "file": {"originalName": "mvo-2027.zip", "size": current.stat().st_size}},
+        }]}
+        source = {"id": "fixture-current", "datasetId": 55}
+        with mock.patch.object(urllib.request, "urlopen", side_effect=response):
+            receipt = download_calendar_valid_source(
+                source, dataset, "mock-token", self.root / "current-published",
+                {"MVO_API_BASE": "https://mvo.example.test/api"}, GTFSArtifactCache(self.root / "current-cache"),
+                date(2026, 12, 14), date(2027, 1, 3),
+            )
+        self.assertEqual(requested_years, [2027])
+        self.assertEqual([item["componentID"] for item in receipt["componentSources"]], ["2027"])
+
+    def test_downloader_fetches_previous_year_only_for_real_overnight_gap(self):
+        previous = self.archive("fallback-2025", "20250101", "20261212", departure="25:30:00")
+        old = self.archive("fallback-2026", "20261213", "20261214", departure="25:30:00")
+        new = self.archive("fallback-2027", "20261215", "20271231")
+        payload_by_year = {
+            2025: previous.read_bytes(), 2026: old.read_bytes(), 2027: new.read_bytes(),
+        }
+        requested_years = []
+
+        def response(request, **_kwargs):
+            year = int(request.full_url.split("/")[-2])
+            requested_years.append(year)
+            result = io.BytesIO(payload_by_year[year])
+            result.status = 200
+            result.headers = {}
+            return result
+
+        def version(year, path):
+            return {
+                "year": str(year),
+                "dataSetVersion": {
+                    "id": f"version-{year}",
+                    "created": f"2026-12-0{year - 2020}T00:00:00Z",
+                    "file": {"originalName": f"mvo-{year}.zip", "size": path.stat().st_size},
+                },
+            }
+
+        dataset = {
+            "id": "55",
+            "activeVersions": [version(2025, previous), version(2026, old), version(2027, new)],
+        }
+        source = {"id": "fixture-fallback", "datasetId": 55}
+        cache = GTFSArtifactCache(self.root / "fallback-cache")
+
+        with mock.patch.object(urllib.request, "urlopen", side_effect=response):
+            receipt = download_calendar_valid_source(
+                source, dataset, "mock-token", self.root / "fallback-published",
+                {"MVO_API_BASE": "https://mvo.example.test/api"}, cache,
+                date(2026, 12, 13), date(2026, 12, 16),
+            )
+
+        self.assertEqual(requested_years, [2027, 2026, 2025])
+        self.assertEqual(
+            [item["componentID"] for item in receipt["componentSources"]],
+            ["2025", "2026", "2027"],
+        )
+        self.assertEqual(receipt["serviceCalendarEvidence"]["requiredWindow"]["validFrom"], "2026-12-12")
 
     def test_expired_token_refreshes_before_preserving_a_cached_component(self):
         old = self.archive("cached-auth", "20261101", "20261212")
@@ -1272,10 +1348,9 @@ class AustrianRolloverTests(unittest.TestCase):
 
         self.assertEqual([item["componentID"] for item in receipt["componentSources"]], ["2026", "2027"])
         self.assertEqual(requests, [
-            (2025, "Bearer expired-token"),
-            (2026, "Bearer expired-token"),
             (2027, "Bearer expired-token"),
             (2027, "Bearer fresh-token"),
+            (2026, "Bearer fresh-token"),
         ])
         refresh.assert_called_once_with(environment)
         self.assertEqual(token_state["value"], "fresh-token")

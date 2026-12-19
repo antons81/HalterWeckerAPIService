@@ -368,12 +368,17 @@ def download_calendar_valid_source(
             except (KeyError, TypeError, ValueError):
                 continue
     # MVO's annual package can start in December of the preceding calendar year.
-    years = sorted(set(range(window_start.year - 1, window_through.year + 2)) | {
-        year for year in versions if window_start.year - 1 <= year <= window_through.year + 1
-    })
+    possible_years = set(range(window_start.year - 1, window_through.year + 2))
+    listed_years = possible_years & versions.keys()
+    # The official catalogue is authoritative; probe unlisted annual endpoints
+    # only if listed components cannot prove the requested window.
+    years = sorted(listed_years, reverse=True) + sorted(possible_years - listed_years, reverse=True)
     components: list[tuple[ArtifactResult, int, dict[str, object], str]] = []
     unavailable = None
-    for year in years:
+    selection: tuple[list[Path], int] | None = None
+    coverage_error: AustrianCalendarCoverageError | None = None
+
+    for year_index, year in enumerate(years):
         metadata = version_metadata(source, year, versions.get(year, {}))
         catalog_listed = year in versions
         archive_version = str(metadata.get("originalName") or "unlisted") if catalog_listed else "unlisted"
@@ -419,25 +424,39 @@ def download_calendar_valid_source(
         actual = (result.state or {}).get("sourceVersion") or metadata
         if int(actual.get("year", -1)) != year:
             continue
-        source_url = url
-        components.append((result, year, actual, source_url))
-    if not components:
-        if unavailable is not None:
+        components.append((result, year, actual, url))
+        components.sort(key=lambda item: item[1])
+
+        # Prefer the newest annual input first. Older years are only fetched
+        # when the verified components leave a calendar or overnight gap.
+        try:
+            selection = select_effective_austrian_components(
+                [item[0].path for item in components], window_start, window_through,
+            )
+        except AustrianCalendarCoverageError as error:
+            coverage_error = error
+            continue
+
+        for unused_year in years[year_index + 1:]:
+            print(
+                f"[AustrianRollover] source={source['id']} stage=component-selection "
+                f"year={unused_year} status=SKIPPED reason=selected-components-prove-window",
+                flush=True,
+            )
+        break
+
+    if selection is None:
+        if not components and unavailable is not None:
             raise unavailable
+        if coverage_error is not None:
+            raise UnusableGTFS(
+                f"No usable MVO annual component overlaps {window_start}..{window_through} "
+                f"for {source['id']}: {coverage_error}"
+            ) from coverage_error
         raise UnusableGTFS(f"No usable MVO annual component overlaps {window_start}..{window_through} for {source['id']}")
-    components.sort(key=lambda item: item[1])
+
     all_components = list(components)
-    # Include a preceding annual archive when a selected timetable has a trip
-    # whose service date falls before the first published departure date.
-    try:
-        selected_paths, maximum_offset = select_effective_austrian_components(
-            [item[0].path for item in components], window_start, window_through,
-        )
-    except AustrianCalendarCoverageError as error:
-        raise UnusableGTFS(
-            f"No usable MVO annual component overlaps {window_start}..{window_through} "
-            f"for {source['id']}: {error}"
-        ) from error
+    selected_paths, maximum_offset = selection
     selected_path_set = {path.resolve() for path in selected_paths}
     components = [
         item for item in components if item[0].path.resolve() in selected_path_set
