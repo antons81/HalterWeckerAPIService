@@ -85,6 +85,34 @@ class ProbeExternalCacheTests(unittest.TestCase):
             )
         self.assertEqual(probe_key, runtime_key)
 
+    def test_read_only_probe_can_use_compatible_runtime_cache_entries(self) -> None:
+        cache = external_build_cache.ExternalBuildCache(
+            Path("/tmp/probe-cache"),
+            provider_id="fixture",
+            city_id="fixture",
+        )
+        key = external_build_cache.CacheKey(
+            value="a" * 64,
+            raw_sha256="b" * 64,
+            provider_config_fingerprint="c" * 64,
+            city_config_fingerprint="d" * 64,
+            builder_fingerprint="e" * 64,
+        )
+        expected = external_build_cache.CacheLookup("HIT_COMPATIBLE", "fixture", key)
+        with mock.patch.object(
+            cache,
+            "_lookup",
+            return_value=expected,
+        ) as lookup:
+            result = cache.probe(key, allow_compatible=True)
+
+        self.assertIs(result, expected)
+        lookup.assert_called_once_with(
+            key,
+            allow_legacy=True,
+            remove_invalid=False,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

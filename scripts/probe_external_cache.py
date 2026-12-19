@@ -55,6 +55,11 @@ def _arguments() -> argparse.Namespace:
     )
     parser.add_argument("--provider", action="append", required=True)
     parser.add_argument(
+        "--exact-only",
+        action="store_true",
+        help="Ignore compatible legacy entries; default matches normal production lookup.",
+    )
+    parser.add_argument(
         "--raw-snapshot-manifest",
         type=Path,
         help="Use validated immutable raw inputs instead of mutable current.zip files.",
@@ -130,6 +135,7 @@ def probe_provider(
     service_dates: list[str],
     incremental_providers: str,
     raw_snapshot: dict[str, dict[str, object]] | None = None,
+    exact_only: bool = False,
 ) -> dict[str, object]:
     provider_id = str(source["id"])
     cities = load_external_cities(source, repository_root)
@@ -185,7 +191,7 @@ def probe_provider(
         city_ids=city_ids,
         include_trip_index=bool(source.get("buildTripIndex", True)),
     )
-    build_lookup = build_cache.probe(key)
+    build_lookup = build_cache.probe(key, allow_compatible=not exact_only)
     report["buildStatus"] = build_lookup.status
     report["buildReason"] = build_lookup.reason
 
@@ -267,6 +273,7 @@ def main() -> int:
                 service_dates=dates,
                 incremental_providers=incremental_providers,
                 raw_snapshot=raw_snapshot,
+                exact_only=arguments.exact_only,
             )
         )
     print(json.dumps(reports, ensure_ascii=False, sort_keys=True, indent=2))

@@ -927,7 +927,9 @@ def _run_with_stable_baseline(args) -> dict:
                     "databaseWindow": required_window,
                     "scopedSources": source_updates,
                     "freshnessSHA256": freshness_sha,
-                    "legacyCommittedRelease": bool(baseline_state.get("adopted")),
+                    # A published full release without release.json is a valid
+                    # starting point after the ordinary release checks pass.
+                    "legacyCommittedRelease": not (active_release / "release.json").is_file(),
                 },
             }
             operation_id = ("scoped-" if scoped_providers else "calendar-") + uuid.uuid4().hex

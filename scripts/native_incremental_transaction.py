@@ -15,7 +15,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -850,19 +850,53 @@ def _reseal_scoped_sources(incremental, updates, freshness, window):
 
 
 def _assert_legacy_release_contract(release: Path) -> None:
-    """Accept only the original committed full-release layout."""
+    """Accept a committed full release using its ordinary published metadata."""
     from scripts.release_state import read_state
 
     manifest = release / "release.json"
     if manifest.exists() or manifest.is_symlink():
         raise NativeTransactionError("legacy release unexpectedly has a release manifest")
-    metadata = json.loads((release / "release-metadata.json").read_text(encoding="utf-8"))
-    incremental = metadata.get("incrementalBuild")
-    if (metadata.get("releaseID") != release.name or not isinstance(incremental, dict)
-            or "semanticFingerprintSchemaVersion" in incremental
-            or incremental.get("ownershipVerified") is not True
-            or read_state(release, release.name).get("completedStage") != "commit"):
-        raise NativeTransactionError("legacy committed release evidence is incomplete")
+    metadata_path = release / "release-metadata.json"
+    if metadata_path.is_symlink() or not metadata_path.is_file():
+        raise NativeTransactionError("legacy committed release metadata is unavailable")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    provenance = metadata.get("sourceArtifacts")
+    if (metadata.get("releaseID") != release.name or not isinstance(provenance, dict)
+            or not any(
+                isinstance(item, dict)
+                and isinstance(item.get("sha256"), str)
+                and len(item["sha256"]) == 64
+                and all(character in "0123456789abcdef" for character in item["sha256"].lower())
+                for item in provenance.values()
+            )):
+        raise NativeTransactionError("legacy committed release provenance is incomplete")
+
+    state = read_state(release, release.name)
+    integrity = state.get("candidateIntegrity")
+    files = integrity.get("files") if isinstance(integrity, dict) else None
+    if (state.get("completedStage") != "commit" or not isinstance(files, dict)
+            or not isinstance(files.get("departures.sqlite"), dict)
+            or not isinstance(files.get("stop-data"), dict)):
+        raise NativeTransactionError("legacy committed release checkpoint is incomplete")
+
+    database = release / "departures.sqlite"
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+            metadata_rows = dict(connection.execute("SELECT key, value FROM metadata"))
+            ownership = connection.execute(
+                "SELECT value FROM ownership_metadata WHERE key='schemaVersion'"
+            ).fetchone()
+            from scripts.static_departures_ownership import (
+                OWNERSHIP_SCHEMA_VERSION,
+                has_ownership_schema,
+            )
+
+            ownership_schema = has_ownership_schema(connection)
+    except sqlite3.Error as error:
+        raise NativeTransactionError("legacy committed release SQLite is unavailable") from error
+    if (metadata_rows.get("releaseID") != release.name or not ownership_schema
+            or ownership != (OWNERSHIP_SCHEMA_VERSION,)):
+        raise NativeTransactionError("legacy committed release SQLite contract is incomplete")
 
 
 def _reseal_active_release(

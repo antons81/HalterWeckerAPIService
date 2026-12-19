@@ -4,7 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -82,7 +82,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         stop_data = release / "stop-data"
         stop_data.mkdir(exist_ok=True)
         database = release / "departures.sqlite"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection:
             connection.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
             connection.executemany("INSERT INTO metadata VALUES(?, ?)", (
                 ("releaseID", release_id), ("stopDataReleaseID", release_id),
@@ -98,6 +98,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             connection.execute("CREATE INDEX stop_times_by_stop_departure ON stop_times(stop_id, departure_time)")
             connection.execute("CREATE INDEX raw_stops_by_canonical ON raw_stops(canonical_stop_id)")
             ensure_provider_entity_lookup_index(connection)
+            connection.commit()
         provenance = {"germany": {"sha256": "a" * 64}}
         manifest = {
             "releaseID": release_id, "version": version,
@@ -429,7 +430,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             orchestrator, "build_incremental_candidate", side_effect=AssertionError("release assembly ran"),
         ):
             report = self.run_with_plan(plan)
-            self.baseline_state["adopted"] = True
+            (self.active / "release.json").unlink()
             legacy_report = self.run_with_plan(plan)
             legacy_job = native_writer.call_args.args[2]
 

@@ -109,6 +109,15 @@ REVIEWED_BUILDER_MIGRATIONS = {
         "7b6379416ac453ad0cf3ed67b4acf9c6ab57fd072793add1478011b3a7c4d494":
             "a039b7d29e483b3c0d5fe313274ed83d2681a5382519865e6f0f8ddc65df9760",
     },
+    # Phase 6 removed semantic scans from the cache-key path and tightened raw
+    # cache handling. The external output-builder symbols and call sites remain
+    # identical to the December 16 cache producer; retain those entries only
+    # when their raw input, configuration, old code fingerprint, and artifacts
+    # all validate.
+    "a202dfee18b4dd4c34cd30b19692a47c1a1cf4e01d175e6b07795bceab94b693": {
+        "6bb06f15dee168ed9c730f29d3262b001e212c3dbd26d10e1c8c4959642876c9":
+            "bba9dac9cfaee1a4c92574bfb22244a93688fd9fbb85658d247b971d587c5778",
+    },
 }
 BUILDER_INPUTS = (
     "scripts/external_gtfs.py",
@@ -1364,9 +1373,13 @@ class ExternalBuildCache:
     def lookup(self, key: CacheKey) -> CacheLookup:
         return self._lookup(key, allow_legacy=True, remove_invalid=True)
 
-    def probe(self, key: CacheKey) -> CacheLookup:
-        """Validate a matching cache entry without building or mutating cache state."""
-        return self._lookup(key, allow_legacy=False, remove_invalid=False)
+    def probe(self, key: CacheKey, *, allow_compatible: bool = False) -> CacheLookup:
+        """Validate cache availability without building, cleanup, or cache writes."""
+        return self._lookup(
+            key,
+            allow_legacy=allow_compatible,
+            remove_invalid=False,
+        )
 
     def _lookup(
         self,

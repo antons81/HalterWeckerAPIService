@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import native_incremental_transaction as native
 from scripts import release_state
+from scripts.static_departures_ownership import ensure_ownership_schema
 
 
 class NativeIncrementalTransactionTests(unittest.TestCase):
@@ -41,6 +42,7 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
                 "CREATE TABLE rows(id TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
             connection.execute("INSERT INTO rows VALUES('one', 'old')")
+            ensure_ownership_schema(connection)
             connection.commit()
         self.active_artifact = self.active / "stop-data" / "katowice.json"
         self.active_artifact.write_text('{"version":"old"}\n', encoding="utf-8")
@@ -139,7 +141,7 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             "releaseID": "active",
             "version": "test-v1",
             "cities": [{"id": "test", "url": "stops/test.json"}],
-            "sourceArtifacts": {},
+            "sourceArtifacts": {"fixture": {"sha256": "a" * 64, "size": 1}},
             "inputProvenance": {},
             "skippedSources": {},
         }
@@ -155,7 +157,7 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         metadata = {
             "releaseID": "active",
             "stopManifestVersion": "test-v1",
-            "sourceArtifacts": {},
+            "sourceArtifacts": {"fixture": {"sha256": "a" * 64, "size": 1}},
             "inputProvenance": {},
             "skippedSources": {},
             "incrementalBuild": {
@@ -195,7 +197,7 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
     def test_legacy_committed_release_reseals_and_rolls_back_without_new_manifest(self):
         metadata_path = self.active / "release-metadata.json"
         metadata = json.loads(metadata_path.read_text())
-        metadata["incrementalBuild"]["ownershipVerified"] = True
+        metadata.pop("incrementalBuild")
         metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
         (self.active / "release.json").unlink()
         state = release_state.read_state(self.active, "active")
@@ -251,9 +253,13 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent"):
             TransactionFileSeal.capture(path)
 
-    def test_legacy_release_rejects_missing_ownership_evidence(self):
+    def test_legacy_release_rejects_missing_published_source_provenance(self):
         (self.active / "release.json").unlink()
-        with self.assertRaisesRegex(native.NativeTransactionError, "legacy committed release evidence"):
+        metadata_path = self.active / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata["sourceArtifacts"] = {}
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        with self.assertRaisesRegex(native.NativeTransactionError, "legacy committed release provenance"):
             self.apply_active(reseal_evidence={"legacyCommittedRelease": True})
 
     def test_active_update_mutates_only_current_release_and_rolls_back(self):

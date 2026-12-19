@@ -1341,6 +1341,53 @@ class ExternalBuildCacheTests(unittest.TestCase):
             _write_cache_manifest(manifest_path, json.dumps(manifest))
             self.assertEqual(cache.probe(key).status, "HIT_COMPATIBLE")
 
+    def test_phase_six_cache_key_change_reuses_december_sixteen_outputs(self) -> None:
+        from external_build_cache import REVIEWED_BUILDER_MIGRATIONS
+
+        current_builder = "a202dfee18b4dd4c34cd30b19692a47c1a1cf4e01d175e6b07795bceab94b693"
+        previous_builder = "6bb06f15dee168ed9c730f29d3262b001e212c3dbd26d10e1c8c4959642876c9"
+        previous_code = "bba9dac9cfaee1a4c92574bfb22244a93688fd9fbb85658d247b971d587c5778"
+        self.assertEqual(
+            REVIEWED_BUILDER_MIGRATIONS[current_builder][previous_builder],
+            previous_code,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed = root / "cta.zip"
+            _write_feed(feed)
+            source = self._source(feed)
+            with mock.patch(
+                "external_build_cache.builder_fingerprint",
+                return_value=previous_builder,
+            ), mock.patch(
+                "external_build_cache.code_fingerprint",
+                return_value=previous_code,
+            ):
+                self._build_once(root, feed)
+
+            with mock.patch(
+                "external_build_cache.builder_fingerprint",
+                return_value=current_builder,
+            ):
+                key = _raw_cache_key(
+                    feed,
+                    source,
+                    provider_id="cta-chicago",
+                    city_id="chicago",
+                )
+
+            cache = ExternalBuildCache(
+                root / "gtfs-cache" / "external-build",
+                provider_id="cta-chicago",
+                city_id="chicago",
+                include_trip_index=bool(source.get("buildTripIndex", True)),
+            )
+            lookup = cache.probe(key)
+
+            self.assertEqual(lookup.status, "HIT_COMPATIBLE")
+            self.assertEqual(lookup.key.builder_fingerprint, previous_builder)
+
     def test_exact_probe_rejects_922847_fingerprint_and_hits_current_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
