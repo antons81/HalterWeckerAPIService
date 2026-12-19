@@ -136,6 +136,27 @@ replace_link() { ln -sfn "$2" "$1"; }
 
 
 class StopDataPipelineTests(unittest.TestCase):
+    def test_incremental_orchestrator_uses_package_entrypoint(self):
+        source = PIPELINE.read_text(encoding="utf-8")
+        self.assertIn("python3 -B -m scripts.incremental_pipeline_orchestrator", source)
+        self.assertNotIn(
+            'python3 -B "$REPO/scripts/incremental_pipeline_orchestrator.py"',
+            source,
+        )
+
+        environment = os.environ.copy()
+        environment.pop("PYTHONPATH", None)
+        completed = subprocess.run(
+            [sys.executable, "-B", "-m", "scripts.incremental_pipeline_orchestrator", "--help"],
+            cwd=REPOSITORY_ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("--release-id", completed.stdout)
+
     def test_incremental_preflight_fallback_stops_without_starting_full_build(self):
         source = PIPELINE.read_text(encoding="utf-8")
         start = source.index("    FULL_FALLBACK)", source.index('case "$early_status" in'))

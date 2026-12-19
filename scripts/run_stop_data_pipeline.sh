@@ -1845,7 +1845,7 @@ if [[ "$RUN_MODE" == "normal" && "$NO_ACTIVATE" != "1" &&
     exit 1
   fi
   early_args=(
-    python3 -B "$REPO/scripts/incremental_pipeline_orchestrator.py"
+    python3 -B -m scripts.incremental_pipeline_orchestrator
     --repository "$REPO"
     --data-root "$DATA_ROOT"
     --release-id "$RELEASE_ID"
