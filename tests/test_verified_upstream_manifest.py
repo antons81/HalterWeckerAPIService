@@ -364,6 +364,51 @@ class VerifiedUpstreamTests(unittest.TestCase):
                 self.assertEqual(failures[0].kwargs["details"]["coverageStatus"], status)
                 self.assertNotIn("hidden", repr(failures))
 
+    def test_incremental_manifest_preserves_a_failed_required_provider_and_continues(self):
+        configs = {
+            "germany": {"kind": "germany"},
+            "cta-chicago": {
+                "kind": "external",
+                "sqlEnabled": True,
+                "source": {"classification": "required"},
+            },
+        }
+        good = self.receipt("required-germany")
+        verified = self.verify(good)
+        previous = SimpleNamespace(
+            database_schema=sha("schema"),
+            sources={},
+            skipped_sources={},
+            ownership_verified=False,
+        )
+        args = SimpleNamespace(
+            baseline=self.root,
+            offline_inputs=None,
+            valid_from="2026-12-03",
+            valid_through="2026-12-04",
+        )
+        records = {"germany": good}
+        with patch.object(builder, "configured_inputs", return_value=configs), \
+                patch.object(builder, "load_baseline", return_value=(
+                    "baseline", {"germany", "cta-chicago"}, previous,
+                )), \
+                patch.object(builder, "source_dependencies", return_value=self.dependencies), \
+                patch.object(builder, "verify_source", return_value=verified), \
+                patch.object(builder, "emit_event"):
+            payload = builder.build_manifest(
+                args,
+                self.root,
+                records=records,
+                preserve_required_source_failures=True,
+            )
+
+        candidate = Manifest.parse(payload, baseline=False)
+        self.assertEqual(candidate.skipped_sources["cta-chicago"]["classification"], "preserved")
+        plan = build_plan(candidate, None, {"germany", "cta-chicago"}, set())
+        self.assertEqual(plan["operation"], Operation.SCOPED_UPDATE)
+        self.assertEqual(plan["blockers"], [])
+        self.assertEqual(plan["sources"]["germany"]["effectiveWork"], Operation.SCOPED_UPDATE)
+
     def test_calendar_metadata_precheck_only_rejects_proven_required_gaps(self):
         configs = {
             key: {"kind": "external", "source": {"classification": classification}}

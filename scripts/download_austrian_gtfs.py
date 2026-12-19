@@ -648,8 +648,27 @@ def preserve_cached_sources(
     sources: list[dict[str, object]], cache: GTFSArtifactCache, target_dir: Path,
     failure: BaseException,
     window_start: date | None = None, window_through: date | None = None,
+    *, isolate_unavailable: bool = False,
 ) -> list[dict[str, object]]:
     """Validate every required cached feed before publishing any fallback links."""
+    unavailable = []
+
+    def unavailable_entry(source: dict[str, object], error: BaseException) -> dict[str, object]:
+        source_id = str(source["id"])
+        entry = {
+            "source": source_id,
+            "datasetId": source.get("datasetId"),
+            "status": "skipped-unavailable",
+            "classification": "preserved",
+            "reason": f"incremental-provider-failure:{type(error).__name__}",
+        }
+        print(
+            f"[GTFSCache] source=austria:{source_id} stage=refresh "
+            f"status=SKIPPED reason={type(error).__name__}",
+            flush=True,
+        )
+        return entry
+
     if window_start is not None or window_through is not None:
         if window_start is None or window_through is None or window_through < window_start:
             raise ValueError("Austrian cache fallback requires a valid requested calendar window")
@@ -684,7 +703,11 @@ def preserve_cached_sources(
                 except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile) as error:
                     errors.append(f"{source_id}: {error}")
             if not component_entries:
-                errors.append(f"{source_id}: no valid annual cache covers the requested window")
+                error = ValueError("no valid annual cache covers the requested window")
+                if isolate_unavailable:
+                    unavailable.append(unavailable_entry(source, error))
+                else:
+                    errors.append(f"{source_id}: {error}")
                 continue
             component_entries.sort(key=lambda item: int(item[1]))
             available_component_entries = list(component_entries)
@@ -709,10 +732,13 @@ def preserve_cached_sources(
                 calendar = calendar_window_evidence(paths, window_start, window_through)
                 service_calendar = calendar_window_evidence(paths, service_start, window_through)
             except ValueError as error:
-                errors.append(f"{source_id}: {error}")
+                if isolate_unavailable:
+                    unavailable.append(unavailable_entry(source, error))
+                else:
+                    errors.append(f"{source_id}: {error}")
                 continue
             prepared_rollover.append((source, component_entries, calendar, service_calendar, max_offset))
-        if errors:
+        if errors and not isolate_unavailable:
             raise RuntimeError(reason + "; required Austrian cache is unusable: " + "; ".join(errors)) from failure
         published_sources = []
         for source, component_entries, calendar, service_calendar, max_offset in prepared_rollover:
@@ -739,7 +765,7 @@ def preserve_cached_sources(
             print(f"[GTFSCache] source=austria:{entry['source']} stage=refresh status=WARN "
                   f"artifact=preserved-stale reason={reason} "
                   f"serviceThrough={entry.get('serviceThrough', '')}", flush=True)
-        return published_sources
+        return [*published_sources, *unavailable]
     prepared = []
     errors = []
     reason = "MVO refresh unavailable: " + (
@@ -773,8 +799,11 @@ def preserve_cached_sources(
             original_name = str(version.get("originalName") or f"{source_id}-{year}.zip")
             prepared.append((source, result, year, original_name, horizon))
         except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile) as error:
-            errors.append(f"{source_id}: {error}")
-    if errors:
+            if isolate_unavailable:
+                unavailable.append(unavailable_entry(source, error))
+            else:
+                errors.append(f"{source_id}: {error}")
+    if errors and not isolate_unavailable:
         raise RuntimeError(reason + "; required Austrian cache is unusable: " + "; ".join(errors)) from failure
     results = []
     for source, result, year, original_name, horizon in prepared:
@@ -783,13 +812,14 @@ def preserve_cached_sources(
               f"artifact=preserved-stale reason={reason} serviceThrough={entry['serviceThrough']} "
               f"downloadedAt={entry['downloadedAt']}", flush=True)
         results.append(entry)
-    return results
+    return [*results, *unavailable]
 
 
 def refresh_sources(
     sources: list[dict[str, object]], env: dict[str, str], target_dir: Path, cache: GTFSArtifactCache,
     window_start: date | None = None, window_through: date | None = None,
 ) -> list[dict[str, object]]:
+    isolate_unavailable = os.environ.get("HALTEWECKER_INCREMENTAL_INPUT_ISOLATION") == "1"
     try:
         catalog_payload = request_json(
             f"{env['MVO_API_BASE'].rstrip('/')}/data-sets?tagFilterModeInclusive=true",
@@ -802,7 +832,10 @@ def refresh_sources(
     except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
         if not mvo_source_unavailable(error):
             raise
-        return preserve_cached_sources(sources, cache, target_dir, error, window_start, window_through)
+        return preserve_cached_sources(
+            sources, cache, target_dir, error, window_start, window_through,
+            isolate_unavailable=isolate_unavailable,
+        )
     results = []
     datasets = [item for item in catalog if isinstance(item, dict)]
     for source in sources:
@@ -827,15 +860,36 @@ def refresh_sources(
                         source, datasets, token_state["value"], target_dir, env, cache,
                         window_start, window_through, token_state,
                     )
-            except (urllib.error.URLError, TimeoutError, ConnectionError, UnusableGTFS,
-                    AustrianCalendarCoverageError) as error:
+            except Exception as error:
                 unauthorized = isinstance(error, urllib.error.HTTPError) and error.code == 401
+                provider_input_error = isolate_unavailable and isinstance(
+                    error, (RuntimeError, ValueError, KeyError, zipfile.BadZipFile),
+                )
                 if not (unauthorized or isinstance(error, (UnusableGTFS, AustrianCalendarCoverageError))
-                        or mvo_source_unavailable(error)):
+                        or mvo_source_unavailable(error) or provider_input_error):
                     raise
-                result = preserve_cached_sources(
-                    [source], cache, target_dir, error, window_start, window_through,
-                )[0]
+                try:
+                    result = preserve_cached_sources(
+                        [source], cache, target_dir, error, window_start, window_through,
+                        isolate_unavailable=isolate_unavailable,
+                    )[0]
+                except (
+                    OSError, RuntimeError, ValueError, TypeError, KeyError, zipfile.BadZipFile,
+                ) as cache_error:
+                    if not isolate_unavailable:
+                        raise
+                    result = {
+                        "source": str(source["id"]),
+                        "datasetId": source.get("datasetId"),
+                        "status": "skipped-unavailable",
+                        "classification": "preserved",
+                        "reason": f"incremental-provider-failure:{type(cache_error).__name__}",
+                    }
+                    print(
+                        f"[GTFSCache] source=austria:{source['id']} stage=refresh "
+                        f"status=SKIPPED reason={type(cache_error).__name__}",
+                        flush=True,
+                    )
         results.append(result)
         status = "WARN" if result["status"] == "preserved-stale" else result["status"]
         print(f"[GTFSCache] source=austria:{source['id']} stage=artifact status={status} "

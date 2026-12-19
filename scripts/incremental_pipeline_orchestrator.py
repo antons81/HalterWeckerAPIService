@@ -115,6 +115,7 @@ def workspace_environment(directory: Path):
         "HALTEWECKER_KYIV_STALE_CACHE_ROOT",
         "HALTEWECKER_GTFS_EARLY_VALIDATION",
         "HALTEWECKER_UPSTREAM_VERIFICATION",
+        "HALTEWECKER_INCREMENTAL_INPUT_ISOLATION",
     )
     original_environment = {
         key: (key in os.environ, os.environ.get(key))
@@ -130,6 +131,7 @@ def workspace_environment(directory: Path):
     os.environ["HALTEWECKER_KYIV_STALE_CACHE_ROOT"] = str(directory / "cache")
     os.environ["HALTEWECKER_GTFS_EARLY_VALIDATION"] = "1"
     os.environ["HALTEWECKER_UPSTREAM_VERIFICATION"] = "1"
+    os.environ["HALTEWECKER_INCREMENTAL_INPUT_ISOLATION"] = "1"
     tempfile.tempdir = workspace_path
     try:
         yield
@@ -140,48 +142,6 @@ def workspace_environment(directory: Path):
             else:
                 os.environ.pop(key, None)
         tempfile.tempdir = original_tempdir
-
-
-def adopt_committed_release(release, metadata, baseline):
-    """Use a committed full release without rewriting its historical evidence."""
-    from scripts.artifact_reuse_evidence import verify_output_seals
-    from scripts.incremental_unified_sqlite import assert_sealed
-    from scripts.release_state import read_state
-
-    state = read_state(release, release.name)
-    files = state["candidateIntegrity"]["files"]
-    if state["completedStage"] != "commit" or not baseline.ownership_verified:
-        raise ValueError("uncommitted release or unverified ownership")
-    for name in ("departures.sqlite", "stop-data"):
-        if not files.get(name) or files[name] != baseline.artifact_digests.get(name):
-            raise ValueError(f"checkpoint disagrees with bootstrap: {name}")
-    assert_sealed(release / "departures.sqlite")
-    from scripts.pipeline_observability import OperationMonitor
-    with OperationMonitor("verify-legacy-baseline", stage="incremental-preflight",
-                          release_id=release.name, interval_seconds=45):
-        verify_output_seals(release, metadata)
-    stop = read_object(release / "stop-data" / "manifest.json")
-    if stop.get("releaseID") != release.name:
-        raise ValueError("legacy stop-data release mismatch")
-    return files["stop-data"]["sha256"]
-
-
-def recover_identical_inputs(baseline, candidate):
-    """Recover only evidence for identical bytes under identical dependencies."""
-    from scripts.incremental_build_planner import _semantic_evidence_errors
-
-    sources = dict(baseline.sources)
-    for key, old in baseline.sources.items():
-        new = candidate.sources.get(key)
-        if (old.semantic_fingerprints is not None or new is None
-                or old.dependencies != new.dependencies or old.source_role != new.source_role
-                or old.artifact_dependencies != new.artifact_dependencies
-                or new.archive.status != "verified" or not new.content_matches(old)
-                or old.archive.sha256 != new.archive.sha256 or old.components or new.components
-                or new.semantic_fingerprints is None or _semantic_evidence_errors(new)):
-            continue
-        sources[key] = replace(old, semantic_fingerprints=new.semantic_fingerprints)
-    return replace(baseline, sources=sources)
 
 
 def _published_provider_inputs(release: Path, metadata: dict) -> tuple[dict[str, str], dict[str, dict]]:
@@ -762,7 +722,12 @@ def _run_with_stable_baseline(args) -> dict:
         try:
             with workspace_environment(work_root):
                 records = collect_online(manifest_args, work_root)
-                payload = build_manifest(manifest_args, work_root, records=records)
+                payload = build_manifest(
+                    manifest_args,
+                    work_root,
+                    records=records,
+                    preserve_required_source_failures=True,
+                )
         except Exception as error:
             raise RuntimeError(f"verified-upstream-inputs-failed:{type(error).__name__}") from None
 

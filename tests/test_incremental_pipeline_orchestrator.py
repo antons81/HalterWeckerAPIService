@@ -257,26 +257,6 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(state["releaseID"], release_id)
         self.assertEqual(state["stopData"], (release / "stop-data").resolve())
 
-    def test_adoption_is_read_only_and_requires_matching_seals(self):
-        stop = self.active / "stop-data" / "manifest.json"
-        stop.parent.mkdir(exist_ok=True)
-        stop.write_text(json.dumps({"releaseID": self.active.name}))
-        files = {key: {"sha256": "a" * 64, "size": 42}
-                 for key in ("departures.sqlite", "stop-data")}
-        baseline = SimpleNamespace(ownership_verified=True, artifact_digests=files)
-        state = {"completedStage": "commit", "candidateIntegrity": {"files": dict(files)}}
-        with mock.patch("scripts.release_state.read_state", return_value=state), \
-                mock.patch("scripts.incremental_unified_sqlite.assert_sealed"), \
-                mock.patch("scripts.artifact_reuse_evidence.verify_output_seals") as verify:
-            before = stop.read_bytes()
-            for _ in range(2):
-                self.assertEqual(orchestrator.adopt_committed_release(self.active, {}, baseline), "a" * 64)
-            self.assertEqual(verify.call_count, 2)
-            self.assertEqual(stop.read_bytes(), before)
-            state["candidateIntegrity"]["files"]["stop-data"] = {}
-            with self.assertRaisesRegex(ValueError, "checkpoint disagrees"):
-                orchestrator.adopt_committed_release(self.active, {}, baseline)
-
     def test_temporary_processing_paths_are_scoped_and_restored(self):
         original_environment = os.environ.copy()
         original_tempdir = tempfile.tempdir

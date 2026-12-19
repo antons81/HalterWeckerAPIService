@@ -737,7 +737,17 @@ def main() -> None:
         type=Path,
         help="Use immutable pinned raw inputs for the listed external providers.",
     )
+    parser.add_argument(
+        "--isolate-provider-failures",
+        action="store_true",
+        help="Preserve the active provider data when an incremental input cannot be verified.",
+    )
     args = parser.parse_args()
+    if args.isolate_provider_failures and (
+        not validation_enabled()
+        or os.environ.get("HALTEWECKER_INCREMENTAL_INPUT_ISOLATION") != "1"
+    ):
+        raise ValueError("provider failure isolation is restricted to incremental preflight")
 
     cache = GTFSArtifactCache(args.cache_root)
     result: dict[str, object] = {"sources": {}, "external": {}, "nlFailure": None}
@@ -751,26 +761,60 @@ def main() -> None:
     for source_id, url, timezone_name in primary_sources:
         allow_stale = True
         validator = make_validator(source_id, timezone_name=timezone_name) if validation_enabled() else None
-        artifact = resolve_one(cache, source_id, url, allow_stale=allow_stale, validator=validator)
-        artifact, refresh_status = ensure_source_calendar_for_candidate(
-            cache, artifact, source_id=source_id, url=url,
-            timezone_name=timezone_name,
-            allow_stale=allow_stale,
-        )
-        result["sources"][source_id] = _with_source_refresh_status(
-            artifact_payload(artifact), refresh_status
-        )
+        try:
+            artifact = resolve_one(cache, source_id, url, allow_stale=allow_stale, validator=validator)
+            artifact, refresh_status = ensure_source_calendar_for_candidate(
+                cache, artifact, source_id=source_id, url=url,
+                timezone_name=timezone_name,
+                allow_stale=allow_stale,
+            )
+            result["sources"][source_id] = _with_source_refresh_status(
+                artifact_payload(artifact), refresh_status
+            )
+        except (
+            ValueError, OSError, URLError, HTTPException, TimeoutError,
+            ConnectionError, zipfile.BadZipFile,
+        ) as error:
+            if not args.isolate_provider_failures:
+                raise
+            result["sources"][source_id] = {
+                "status": SKIPPED_UNAVAILABLE,
+                "classification": "preserved",
+                "reason": f"incremental-provider-failure:{type(error).__name__}",
+            }
+            print(
+                f"[GTFSCache] source={source_id} stage=resolve "
+                f"status=PRESERVED_STALE reason={type(error).__name__}",
+                flush=True,
+            )
 
     if args.nl_gtfs_url.strip():
-        artifact = resolve_one(cache, "netherlands", args.nl_gtfs_url, allow_stale=True,
-                               validator=make_validator("netherlands", timezone_name="Europe/Amsterdam") if validation_enabled() else None)
-        artifact, refresh_status = ensure_source_calendar_for_candidate(
-            cache, artifact, source_id="netherlands", url=args.nl_gtfs_url,
-            timezone_name="Europe/Amsterdam", allow_stale=True,
-        )
-        result["sources"]["netherlands"] = _with_source_refresh_status(
-            artifact_payload(artifact), refresh_status
-        )
+        try:
+            artifact = resolve_one(cache, "netherlands", args.nl_gtfs_url, allow_stale=True,
+                                   validator=make_validator("netherlands", timezone_name="Europe/Amsterdam") if validation_enabled() else None)
+            artifact, refresh_status = ensure_source_calendar_for_candidate(
+                cache, artifact, source_id="netherlands", url=args.nl_gtfs_url,
+                timezone_name="Europe/Amsterdam", allow_stale=True,
+            )
+            result["sources"]["netherlands"] = _with_source_refresh_status(
+                artifact_payload(artifact), refresh_status
+            )
+        except (
+            ValueError, OSError, URLError, HTTPException, TimeoutError,
+            ConnectionError, zipfile.BadZipFile,
+        ) as error:
+            if not args.isolate_provider_failures:
+                raise
+            result["sources"]["netherlands"] = {
+                "status": SKIPPED_UNAVAILABLE,
+                "classification": "preserved",
+                "reason": f"incremental-provider-failure:{type(error).__name__}",
+            }
+            print(
+                f"[GTFSCache] source=netherlands stage=resolve "
+                f"status=PRESERVED_STALE reason={type(error).__name__}",
+                flush=True,
+            )
 
     external_urls = parse_external_gtfs_url_args(args.external_gtfs_url)
     raw_snapshot = (
@@ -1167,14 +1211,27 @@ def main() -> None:
     for source in load_external_gtfs_sources(Path(args.external_sources)):
         try:
             prepare_external_source(source)
-        except (UnusableGTFS, GTFSArchiveError, zipfile.BadZipFile, URLError,
-                HTTPException, TimeoutError, ConnectionError, FileNotFoundError, UnicodeDecodeError) as error:
-            if not validation_enabled() or source_classification(source) != "optional":
+        except (
+            ValueError, OSError, URLError, HTTPException, TimeoutError,
+            ConnectionError, zipfile.BadZipFile, UnicodeDecodeError,
+        ) as error:
+            classification = source_classification(source)
+            if not validation_enabled() or (
+                classification != "optional" and not args.isolate_provider_failures
+            ):
                 raise
             source_id = str(source["id"])
-            reason = str(error) if isinstance(error, (UnusableGTFS, GTFSArchiveError)) else safe_error_reason(error)
+            preserved_required = classification == "required" and args.isolate_provider_failures
+            reason = (
+                f"incremental-provider-failure:{type(error).__name__}"
+                if preserved_required
+                else str(error) if isinstance(error, (UnusableGTFS, GTFSArchiveError))
+                else safe_error_reason(error)
+            )
             result["external"][source_id] = {
-                "status": SKIPPED_UNAVAILABLE, "classification": "optional", "reason": reason[:400],
+                "status": SKIPPED_UNAVAILABLE,
+                "classification": "preserved" if preserved_required else "optional",
+                "reason": reason[:400],
             }
             if args.release_root:
                 # The persistent failure report reads this record before candidate cleanup.

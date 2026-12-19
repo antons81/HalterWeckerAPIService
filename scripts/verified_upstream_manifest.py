@@ -16,9 +16,11 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from http.client import HTTPException
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import URLError
 
 from scripts.artifact_provenance import artifact_provenance, canonical_content_provenance
 from scripts.bootstrap_incremental_baseline import (
@@ -183,13 +185,15 @@ def collect_online(args, workspace: Path) -> dict:
     os.environ["HALTEWECKER_KYIV_STALE_CACHE_ROOT"] = str(cache)
     os.environ["HALTEWECKER_GTFS_EARLY_VALIDATION"] = "1"
     os.environ["HALTEWECKER_UPSTREAM_VERIFICATION"] = "1"
-    subprocess.run([
+    isolate_provider_failures = os.environ.get("HALTEWECKER_INCREMENTAL_INPUT_ISOLATION") == "1"
+    austrian_command = [
         sys.executable, "-B", str(REPO / "scripts/download_austrian_gtfs.py"),
         "--env-file", str(args.mvo_env), "--registry", str(REPO / "config/austrian-sources.json"),
         "--output", str(workspace / "austria"), "--cache-root", str(cache),
         "--window-start", args.valid_from, "--window-through", args.valid_through,
         "--output-json", str(inputs / "austrian-artifacts.json"),
-    ], check=True)
+    ]
+    subprocess.run(austrian_command, check=True)
     prepare = [
         "--gtfs-url", os.environ["GTFS_URL"], "--swiss-gtfs-url", os.environ["SWISS_GTFS_URL"],
         "--nl-gtfs-url", os.environ["NL_GTFS_URL"], "--cache-root", str(cache),
@@ -198,6 +202,8 @@ def collect_online(args, workspace: Path) -> dict:
     ]
     if os.environ.get("SWEDEN_GTFS_URL"):
         prepare.extend(("--external-gtfs-url", f"sweden={os.environ['SWEDEN_GTFS_URL']}"))
+    if isolate_provider_failures:
+        prepare.append("--isolate-provider-failures")
     launcher = str(REPO / "scripts/prepare_gtfs_artifacts.py")
     previous_argv = sys.argv
     try:
@@ -206,11 +212,24 @@ def collect_online(args, workspace: Path) -> dict:
     finally:
         sys.argv = previous_argv
     artifact_registry = load_artifact_source_registry(REPO)
-    custom = {
-        key: resolve_source(GTFSArtifactCache(cache), key, artifact_source_url(config))
-        for key, config in artifact_registry.items()
-        if config["artifactAdapter"] in {"rnv-network-overlay", "vbb-network-index"}
-    }
+    custom = {}
+    for key, config in artifact_registry.items():
+        if config["artifactAdapter"] not in {"rnv-network-overlay", "vbb-network-index"}:
+            continue
+        try:
+            custom[key] = resolve_source(GTFSArtifactCache(cache), key, artifact_source_url(config))
+        except (
+            ValueError, KeyError, OSError, zipfile.BadZipFile, URLError,
+            HTTPException, TimeoutError, ConnectionError,
+        ) as error:
+            if not isolate_provider_failures:
+                raise
+            custom[key] = {
+                "sourceID": key,
+                "status": "skipped-unavailable",
+                "classification": "preserved",
+                "reason": f"incremental-provider-failure:{type(error).__name__}",
+            }
     (inputs / "custom-gtfs-artifacts.json").write_text(json.dumps({"sources": custom}), encoding="utf-8")
     source_configs = configured_inputs(REPO)
     systems_id = adapter_source_ids(REPO, {"kyiv-systems"})["kyiv-systems"]
@@ -802,8 +821,14 @@ def required_calendar_metadata_gaps(records: dict, configs: dict, root: Path, wi
     return gaps
 
 
-def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dict:
-    release_id, _, previous = load_baseline(args.baseline)
+def build_manifest(
+    args,
+    workspace: Path,
+    *,
+    records: dict | None = None,
+    preserve_required_source_failures: bool = False,
+) -> dict:
+    release_id, published_inventory, previous = load_baseline(args.baseline)
     if previous is None:
         from scripts.incremental_unified_sqlite import open_readonly, schema
 
@@ -835,6 +860,17 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
             raise ValueError(f"online collectors failed ({type(error).__name__}); see source status logs") from None
     extra = records.keys() - configs.keys()
     missing = configs.keys() - records.keys()
+    if preserve_required_source_failures:
+        previously_skipped = set(previous_skipped)
+        for key in sorted(missing):
+            if key not in published_inventory | previously_skipped:
+                continue
+            records[key] = {
+                "status": "skipped-unavailable",
+                "classification": "preserved",
+                "reason": "incremental-provider-collector-did-not-return-input",
+            }
+        missing = configs.keys() - records.keys()
     if extra or missing:
         raise ValueError(f"upstream inventory mismatch: unexpected={sorted(extra)} missing={sorted(missing)}")
     calendar_gaps = required_calendar_metadata_gaps(records, configs, root, window)
@@ -846,33 +882,62 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
     sql_generators = fingerprints(SQL_GENERATORS, REPO / "scripts")
     importers = fingerprints(IMPORTER, REPO / "scripts")
     sources, skipped = {}, {}
+    preservable_sources = published_inventory | set(previous_skipped)
+
+    def preserve_required_failure(key: str, reason: str, *, calendar_evidence=None) -> bool:
+        if not preserve_required_source_failures or key not in preservable_sources:
+            return False
+        skipped[key] = {
+            "sourceID": key,
+            "sourceRole": source_role(key, configs[key])[0],
+            **merge_group_fields(key, configs),
+            "status": "skipped-unavailable",
+            "classification": "preserved",
+            "validation": "unavailable",
+            "reason": reason[:400],
+            **({"calendarEvidence": calendar_evidence} if calendar_evidence is not None else {}),
+        }
+        emit_event(
+            "PROGRESS",
+            operation="preserve-published-provider",
+            stage="incremental-preflight",
+            provider_id=key,
+            details={"status": "PRESERVED_STALE", "reason": reason[:160]},
+        )
+        return True
+
     for index, (key, entry) in enumerate(sorted(records.items())):
         emit_event("PROGRESS", operation="verify-upstream-source", stage="incremental-preflight",
                    provider_id=key, details={"processedSources": index, "totalSources": len(records)})
         optional = configs[key].get("source", {}).get("classification") == "optional"
         if entry.get("status") == "skipped-unavailable":
-            if not optional:
+            if not optional and not preserve_required_failure(
+                key,
+                str(entry.get("reason") or "incremental-provider-unavailable"),
+                calendar_evidence=entry.get("calendarEvidence"),
+            ):
                 raise ValueError(f"{key}: only configured optional inputs may be unavailable")
-            skipped[key] = {
-                "sourceID": key, "sourceRole": source_role(key, configs[key])[0],
-                **merge_group_fields(key, configs),
-                "status": "skipped-unavailable", "classification": "optional",
-                "validation": "unavailable", "reason": outage_reason(entry),
-                "semanticFingerprints": {
-                    "schemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
-                    "status": "unverified",
-                    "unsupportedDependencies": [{
-                        "name": "source", "reason": "no verified input was available",
-                    }],
-                },
-                "semanticChange": {
-                    "classification": "UNVERIFIED",
-                    "changedGroups": [],
-                    "reason": "source unavailable; no current input can be compared",
-                },
-            }
+            if optional:
+                skipped[key] = {
+                    "sourceID": key, "sourceRole": source_role(key, configs[key])[0],
+                    **merge_group_fields(key, configs),
+                    "status": "skipped-unavailable", "classification": "optional",
+                    "validation": "unavailable", "reason": outage_reason(entry),
+                    "semanticFingerprints": {
+                        "schemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,
+                        "status": "unverified",
+                        "unsupportedDependencies": [{
+                            "name": "source", "reason": "no verified input was available",
+                        }],
+                    },
+                    "semanticChange": {
+                        "classification": "UNVERIFIED",
+                        "changedGroups": [],
+                        "reason": "source unavailable; no current input can be compared",
+                    },
+                }
             adapter = adapter_for_source(key, configs[key])
-            if adapter is not None:
+            if adapter is not None and key in skipped:
                 skipped[key]["artifactAdapter"] = adapter.adapter_id
                 skipped[key]["artifactDependencies"] = source_dependency_fingerprint(
                     adapter.adapter_id, REPO, configs[key],
@@ -886,6 +951,14 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
                 verified = verify_source(key, entry, configs, root, window, previous_sources.get(key), dependencies)
         except CalendarCoverageUnproven as error:
             if not optional:
+                reason = f"preserved-stale-calendar-{error.coverage_status}"
+                if preserve_required_failure(key, reason, calendar_evidence={
+                    "schemaVersion": 1,
+                    "coverageStatus": error.coverage_status,
+                    "calendarMetadata": error.calendar_metadata,
+                    "timezone": configs[key].get("timezone"),
+                }):
+                    continue
                 emit_event("FAIL", operation="verify-required-calendar-coverage", stage="incremental-preflight",
                            provider_id=key, details={"reason": "calendar-coverage-unproven",
                                                      "coverageStatus": error.coverage_status if error.coverage_status in
@@ -919,11 +992,21 @@ def build_manifest(args, workspace: Path, *, records: dict | None = None) -> dic
             continue
         except (ValueError, KeyError, OSError, zipfile.BadZipFile) as error:
             reason = str(error) if isinstance(error, ValueError) else type(error).__name__
+            if not optional and preserve_required_failure(
+                key, f"incremental-provider-validation-failed:{type(error).__name__}"
+            ):
+                continue
             raise ValueError(f"{key}: verification failed ({reason})") from None
         calendar_evidence = verified.get("calendarEvidence")
         if verified.get("requiredWindow") is not None and verified.get("coverage") is None:
             status = (calendar_evidence or {}).get("coverageStatus", "unknown")
             if not optional:
+                if preserve_required_failure(
+                    key,
+                    f"preserved-stale-calendar-{status}",
+                    calendar_evidence=calendar_evidence,
+                ):
+                    continue
                 safe_status = status if status in {"partial", "expired", "future", "unknown"} else "unknown"
                 emit_event("FAIL", operation="verify-required-calendar-coverage", stage="incremental-preflight",
                            provider_id=key, details={"reason": "calendar-coverage-unproven",
