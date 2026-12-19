@@ -1092,7 +1092,9 @@ def close_artifact_group_operations(candidate: Manifest, baseline: Manifest | No
                 decisions[member]["artifactGroupMembers"] = list(members)
     return sorted(set(blockers))
 
-def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[str], removals: set[str]) -> dict:
+def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[str], removals: set[str],
+               *, preserved_artifact_groups: frozenset[str] = frozenset(),
+               preserved_artifact_sources: frozenset[str] = frozenset()) -> dict:
     previous_skipped = set(baseline.skipped_sources) if baseline else set()
     absent = (inventory | previous_skipped) - candidate.sources.keys() - candidate.skipped_sources.keys()
     if removals - absent:
@@ -1141,11 +1143,14 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             output_verified = bool(
                 previous and (previous.published_output_evidence or {}).get("artifactEvidenceVerified")
             )
-            operation = "PRESERVED_STALE" if output_verified else "SKIPPED_UNAVAILABLE"
+            preservation_verified = key in preserved_artifact_sources and previous is not None and key in inventory
+            operation = "PRESERVED_STALE" if output_verified or preservation_verified else "SKIPPED_UNAVAILABLE"
             artifact_decisions[key] = {
                 "sourceID": key, "artifactAdapter": artifact_adapter,
                 "operation": operation,
                 "reason": evidence.get("reason", "optional-source-unavailable"),
+                "publishedInputPresent": key in inventory,
+                "publishedOutputVerified": preservation_verified,
                 "blockers": [],
             }
             # An unavailable provider preserves its prior published artifacts
@@ -1179,10 +1184,34 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
         )
         if key in previous_skipped:
             decision["reason"] = "previously-unavailable-source-recovered"
+        if source.artifact_group in preserved_artifact_groups:
+            if (previous is None or key not in inventory or source.merge_group or previous.merge_group
+                    or not source.artifact_adapter or previous.artifact_adapter != source.artifact_adapter
+                    or previous.artifact_group != source.artifact_group):
+                raise ValueError(f"{key}: published artifact group preservation lacks an independent baseline")
+            decision.update({
+                "operation": Operation.PRESERVED_STALE,
+                "sqliteOperation": Operation.PRESERVED_STALE,
+                "permittedOperation": Operation.REUSE,
+                "work": Operation.REUSE,
+                "reason": "verified-published-artifact-group-retained",
+                "blockers": [],
+                "fullRebuildReasons": [],
+            })
         if source.artifact_adapter:
             artifact_decision = artifact_source_decision(
                 source, previous, decision.get("semanticEvidence", {}),
             )
+            if source.artifact_group in preserved_artifact_groups:
+                artifact_decision = {
+                    "operation": "PRESERVED_STALE",
+                    "reason": "verified-published-artifact-group-retained",
+                    "publishedOutputVerified": True,
+                    "blockers": [],
+                }
+            if (key in preserved_artifact_sources and previous is not None and key in inventory
+                    and artifact_decision.get("operation") == "PRESERVED_STALE" and decision["work"] == Operation.REUSE):
+                artifact_decision["publishedOutputVerified"] = True
             artifact_decision.update({"sourceID": key, "artifactAdapter": source.artifact_adapter})
             artifact_decisions[key] = artifact_decision
             artifact_blockers.extend(
@@ -1269,6 +1298,8 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             ),
             "artifactSources": artifact_decisions,
             "artifactBlockers": sorted(set(artifact_blockers)),
+            "preservedArtifactGroups": sorted(preserved_artifact_groups),
+            "preservedArtifactSources": sorted(preserved_artifact_sources),
             "geometryOperation": "NOT_EVALUATED", "candidateReadiness": candidate_readiness,
             "sources": decisions, "skippedSources": skipped,
             "calendarWindow": {

@@ -48,6 +48,54 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertNotIn("hidden", detail)
         self.assertNotIn("secret-value", detail)
 
+    def test_plan_only_persists_blockers_and_skip_reasons_before_workspace_cleanup(self):
+        plan = self.plan(Operation.SCOPED_UPDATE)
+        plan["artifactBlockers"] = ["group:artifact-group-member-capability-unproven:provider"]
+        plan["skippedSources"] = {
+            "previous": {"operation": "SKIPPED_UNAVAILABLE", "reason": "optional-calendar-partial"},
+            "absent": {"operation": "SKIPPED_UNAVAILABLE", "reason": "HTTP 401"},
+        }
+        args = self.args()
+        args.plan_only = True
+        args.diagnostics_directory = self.data_root / "pipeline-diagnostics" / "incremental-plans"
+        with mock.patch.object(self, "args", return_value=args):
+            report = self.run_with_plan(plan, extra_patches=(
+                mock.patch.object(orchestrator, "inspect_sqlite_plan", side_effect=AssertionError("writer planning ran")),
+                mock.patch.object(orchestrator, "execute_native_candidate", side_effect=AssertionError("writer ran")),
+            ))
+        self.assertEqual(report["status"], "PLAN_ONLY")
+        saved = json.loads((args.diagnostics_directory / f"{args.release_id}.plan.json").read_text())
+        self.assertEqual(saved["artifactBlockers"], plan["artifactBlockers"])
+        self.assertEqual(saved["skippedSources"]["previous"]["reason"], "optional-calendar-partial")
+        self.assertEqual(saved["skippedSources"]["absent"]["reason"], "HTTP 401")
+        self.assertEqual(saved["providerOperationCounts"]["SKIPPED_UNAVAILABLE"], 2)
+        self.assertEqual(list(self.workspace_parent.iterdir()), [])
+        orchestrator.persist_final_outcome(args, report)
+        saved = json.loads((args.diagnostics_directory / f"{args.release_id}.plan.json").read_text())
+        self.assertEqual(saved["outcome"]["status"], "PLAN_ONLY")
+        self.assertEqual(saved["artifactBlockers"], plan["artifactBlockers"])
+
+    def test_deferred_group_inputs_are_not_published_as_new_freshness(self):
+        payload = {"sources": {"kyiv": {"sha256": "a" * 64}, "independent": {"sha256": "b" * 64}}}
+        artifacts = {"external": {"kyiv": {"sha256": "a" * 64}, "independent": {"sha256": "b" * 64}}}
+        report = orchestrator.source_freshness_payload(payload, artifacts, deferred_sources=frozenset({"kyiv"}))
+        self.assertNotIn("kyiv", report["verifiedSources"])
+        self.assertNotIn("kyiv", report["external"])
+        self.assertEqual(report["skippedSources"]["kyiv"]["classification"], "preserved")
+        self.assertIn("independent", report["verifiedSources"])
+
+    def test_skipped_provider_keeps_previous_sealed_receipt_and_freshness(self):
+        old = {"sha256": "a" * 64, "path": "/old/archive.zip"}
+        new = {"sha256": "b" * 64, "path": "/new/archive.zip"}
+        skipped = {"provider": {"status": "skipped-unavailable", "classification": "preserved", "reason": "partial"}}
+        report = orchestrator.source_freshness_payload(
+            {"skippedSources": skipped}, {"external": {"provider": new}},
+            published_artifact_manifest={"external": {"provider": old}, "verifiedSources": {"provider": old}},
+        )
+        self.assertEqual(report["external"]["provider"], {"sha256": old["sha256"]})
+        self.assertEqual(report["verifiedSources"]["provider"], {"sha256": old["sha256"]})
+        self.assertEqual(report["skippedSources"], skipped)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="haltewecker-phase510-test-")
         self.addCleanup(self.temporary.cleanup)
@@ -140,6 +188,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             "sourceArtifacts": provenance, "inputProvenance": provenance,
             "skippedSources": {},
         }), encoding="utf-8")
+        (release / "gtfs-artifacts.json").write_text(json.dumps({"sources": provenance}), encoding="utf-8")
         (release / "release.json").write_text(json.dumps({
             "releaseID": release_id,
             "stopData": {"releaseID": release_id, "snapshotFingerprint": fingerprint},
@@ -259,6 +308,30 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(list(self.workspace_parent.iterdir()), [])
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
 
+    def test_legacy_baseline_recovers_manifest_digest_from_committed_checkpoint(self):
+        from scripts.artifact_reuse_evidence import file_record
+
+        (self.active / "release.json").unlink()
+        freshness = self.active / "gtfs-artifacts.json"
+        freshness.write_text("{}", encoding="utf-8")
+        sealed = {name: file_record(self.active / name) for name in (
+            "release-metadata.json", "gtfs-artifacts.json",
+        )}
+        checkpoint = {"completedStage": "commit", "candidateIntegrity": {"files": sealed}}
+        with mock.patch("scripts.release_state.read_state", return_value=checkpoint):
+            resolved, state, status = orchestrator.baseline_compatibility(
+                self.data_root, self.pointer, self.repository,
+            )
+            self.assertEqual(status, "compatible")
+            self.assertEqual(resolved, self.active)
+            self.assertEqual(state["artifactDigests"], {"gtfs-artifacts.json": sealed["gtfs-artifacts.json"]})
+            freshness.write_text('{"changed":true}', encoding="utf-8")
+            resolved, _, status = orchestrator.baseline_compatibility(
+                self.data_root, self.pointer, self.repository,
+            )
+            self.assertIsNone(resolved)
+            self.assertEqual(status, "legacy-release-checkpoint-mismatch:gtfs-artifacts.json")
+
     def test_baseline_compatibility_accepts_a_published_incremental_release(self):
         release_id = "incremental-20261214"
         release = self.releases / "incremental" / release_id
@@ -274,7 +347,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         with mock.patch.object(
             orchestrator, "load_baseline",
             return_value=(release_id, {"inventory": True}, SimpleNamespace(
-                sources={"germany": {}}, skipped_sources={}, database_schema="d" * 64,
+                sources={"germany": {}}, skipped_sources={}, database_schema="d" * 64, artifact_digests={},
             )),
         ), mock.patch.object(orchestrator, "configured_inputs", return_value={"germany": {}}):
             resolved, state, status = orchestrator.baseline_compatibility(

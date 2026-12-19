@@ -1,6 +1,9 @@
 """Validate artifact-only planning independently from SQLite operations."""
 
 import json
+import sqlite3
+import tempfile
+from contextlib import closing
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +14,7 @@ from scripts.artifact_only_operations import (
     configured_artifact_sources,
     json_artifact_semantic_fingerprints,
     load_artifact_source_registry,
+    output_paths_for_source,
     rnv_dependency_evidence,
     validate_rnv_dependency_evidence,
 )
@@ -53,6 +57,34 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         ))
         self.assertEqual(matrix["kyiv"]["scopedImplementation"], "unsupported")
         self.assertNotEqual(matrix["kyiv"]["role"], "not-applicable")
+
+    def test_kyiv_sqlite_board_requires_ownership_and_radar_contract(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            release = Path(temporary)
+            (release / "stop-data").mkdir()
+            radar = release / "stop-data/transit-radar-cities.json"
+            radar.write_text(json.dumps({"cities": [{
+                "cityID": "kyiv-ua", "appCityID": "kyiv", "providers": [
+                    {"providerID": "kyiv", "boardURL": "https://example.test/board"},
+                ],
+            }]}))
+            with closing(sqlite3.connect(release / "departures.sqlite")) as connection:
+                connection.execute("CREATE TABLE metadata(key TEXT, value TEXT)")
+                connection.execute("INSERT INTO metadata VALUES('releaseID', ?)", (release.name,))
+                connection.execute("CREATE TABLE provider_entities(provider_id TEXT, entity_type TEXT)")
+                connection.execute("INSERT INTO provider_entities VALUES('kyiv', 'trips')")
+                connection.commit()
+            for source_id, adapter in (("kyiv", "kyiv-external-package"),
+                                       ("kyiv:supplemental-stop-catalog", "kyiv-supplemental-stop-catalog")):
+                paths = output_paths_for_source(source_id, adapter, self.repository, release, {})
+                self.assertIn("stop-data/radar/kyiv.json", paths)
+                self.assertNotIn("stop-data/departures/kyiv.json", paths)
+                self.assertNotIn("stop-data/transit/kyiv", paths)
+            with closing(sqlite3.connect(release / "departures.sqlite")) as connection:
+                connection.execute("DELETE FROM provider_entities")
+                connection.commit()
+            paths = output_paths_for_source("kyiv", "kyiv-external-package", self.repository, release, {})
+            self.assertIn("stop-data/departures/kyiv.json", paths)
 
     def _source(self, *, status="verified", semantic_changes=None, raw="input",
                 adapter="netherlands-stop-packages", dependencies=None, baseline=False):
@@ -238,6 +270,35 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         self.assertTrue(plan["artifactOnly"])
         self.assertEqual(plan["candidateReadiness"], "READY_FOR_ARTIFACT_ONLY_ASSEMBLY")
         self.assertTrue(plan["artifactPublicationSupported"])
+
+    def test_verified_group_preservation_keeps_independent_scoped_work(self):
+        members = {"kyiv": "kyiv-external-package",
+                   "kyiv:supplemental-stop-catalog": "kyiv-supplemental-stop-catalog"}
+        old, current = {}, {}
+        for key, adapter in members.items():
+            previous = self._source(adapter=adapter, baseline=True, raw=key + "-old")
+            incoming = self._source(adapter=adapter, raw=key + "-new")
+            for row in (previous, incoming):
+                row["artifactGroup"] = "kyiv-surface-package"
+                row["expectsSqlTripOwnership"] = key == "kyiv"
+            previous["publishedOutputEvidence"] = {"artifactEvidenceVerified": False}
+            previous["artifactOperations"] = []
+            old[key], current[key] = previous, incoming
+        old["independent"] = source("old", baseline=True, operations=["REUSE", "SCOPED_UPDATE"])
+        current["independent"] = source("new")
+        baseline = Manifest.parse(evidence(old), baseline=True)
+        candidate = Manifest.parse(evidence(current), baseline=False)
+        blocked = build_plan(candidate, baseline, set(old), set())
+        self.assertEqual(len(blocked["artifactBlockers"]), 2)
+        preserved = build_plan(candidate, baseline, set(old), set(),
+                               preserved_artifact_groups=frozenset({"kyiv-surface-package"}))
+        self.assertFalse(preserved["artifactBlockers"])
+        self.assertEqual(preserved["operation"], Operation.SCOPED_UPDATE)
+        self.assertEqual(preserved["sources"]["independent"]["effectiveWork"], Operation.SCOPED_UPDATE)
+        for key in members:
+            self.assertEqual(preserved["sources"][key]["effectiveWork"], Operation.REUSE)
+            self.assertEqual(preserved["artifactSources"][key]["operation"], "PRESERVED_STALE")
+            self.assertTrue(preserved["artifactSources"][key]["publishedOutputVerified"])
 
     def test_changed_kyiv_surface_requires_full_rebuild_but_unchanged_kyiv_does_not_block_other_artifacts(self):
         def artifact_source(source_id, adapter_id, *, baseline):

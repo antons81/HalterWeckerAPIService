@@ -1859,6 +1859,7 @@ if [[ "$RUN_MODE" == "normal" && "$NO_ACTIVATE" != "1" &&
     --normalized-cache-root "${HALTEWECKER_NORMALIZED_PROVIDER_CACHE_ROOT:-$DATA_ROOT/provider-artifacts/normalized}"
     --static-artifact-root "${HALTEWECKER_STATIC_PROVIDER_ARTIFACT_ROOT:-$DATA_ROOT/provider-artifacts/static}"
     --minimum-free-gib 25
+    --diagnostics-directory "$DIAGNOSTICS_ROOT/incremental-plans"
     --result "$EARLY_INCREMENTAL_RESULT_FILE"
   )
   if [[ -n "${HALTEWECKER_EXTERNAL_GEOMETRY_CONTRACT:-}" ]]; then

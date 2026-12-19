@@ -466,10 +466,19 @@ def verified_baseline(release: Path, baseline: Manifest, candidate: Manifest, re
                     try:
                         stops = stop_ids(root, "kyiv")
                         routes = json.loads((root / "routes/kyiv.json").read_text(encoding="utf-8"))
-                        departures = read_object(root / "departures/kyiv.json")
+                        from scripts.artifact_only_operations import (
+                            kyiv_output_configuration, kyiv_uses_sqlite_departures,
+                        )
+                        sqlite_departures = kyiv_uses_sqlite_departures(
+                            release, kyiv_output_configuration(repository),
+                        )
+                        if not sqlite_departures:
+                            departures = read_object(root / "departures/kyiv.json")
+                            if not departures.get("stops"):
+                                continue
                     except (OSError, ValueError, KeyError, TypeError):
                         continue
-                    if not stops or not isinstance(routes, list) or not departures.get("stops"):
+                    if not stops or not isinstance(routes, list):
                         continue
                 elif adapter != "rnv-network-overlay" and not stop_ids(root, "kyiv"):
                     continue

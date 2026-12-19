@@ -164,6 +164,21 @@ class ReleaseStateTests(unittest.TestCase):
             with self.assertRaisesRegex(ResumeError, "integrity evidence mismatch: stop-data"):
                 rs.verify_candidate_stop_data(self.candidate)
 
+    def test_canonical_checkpoint_hash_validates_stop_data_and_detects_mutation(self):
+        from unittest.mock import patch
+        import release_state as rs
+        root = self.candidate / "stop-data"
+        (root / "stops-extra").write_bytes(b"old")
+        sha, size = rs.stop_data_artifact_provenance(root)
+        self.assertNotEqual(sha, rs.stop_data_artifact_provenance(root, legacy_path_order=True)[0])
+        state = {"completedStage": "commit", "candidateIntegrity": {"files": {
+            "stop-data": {"sha256": sha, "size": size}}}}
+        with patch.object(rs, "read_state", return_value=state):
+            rs.verify_candidate_stop_data(self.candidate)
+            (root / "stops-extra").write_bytes(b"new")
+            with self.assertRaisesRegex(ResumeError, "integrity evidence mismatch: stop-data"):
+                rs.verify_candidate_stop_data(self.candidate)
+
     def test_bootstrap_refuses_preexisting_metadata_tampering(self):
         self._write_state("candidate-validation")
         path = self.candidate / "release-metadata.json"

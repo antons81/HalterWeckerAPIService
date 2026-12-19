@@ -1314,7 +1314,10 @@ def sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def inspect_plan(data_root: Path, inputs: Path) -> dict:
+def inspect_plan(data_root: Path, inputs: Path, *, preserved_artifact_groups: frozenset[str] = frozenset(),
+                 preserved_artifact_sources: frozenset[str] = frozenset(),
+                 recovered_baseline: Manifest | None = None,
+                 expected_metadata_record: dict | None = None) -> dict:
     root = data_root.resolve(strict=True)
     pointer = root / "current-release"
     release = pointer.resolve(strict=True)
@@ -1326,6 +1329,16 @@ def inspect_plan(data_root: Path, inputs: Path) -> dict:
     release_id, inventory, baseline = load_baseline(release)
     payload = read_object(inputs)
     candidate = Manifest.parse(payload, baseline=False)
+    if recovered_baseline is not None:
+        if (expected_metadata_record != manifest_record or payload.get("baselineReleaseID") != release_id
+                or set(recovered_baseline.sources) != inventory):
+            raise BuildBlocked("verified baseline no longer matches the active metadata or inventory")
+        if baseline is not None and any(
+            baseline.sources[key].archive.sha256 != source.archive.sha256
+            for key, source in recovered_baseline.sources.items()
+        ):
+            raise BuildBlocked("verified baseline source checksum changed")
+        baseline = recovered_baseline
     if baseline is None and payload.get("baselineReleaseID") == release_id:
         from scripts.incremental_pipeline_orchestrator import (
             _baseline_from_published_checksums,
@@ -1342,7 +1355,9 @@ def inspect_plan(data_root: Path, inputs: Path) -> dict:
     removals = {identifier(item, "removed source ID") for item in removal_list}
     if len(removal_list) != len(removals):
         raise BuildBlocked("duplicate removed source")
-    plan = build_plan(candidate, baseline, inventory, removals)
+    plan = build_plan(candidate, baseline, inventory, removals,
+                      preserved_artifact_groups=preserved_artifact_groups,
+                      preserved_artifact_sources=preserved_artifact_sources)
     if plan["blockers"] or plan["operation"] == Operation.FULL_REBUILD:
         raise BuildBlocked("full rebuild required or input evidence incomplete: " +
                            ", ".join(plan["blockers"] + plan["fullRebuildReasons"]))

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -194,14 +196,16 @@ def output_contract_for_adapter(adapter_id: str, repository: Path) -> tuple[str,
                 *shared, "stop-data/stops/<configured Swiss city>.json")
     if adapter_id == "kyiv-systems":
         return ("stop-data/transit/kyiv-systems.json",)
-    if adapter_id == "kyiv-supplemental-stop-catalog":
-        return (*shared, "stop-data/stops/kyiv.json", "stop-data/routes/kyiv.json",
-                "stop-data/departures/kyiv.json", "stop-data/transit/kyiv/**",
-                "stop-data/transit/city-lines/kyiv.json")
-    if adapter_id == "kyiv-external-package":
-        return (*shared, "stop-data/stops/kyiv.json", "stop-data/routes/kyiv.json",
-                "stop-data/departures/kyiv.json", "stop-data/transit/kyiv/**",
-                "stop-data/transit/city-lines/kyiv.json")
+    if adapter_id in {"kyiv-supplemental-stop-catalog", "kyiv-external-package"}:
+        configuration = kyiv_output_configuration(repository)
+        paths = [*shared, "stop-data/stops/kyiv.json", "stop-data/routes/kyiv.json",
+                 "stop-data/transit/city-lines/kyiv.json",
+                 "stop-data/departures/kyiv.json (unless verified SQLite board)"]
+        if configuration.get("buildRadarTopology") is True:
+            paths.append("stop-data/radar/kyiv.json")
+        if configuration.get("buildTripIndex") is True:
+            paths.append("stop-data/transit/kyiv/**")
+        return tuple(paths)
     raise ValueError(f"unknown artifact output contract: {adapter_id}")
 
 
@@ -216,6 +220,40 @@ def adapter_for_source(source_id: str, config: dict[str, Any]) -> ArtifactAdapte
     if adapter is None:
         raise ValueError(f"{source_id}: unknown artifact adapter")
     return adapter
+
+
+def kyiv_output_configuration(repository: Path) -> dict:
+    registry = json.loads((repository / "config/external-gtfs-sources.json").read_text())
+    for row in registry:
+        if row.get("id") == "kyiv":
+            return row
+    raise ValueError("Kyiv source configuration is missing")
+
+
+def kyiv_uses_sqlite_departures(release: Path, configuration: dict) -> bool:
+    """Prove that the published board uses the owned unified SQLite rows."""
+    database = release / "departures.sqlite"
+    if configuration.get("importIntoStaticDepartures") is not True or database.is_symlink() or not database.is_file():
+        return False
+    try:
+        radar = json.loads((release / "stop-data/transit-radar-cities.json").read_text())
+        board = any(
+            city.get("appCityID") == "kyiv" and any(
+                provider.get("providerID") == "kyiv" and bool(provider.get("boardURL"))
+                for provider in city.get("providers", [])
+            ) for city in radar["cities"]
+        )
+        if not board:
+            return False
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+            identity = connection.execute("SELECT value FROM metadata WHERE key='releaseID'").fetchone()
+            owned = connection.execute(
+                "SELECT 1 FROM provider_entities WHERE provider_id=? AND entity_type='trips' LIMIT 1",
+                ("kyiv",),
+            ).fetchone()
+        return identity == (release.name,) and owned is not None
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return False
 
 
 def output_paths_for_source(source_id: str, adapter_id: str, repository: Path,
@@ -254,10 +292,16 @@ def output_paths_for_source(source_id: str, adapter_id: str, repository: Path,
     if adapter_id == "kyiv-systems":
         return ["stop-data/transit/kyiv-systems.json"]
     if adapter_id in {"kyiv-supplemental-stop-catalog", "kyiv-external-package"}:
-        return [*shared_package_outputs,
-            "stop-data/stops/kyiv.json", "stop-data/routes/kyiv.json",
-            "stop-data/departures/kyiv.json", "stop-data/transit/kyiv",
-            "stop-data/transit/city-lines/kyiv.json"]
+        configuration = kyiv_output_configuration(repository)
+        paths = [*shared_package_outputs, "stop-data/stops/kyiv.json",
+                 "stop-data/routes/kyiv.json", "stop-data/transit/city-lines/kyiv.json"]
+        if configuration.get("buildRadarTopology") is True:
+            paths.append("stop-data/radar/kyiv.json")
+        if configuration.get("buildTripIndex") is True:
+            paths.append("stop-data/transit/kyiv")
+        if not kyiv_uses_sqlite_departures(release, configuration):
+            paths.append("stop-data/departures/kyiv.json")
+        return paths
     raise ValueError(f"{source_id}: artifact output contract is unregistered")
 
 

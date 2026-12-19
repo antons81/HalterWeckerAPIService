@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 from dataclasses import replace
 import json
 import os
@@ -64,9 +65,9 @@ def allocated_bytes(path: Path) -> int:
     return total
 
 
-def write_json_atomic(path: Path, payload: dict) -> None:
-    if path.exists() or path.is_symlink():
-        raise ValueError("result path already exists")
+def write_json_atomic(path: Path, payload: dict, *, replace_existing: bool = False) -> None:
+    if path.is_symlink() or (path.exists() and (not replace_existing or not path.is_file())):
+        raise ValueError("result path already exists or is unsafe")
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(temporary_name)
     try:
@@ -84,14 +85,7 @@ def write_json_atomic(path: Path, payload: dict) -> None:
 
 
 def result(status: str, reason: str, *, plan: dict | None = None, **extra) -> dict:
-    operations: dict[str, int] = {}
-    if plan:
-        for decision in plan.get("sources", {}).values():
-            operation = str(decision.get("effectiveWork", decision.get("operation", "UNKNOWN")))
-            operations[operation] = operations.get(operation, 0) + 1
-        for decision in plan.get("skippedSources", {}).values():
-            operation = str(decision.get("operation", "SKIPPED_UNAVAILABLE"))
-            operations[operation] = operations.get(operation, 0) + 1
+    operations = operation_counts(plan) if plan else {}
     return {
         "schemaVersion": 1,
         "status": status,
@@ -104,6 +98,80 @@ def result(status: str, reason: str, *, plan: dict | None = None, **extra) -> di
         "transactionJournal": extra.get("transactionJournal"),
         "disk": extra.get("disk"),
     }
+
+
+def plan_diagnostics(plan: dict, payload: dict, inventory: set[str]) -> dict:
+    """Keep decisions and reasons without input URLs, paths or credentials."""
+    def decisions(rows):
+        return {
+            key: {
+                "operation": row.get("operation"),
+                "effectiveWork": row.get("effectiveWork"),
+                "reason": safe_exception_detail(ValueError(str(row.get("reason", "")))),
+                "publishedInputPresent": key in inventory,
+                "classification": payload.get("skippedSources", {}).get(key, {}).get("classification"),
+                "publishedOutputVerified": row.get("publishedOutputVerified"),
+                "calendarCoverageStatus": (row.get("calendarCoverage") or {}).get("status"),
+                "blockers": [safe_exception_detail(ValueError(str(value)))
+                             for value in row.get("blockers", [])],
+            }
+            for key, row in sorted(rows.items())
+        }
+
+    return {
+        "schemaVersion": 1,
+        "baselineReleaseID": payload.get("baselineReleaseID"),
+        "requiredCalendarWindow": payload.get("requiredCalendarWindow"),
+        "sqliteOperation": plan.get("sqliteOperation", plan.get("operation")),
+        "artifactOperation": plan.get("artifactOperation"),
+        "geometryOperation": plan.get("geometryOperation"),
+        "candidateReadiness": plan.get("candidateReadiness"),
+        "preservedArtifactGroups": plan.get("preservedArtifactGroups", []),
+        "preservedArtifactSources": plan.get("preservedArtifactSources", []),
+        "deferredArtifactBlockers": plan.get("deferredArtifactBlockers", []),
+        "artifactPreservationFailure": plan.get("artifactPreservationFailure"),
+        "providerOperationCounts": operation_counts(plan),
+        **{field: [safe_exception_detail(ValueError(str(value))) for value in plan.get(field, [])]
+           for field in ("blockers", "fullRebuildReasons", "artifactBlockers", "geometryBlockers")},
+        "sources": decisions(plan.get("sources", {})),
+        "artifactSources": decisions(plan.get("artifactSources", {})),
+        "skippedSources": decisions(plan.get("skippedSources", {})),
+    }
+
+
+def persist_plan_diagnostics(directory: Path, release_id: str, report: dict, *, outcome: bool = False) -> Path:
+    from scripts.incremental_build_planner import identifier
+
+    identifier(release_id, "release ID")
+    directory.mkdir(parents=True, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("unsafe incremental diagnostics directory")
+    path = directory / f"{release_id}.plan.json"
+    with (directory / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if outcome:
+            if path.is_symlink():
+                raise ValueError("unsafe incremental diagnostic report")
+            previous = read_object(path) if path.is_file() else {"schemaVersion": 1}
+            previous["outcome"] = report
+            write_json_atomic(path, previous, replace_existing=True)
+        else:
+            write_json_atomic(path, report)
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        reports = sorted(
+            (entry for entry in directory.glob("*.plan.json")
+             if entry.is_file() and not entry.is_symlink()
+             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", entry.name[:-10])),
+            key=lambda entry: (entry.stat().st_mtime_ns, entry.name),
+            reverse=True,
+        )
+        for entry in reports[32:]:
+            entry.unlink()
+    return path
 
 
 def safe_exception_detail(error: Exception) -> str:
@@ -262,7 +330,7 @@ def _baseline_from_published_checksums(candidate: Manifest, state: dict) -> Mani
         sources,
         state.get("skippedSources", {}),
         Window.parse(state["databaseWindow"]) if state.get("databaseWindow") else None,
-        {},
+        state.get("artifactDigests", {}),
     )
 
 
@@ -302,6 +370,7 @@ def _baseline_manifest_payload(baseline: Manifest) -> dict:
             ("sqlOwnershipWitness", source.sql_ownership_witness),
             ("namespace", source.namespace),
             ("publishedOutputEvidence", source.published_output_evidence),
+            ("semanticFingerprints", source.semantic_fingerprints),
             ("calendarEvidence", source.calendar_evidence),
             ("mergeGroup", source.merge_group),
             ("artifactAdapter", source.artifact_adapter),
@@ -312,6 +381,8 @@ def _baseline_manifest_payload(baseline: Manifest) -> dict:
                 entry[key] = value
         if source.merge_group_members:
             entry["mergeGroupMembers"] = list(source.merge_group_members)
+        if source.operations is not None:
+            entry["operations"] = sorted(source.operations)
         if source.artifact_operations is not None:
             entry["artifactOperations"] = sorted(source.artifact_operations)
         if source.artifact_optional:
@@ -389,20 +460,84 @@ def baseline_compatibility(data_root: Path, pointer: Path, repository: Path) -> 
         if stop_manifest.get("releaseID") != release.name:
             return None, {}, "active-stop-data-release-identity-mismatch"
         checksums, components = _published_provider_inputs(release, metadata)
+        artifact_digests = dict(baseline.artifact_digests) if baseline else {}
+        if not source_release.is_file():
+            from scripts.artifact_reuse_evidence import file_record
+            from scripts.release_state import read_state
+
+            checkpoint = read_state(release, release_id)
+            if checkpoint.get("completedStage") != "commit":
+                return None, {}, "legacy-release-checkpoint-not-committed"
+            sealed = checkpoint.get("candidateIntegrity", {}).get("files", {})
+            # The native writer replaces this manifest and must have a proven
+            # previous checksum to reseal it without inventing Bootstrap evidence.
+            for name in ("release-metadata.json", "gtfs-artifacts.json"):
+                observed = file_record(release / name)
+                if sealed.get(name) != observed:
+                    return None, {}, "legacy-release-checkpoint-mismatch:" + name
+                if name == "gtfs-artifacts.json":
+                    artifact_digests[name] = observed
+        from scripts.artifact_reuse_evidence import file_record
+
         return release, {
             "inventory": inventory,
+            "metadataRecord": file_record(metadata_path),
             "baseline": baseline,
             "releaseID": release_id,
             "database": active_database,
             "stopData": stop_data_path,
             "sourceProvenance": checksums,
             "sourceComponents": components,
+            "skippedSources": metadata.get("skippedSources", {}),
+            "artifactDigests": artifact_digests,
             "databaseWindow": database_window,
             "databaseSchemaFingerprint": baseline.database_schema if baseline else schema_fingerprint,
             "releaseManifest": source_manifest,
         }, "compatible"
     except (OSError, ValueError, TypeError, KeyError) as error:
         return None, {}, f"bootstrap-baseline-invalid:{type(error).__name__}"
+
+
+def recover_committed_baseline(repository: Path, release: Path, inventory: set[str]) -> Manifest:
+    """Recover the complete published inventory without rescanning GTFS inputs."""
+    from scripts.artifact_reuse_evidence import file_record
+    from scripts.bootstrap_incremental_baseline import make_evidence
+    from scripts.release_state import read_state, verify_candidate_stop_data
+
+    checkpoint = read_state(release, release.name)
+    if checkpoint.get("completedStage") != "commit":
+        raise ValueError("baseline recovery requires a committed release")
+    integrity = checkpoint.get("candidateIntegrity", {})
+    files = integrity.get("files", {})
+    for name in ("release-metadata.json", "gtfs-artifacts.json", "custom-gtfs-artifacts.json",
+                 "austrian-artifacts.json"):
+        if name in files and file_record(release / name) != files[name]:
+            raise ValueError(f"baseline recovery checkpoint mismatch: {name}")
+    if files.get("release-metadata.json") != file_record(release / "release-metadata.json"):
+        raise ValueError("published metadata checkpoint is missing")
+    verify_candidate_stop_data(release)
+    metadata = read_object(release / "release-metadata.json")
+    evidence = make_evidence(
+        release, repository, metadata, verified_candidate_integrity=integrity,
+        reuse_cached_semantics=True, provider_ids=[],
+    )
+    # Output checksums prove preservation of the historical files. The current
+    # generator fingerprint does not establish historical generator compatibility.
+    for entry in evidence["sources"].values():
+        if not entry.get("artifactAdapter"):
+            continue
+        published = entry.get("publishedOutputEvidence", {})
+        artifact_evidence = published.pop("artifactEvidence", None)
+        if isinstance(artifact_evidence, dict):
+            published["preservedOutputInventory"] = artifact_evidence.get("outputs", {})
+        published["artifactEvidenceVerified"] = False
+        published["artifactReuseVerified"] = False
+        entry["artifactOperations"] = []
+        entry["artifactDependencies"] = None
+    baseline = Manifest.parse(evidence, baseline=True)
+    if set(baseline.sources) != inventory:
+        raise ValueError("recovered published inventory differs from release provenance")
+    return baseline
 
 
 def attach_input_paths(payload: dict, records: dict) -> None:
@@ -433,22 +568,32 @@ def _without_local_paths(value):
     return value
 
 
-def source_freshness_payload(payload: dict, artifact_manifest: dict) -> dict:
+def source_freshness_payload(payload: dict, artifact_manifest: dict, *,
+                             deferred_sources: frozenset[str] = frozenset(),
+                             published_artifact_manifest: dict | None = None) -> dict:
+    retained_sources = set(payload.get("skippedSources", {})) | deferred_sources
+    published_artifact_manifest = published_artifact_manifest or {}
     artifact_groups: dict[str, dict] = {}
     for group in ("sources", "external", "supplemental"):
-        entries = artifact_manifest.get(group)
-        if not isinstance(entries, dict):
+        entries = artifact_manifest.get(group, {})
+        previous_entries = published_artifact_manifest.get(group, {})
+        if not isinstance(entries, dict) or not isinstance(previous_entries, dict):
             continue
         compact_entries = {}
         for source_id, entry in sorted(entries.items()):
-            if not isinstance(entry, dict):
+            if source_id in retained_sources or not isinstance(entry, dict):
                 continue
             compact_entries[source_id] = _without_local_paths(entry)
-        artifact_groups[group] = compact_entries
+        for source_id in sorted(retained_sources & previous_entries.keys()):
+            entry = previous_entries[source_id]
+            if isinstance(entry, dict):
+                compact_entries[source_id] = _without_local_paths(entry)
+        if compact_entries or group in artifact_manifest:
+            artifact_groups[group] = compact_entries
 
     verified_sources: dict[str, dict] = {}
     for source_id, entry in sorted(payload.get("sources", {}).items()):
-        if not isinstance(entry, dict):
+        if source_id in retained_sources or not isinstance(entry, dict):
             continue
         verified_sources[source_id] = _without_local_paths({
             "sourceID": source_id,
@@ -465,14 +610,103 @@ def source_freshness_payload(payload: dict, artifact_manifest: dict) -> dict:
             "calendarEvidence": entry.get("calendarEvidence"),
             "reason": entry.get("reason"),
         })
+    previous_verified = published_artifact_manifest.get("verifiedSources", {})
+    if isinstance(previous_verified, dict):
+        for source_id in sorted(retained_sources & previous_verified.keys()):
+            entry = previous_verified[source_id]
+            if isinstance(entry, dict):
+                verified_sources[source_id] = _without_local_paths(entry)
     return {
         "schemaVersion": 1,
         "baselineReleaseID": payload.get("baselineReleaseID"),
         "requiredCalendarWindow": payload.get("requiredCalendarWindow"),
         **artifact_groups,
         "verifiedSources": verified_sources,
-        "skippedSources": payload.get("skippedSources", {}),
+        "skippedSources": {**payload.get("skippedSources", {}), **{
+            key: {"status": "skipped-unavailable", "classification": "preserved",
+                  "reason": "verified-published-artifact-group-retained"}
+            for key in sorted(deferred_sources - payload.get("skippedSources", {}).keys())
+        }},
     }
+
+
+def verify_preservable_artifacts(repository: Path, release: Path, candidate: Manifest,
+                                 baseline: Manifest | None, inventory: set[str], plan: dict, *,
+                                 recovered: bool = False) -> tuple[frozenset[str], frozenset[str]]:
+    """Retain an unsupported atomic group only after checking its published outputs."""
+    from scripts.artifact_only_operations import output_paths_for_source, output_inventory
+    from scripts.artifact_reuse_evidence import file_record, generator_receipt
+    from scripts.release_state import _validate_integrity_tree, read_state, verify_candidate_stop_data
+
+    if not baseline:
+        return frozenset(), frozenset()
+    configured = configured_inputs(repository)
+    groups: dict[str, set[str]] = {}
+    for key, config in configured.items():
+        group = config.get("artifactGroup") or config.get("source", {}).get("artifactGroup")
+        if group:
+            groups.setdefault(group, set()).add(key)
+    selected = {
+        group: members for group, members in groups.items()
+        if any(reason.startswith(group + ":artifact-group-member-capability-unproven:")
+               for reason in plan["artifactBlockers"])
+        and members <= candidate.sources.keys() & baseline.sources.keys() & inventory
+        and all(candidate.sources[key].artifact_group == group
+                and baseline.sources[key].artifact_group == group
+                and not candidate.sources[key].merge_group
+                and not baseline.sources[key].merge_group for key in members)
+    }
+    unavailable = {
+        key for key, row in plan.get("artifactSources", {}).items()
+        if key in baseline.sources and key in inventory and not baseline.sources[key].artifact_group
+        and (key in candidate.skipped_sources or (
+            row.get("operation") == "PRESERVED_STALE"
+            and plan.get("sources", {}).get(key, {}).get("work") == Operation.REUSE
+        ))
+    }
+    if not selected and not unavailable:
+        return frozenset(), frozenset()
+    checkpoint = read_state(release, release.name)
+    if (checkpoint.get("completedStage") != "commit"
+            or checkpoint.get("candidateIntegrity", {}).get("files", {}).get("release-metadata.json")
+            != file_record(release / "release-metadata.json")):
+        raise ValueError("published artifact preservation requires a committed metadata checkpoint")
+    expected_identity = baseline.artifact_digests.get("stop-data", {}).get("treeIdentity") if recovered else None
+    reused_checkpoint = bool(expected_identity and _validate_integrity_tree(release / "stop-data") == expected_identity)
+    if not reused_checkpoint:
+        verify_candidate_stop_data(release)
+    def verify_members(members):
+        owned_paths = set()
+        for key in sorted(members):
+            previous = baseline.sources[key]
+            receipt = generator_receipt(release, key)
+            if previous.artifact_adapter == "kyiv-systems":
+                from scripts.artifact_reuse_evidence import validate_kyiv_systems_provenance
+
+                validate_kyiv_systems_provenance(release / "stop-data", previous.archive.sha256)
+            elif receipt.get("sha256") != previous.archive.sha256:
+                raise ValueError(f"{key}: published generator input differs from baseline")
+            paths = output_paths_for_source(key, previous.artifact_adapter, repository, release, receipt)
+            prior_outputs = (previous.published_output_evidence or {}).get("preservedOutputInventory", {})
+            if not reused_checkpoint or set(prior_outputs) != set(paths):
+                owned_paths.update(paths)
+        if owned_paths:
+            output_inventory(release, sorted(owned_paths))
+
+    verified_groups, verified_sources = set(), set()
+    for group, members in sorted(selected.items()):
+        try:
+            verify_members(members)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        verified_groups.add(group)
+    for key in sorted(unavailable):
+        try:
+            verify_members({key})
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        verified_sources.add(key)
+    return frozenset(verified_groups), frozenset(verified_sources)
 
 
 def plan_candidate(repository: Path, active_release: Path, baseline_state: dict,
@@ -481,7 +715,38 @@ def plan_candidate(repository: Path, active_release: Path, baseline_state: dict,
     baseline = baseline_state.get("baseline")
     if baseline is None:
         baseline = _baseline_from_published_checksums(candidate, baseline_state)
+    from scripts.release_state import ResumeError
+
+    reuse_failure = None
+    if baseline is not None and not baseline_state.get("recoveredBaseline"):
+        from scripts.artifact_reuse_evidence import verified_baseline
+
+        try:
+            baseline = verified_baseline(active_release, baseline, candidate, repository)
+            baseline_state["baseline"] = baseline
+            baseline_state["verifiedBaseline"] = True
+        except (OSError, ValueError, KeyError, TypeError, ResumeError) as error:
+            reuse_failure = safe_exception_detail(error)
     plan = build_plan(candidate, baseline, baseline_state["inventory"], set())
+    if reuse_failure:
+        plan["blockers"].append("published-output-seal-verification-failed")
+        plan["artifactPreservationFailure"] = reuse_failure
+        return plan
+
+    try:
+        preserved_groups, preserved_sources = verify_preservable_artifacts(
+            repository, active_release, candidate, baseline, baseline_state["inventory"], plan,
+            recovered=baseline_state.get("recoveredBaseline") is True,
+        )
+    except (OSError, ValueError, KeyError, TypeError, ResumeError) as error:
+        plan["artifactPreservationFailure"] = safe_exception_detail(error)
+        preserved_groups, preserved_sources = frozenset(), frozenset()
+    if preserved_groups or preserved_sources:
+        original_blockers = plan["artifactBlockers"]
+        plan = build_plan(candidate, baseline, baseline_state["inventory"], set(),
+                          preserved_artifact_groups=preserved_groups,
+                          preserved_artifact_sources=preserved_sources)
+        plan["deferredArtifactBlockers"] = sorted(set(original_blockers) - set(plan["artifactBlockers"]))
     geometry_report = {}
     if geometry_contract is not None:
         from scripts.external_geometry_compatibility import planner_evidence
@@ -494,18 +759,31 @@ def plan_candidate(repository: Path, active_release: Path, baseline_state: dict,
 def operation_counts(plan: dict) -> dict[str, int]:
     counts: dict[str, int] = {}
     for row in plan.get("sources", {}).values():
-        operation = str(row.get("effectiveWork", row.get("operation", "UNKNOWN")))
-        counts[operation] = counts.get(operation, 0) + 1
+        operation = row.get("effectiveWork", row.get("operation", "UNKNOWN"))
+        name = operation.value if isinstance(operation, Operation) else str(operation)
+        counts[name] = counts.get(name, 0) + 1
     for row in plan.get("skippedSources", {}).values():
-        operation = str(row.get("operation", "SKIPPED_UNAVAILABLE"))
-        counts[operation] = counts.get(operation, 0) + 1
+        operation = row.get("operation", "SKIPPED_UNAVAILABLE")
+        name = operation.value if isinstance(operation, Operation) else str(operation)
+        counts[name] = counts.get(name, 0) + 1
     return counts
+
+
+def reusable_or_preserved_artifacts(plan: dict) -> bool:
+    if plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE", "PRESERVED_STALE", "SKIPPED_UNAVAILABLE", None}:
+        return False
+    return all(
+        row.get("operation") in {"REUSE", "NOT_APPLICABLE"}
+        or (row.get("operation") == "PRESERVED_STALE" and row.get("publishedOutputVerified") is True)
+        or (row.get("operation") == "SKIPPED_UNAVAILABLE" and row.get("publishedInputPresent") is False)
+        for row in plan.get("artifactSources", {}).values() if isinstance(row, dict)
+    )
 
 
 def eligible_for_calendar_only(plan: dict) -> tuple[bool, str]:
     if plan.get("operation") != Operation.CALENDAR_ONLY:
         return False, "operation-not-calendar-only"
-    if plan.get("artifactOnly") or plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE"}:
+    if plan.get("artifactOnly") or not reusable_or_preserved_artifacts(plan):
         return False, "calendar-plan-has-artifact-work"
     for key in ("blockers", "fullRebuildReasons", "artifactBlockers"):
         if plan.get(key):
@@ -534,7 +812,7 @@ def eligible_for_scoped_update(plan: dict) -> tuple[bool, str]:
     if plan.get("artifactOnly"):
         return False, "scoped-plan-is-artifact-only"
     if plan.get("artifactOperation") not in {
-        "REUSE", "NOT_APPLICABLE", "ARTIFACT_REBUILD", "CALENDAR_ONLY",
+        "REUSE", "NOT_APPLICABLE", "ARTIFACT_REBUILD", "CALENDAR_ONLY", "PRESERVED_STALE", "SKIPPED_UNAVAILABLE",
     }:
         return False, "scoped-plan-has-unsupported-artifact-operation"
     for key in ("blockers", "fullRebuildReasons", "artifactBlockers"):
@@ -598,7 +876,11 @@ def run(args) -> dict:
     )
     transaction_root = root / TRANSACTION_ROOT
     if transaction_root.exists() or transaction_root.is_symlink():
-        recover_all(root)
+        if getattr(args, "plan_only", False):
+            if any(transaction_root.iterdir()):
+                raise ValueError("pending native transaction; recover before planning")
+        else:
+            recover_all(root)
     lock_path = root / LOCK_NAME
     if lock_path.exists() or lock_path.is_symlink():
         with reader_lease(root):
@@ -612,16 +894,10 @@ def run(args) -> dict:
 def _native_calendar_only_safe(plan: dict, inspected: dict) -> tuple[bool, str]:
     if plan.get("operation") != Operation.CALENDAR_ONLY:
         return False, "not-calendar-only"
-    if plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE", None}:
+    if not reusable_or_preserved_artifacts(plan):
         return False, "artifact-operation-requires-release-assembly"
     if plan.get("artifactBlockers"):
         return False, "artifact-evidence-is-incomplete"
-    if any(
-        decision.get("operation") not in {"REUSE", "NOT_APPLICABLE"}
-        for decision in plan.get("artifactSources", {}).values()
-        if isinstance(decision, dict)
-    ):
-        return False, "provider-artifact-operation-requires-release-assembly"
     work = inspected.get("work", {})
     if not work or set(work.values()) - {Operation.REUSE, Operation.CALENDAR_ONLY}:
         return False, "sqlite-work-is-not-calendar-only"
@@ -659,10 +935,7 @@ def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
     """Run provider-scoped SQL work from checksum-verified inputs."""
     if not eligible_for_scoped_update(plan)[0]:
         return False, "scoped-plan-not-eligible"
-    if plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE", None}:
-        return False, "scoped-artifacts-require-rebuild"
-    if any(isinstance(row, dict) and row.get("operation") not in {"REUSE", "NOT_APPLICABLE"}
-           for row in plan.get("artifactSources", {}).values()):
+    if not reusable_or_preserved_artifacts(plan):
         return False, "scoped-artifacts-require-rebuild"
     freshness = release_manifest.get("sourceFreshness")
     work = inspected.get("work", {})
@@ -708,6 +981,14 @@ def _run_with_stable_baseline(args) -> dict:
     )
     if active_release is None:
         return result("FULL_FALLBACK", baseline_status)
+    recovered_baseline = None
+    if baseline_state.get("baseline") is None:
+        try:
+            recovered_baseline = recover_committed_baseline(repository, active_release, baseline_state["inventory"])
+        except Exception as error:
+            return result("FULL_FALLBACK", "committed-baseline-recovery-failed:" + safe_exception_detail(error))
+        baseline_state["baseline"] = recovered_baseline
+        baseline_state["recoveredBaseline"] = True
 
     reference_date = datetime.now(ZoneInfo("Europe/Vienna")).date()
     calendar_window = service_dates(
@@ -742,6 +1023,7 @@ def _run_with_stable_baseline(args) -> dict:
                     work_root,
                     records=records,
                     preserve_required_source_failures=True,
+                    recovered_baseline=recovered_baseline,
                 )
         except Exception as error:
             raise RuntimeError(f"verified-upstream-inputs-failed:{type(error).__name__}") from None
@@ -756,6 +1038,21 @@ def _run_with_stable_baseline(args) -> dict:
             payload,
             args.external_geometry_contract,
         )
+        diagnostics = plan_diagnostics(plan, payload, baseline_state["inventory"])
+        diagnostics_directory = getattr(args, "diagnostics_directory", None)
+        if diagnostics_directory is not None:
+            diagnostic_path = persist_plan_diagnostics(
+                diagnostics_directory, args.release_id, diagnostics,
+            )
+            print("[EarlyIncrementalPlan] " + json.dumps({
+                "path": str(diagnostic_path),
+                "artifactBlockers": diagnostics["artifactBlockers"],
+                "blockers": diagnostics["blockers"],
+                "fullRebuildReasons": diagnostics["fullRebuildReasons"],
+                "geometryBlockers": diagnostics["geometryBlockers"],
+            }, sort_keys=True), flush=True)
+        if getattr(args, "plan_only", False):
+            return result("PLAN_ONLY", "planning-completed-without-execution", plan=plan)
         if plan.get("operation") == Operation.NOOP and not plan.get("artifactOnly"):
             if any(
                 plan.get(key)
@@ -768,7 +1065,9 @@ def _run_with_stable_baseline(args) -> dict:
                 return result("FULL_FALLBACK", "noop-plan-has-unresolved-blockers", plan=plan)
             if pointer.resolve(strict=True) != active_release:
                 raise RuntimeError("active-release-changed-during-noop-planning")
-            return result("NOOP", "verified-inputs-and-output-evidence-are-unchanged", plan=plan)
+            reason = ("no-executable-update;verified-published-artifact-groups-retained"
+                      if plan.get("preservedArtifactGroups") or plan.get("preservedArtifactSources") else "verified-inputs-and-output-evidence-are-unchanged")
+            return result("NOOP", reason, plan=plan)
 
         operation = plan.get("operation")
         if operation == Operation.CALENDAR_ONLY:
@@ -791,13 +1090,24 @@ def _run_with_stable_baseline(args) -> dict:
             return result("FULL_FALLBACK", "verified-upstream-artifact-manifest-missing", plan=plan)
         sqlite_inspection = None
         native_safe = False
-        native_reason = "operation-does-not-qualify-for-native-update"
+        native_reason = ("operation-does-not-qualify-for-native-update" if reusable_or_preserved_artifacts(plan)
+                         else "artifact-work-requires-staged-publication")
         if (
             operation in {Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}
-            and plan.get("artifactOperation") in {"REUSE", "NOT_APPLICABLE", None}
+            and reusable_or_preserved_artifacts(plan)
         ):
             try:
-                sqlite_inspection = inspect_sqlite_plan(data_root, inputs_path)
+                inspection_options = {}
+                groups = frozenset(plan.get("preservedArtifactGroups", []))
+                if groups:
+                    inspection_options["preserved_artifact_groups"] = groups
+                preserved_sources = frozenset(plan.get("preservedArtifactSources", []))
+                if preserved_sources:
+                    inspection_options["preserved_artifact_sources"] = preserved_sources
+                if recovered_baseline is not None or baseline_state.get("verifiedBaseline"):
+                    inspection_options["recovered_baseline"] = baseline_state["baseline"]
+                    inspection_options["expected_metadata_record"] = baseline_state["metadataRecord"]
+                sqlite_inspection = inspect_sqlite_plan(data_root, inputs_path, **inspection_options)
                 if operation == Operation.CALENDAR_ONLY:
                     native_safe, native_reason = _native_calendar_only_safe(plan, sqlite_inspection)
                 else:
@@ -873,7 +1183,14 @@ def _run_with_stable_baseline(args) -> dict:
 
                 freshness_path = work_root / "source-freshness.json"
                 freshness_path.write_text(json.dumps(
-                    source_freshness_payload(payload, read_object(artifact_manifest)),
+                    source_freshness_payload(
+                        payload, read_object(artifact_manifest),
+                        deferred_sources=frozenset(
+                            key for key, row in plan.get("artifactSources", {}).items()
+                            if row.get("operation") == "PRESERVED_STALE" and row.get("publishedOutputVerified") is True
+                        ),
+                        published_artifact_manifest=read_object(active_release / "gtfs-artifacts.json"),
+                    ),
                     ensure_ascii=False, sort_keys=True,
                 ) + "\n", encoding="utf-8")
                 import hashlib
@@ -960,8 +1277,19 @@ def parse_args(argv=None):
     parser.add_argument("--minimum-free-gib", type=int, default=25)
     parser.add_argument("--external-geometry-contract", type=Path)
     parser.add_argument("--result", type=Path, required=True)
+    parser.add_argument("--diagnostics-directory", type=Path)
+    parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--incremental-releases-root", type=Path)
     return parser.parse_args(argv)
+
+
+def persist_final_outcome(args, report: dict) -> None:
+    persist_plan_diagnostics(args.diagnostics_directory, args.release_id, {
+        key: report.get(key) for key in (
+            "status", "reason", "sqliteOperation", "artifactOperation",
+            "providerOperationCounts", "activeReleaseID",
+        )
+    }, outcome=True)
 
 
 def main() -> int:
@@ -970,6 +1298,8 @@ def main() -> int:
         raise SystemExit("window days must be positive")
     if args.minimum_free_gib < 25:
         raise SystemExit("incremental mode requires at least 25 GiB free space")
+    if args.diagnostics_directory is None:
+        args.diagnostics_directory = args.data_root / "pipeline-diagnostics" / "incremental-plans"
     if not args.seed_kyiv_cache.is_dir():
         args.seed_kyiv_cache = None
     args.incremental_releases_root = (
@@ -980,9 +1310,11 @@ def main() -> int:
     except Exception as error:
         detail = safe_exception_detail(error)
         report = result("FAIL", f"{type(error).__name__}:{detail}")
+        persist_final_outcome(args, report)
         write_json_atomic(args.result, report)
         print("[EarlyIncremental] " + json.dumps(report, sort_keys=True), file=sys.stderr, flush=True)
         return 1
+    persist_final_outcome(args, report)
     write_json_atomic(args.result, report)
     print("[EarlyIncremental] " + json.dumps(report, sort_keys=True), flush=True)
     return 0

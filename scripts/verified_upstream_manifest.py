@@ -829,8 +829,13 @@ def build_manifest(
     *,
     records: dict | None = None,
     preserve_required_source_failures: bool = False,
+    recovered_baseline: Manifest | None = None,
 ) -> dict:
     release_id, published_inventory, previous = load_baseline(args.baseline)
+    if recovered_baseline is not None:
+        if previous is not None or set(recovered_baseline.sources) != published_inventory:
+            raise ValueError("recovered upstream baseline no longer matches published inventory")
+        previous = recovered_baseline
     if previous is None:
         from scripts.incremental_unified_sqlite import open_readonly, schema
 
@@ -913,9 +918,15 @@ def build_manifest(
                    provider_id=key, details={"processedSources": index, "totalSources": len(records)})
         optional = configs[key].get("source", {}).get("classification") == "optional"
         if entry.get("status") == "skipped-unavailable":
+            reported_reason = entry.get("reason", "")
+            if not isinstance(reported_reason, str) or not re.fullmatch(
+                r"incremental-provider-(collector-did-not-return-input|unavailable|failure:[A-Za-z0-9_]+)",
+                reported_reason,
+            ):
+                reported_reason = outage_reason(entry)
             if not optional and not preserve_required_failure(
                 key,
-                str(entry.get("reason") or "incremental-provider-unavailable"),
+                reported_reason,
                 calendar_evidence=entry.get("calendarEvidence"),
             ):
                 raise ValueError(f"{key}: only configured optional inputs may be unavailable")
@@ -938,12 +949,6 @@ def build_manifest(
                         "reason": "source unavailable; no current input can be compared",
                     },
                 }
-            adapter = adapter_for_source(key, configs[key])
-            if adapter is not None and key in skipped:
-                skipped[key]["artifactAdapter"] = adapter.adapter_id
-                skipped[key]["artifactDependencies"] = source_dependency_fingerprint(
-                    adapter.adapter_id, REPO, configs[key],
-                )
             continue
         dependencies = source_dependencies(
             configs[key], REPO, sql_generators, importers, database_schema, source_id=key,
@@ -1052,6 +1057,24 @@ def build_manifest(
                 artifact_group = configs[key]["source"].get("artifactGroup")
             if artifact_group is not None:
                 sources[key]["artifactGroup"] = artifact_group
+    for key, entry in sorted(skipped.items()):
+        # Every skip path must retain the adapter identity so the planner can
+        # distinguish published artifact preservation from missing inputs.
+        adapter = adapter_for_source(key, configs[key])
+        if adapter is not None:
+            entry["artifactAdapter"] = adapter.adapter_id
+            entry["artifactDependencies"] = source_dependency_fingerprint(
+                adapter.adapter_id, REPO, configs[key],
+            )
+        emit_event(
+            "PROGRESS", operation="source-skip-decision", stage="incremental-preflight",
+            provider_id=key, details={
+                "reason": entry.get("reason"),
+                "publishedInputPresent": key in published_inventory,
+                "classification": entry.get("classification"),
+                "coverageStatus": (entry.get("calendarEvidence") or {}).get("coverageStatus"),
+            },
+        )
     payload = {
         "schemaVersion": 1, "baselineReleaseID": release_id,
         "semanticFingerprintSchemaVersion": SEMANTIC_FINGERPRINT_SCHEMA_VERSION,

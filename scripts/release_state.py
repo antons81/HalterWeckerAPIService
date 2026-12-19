@@ -503,13 +503,14 @@ def verify_candidate_stop_data(release_dir: Path, *, verify_checksum: bool = Tru
         if tree_identity != expected_tree_identity:
             raise ResumeError("candidate integrity evidence mismatch: stop-data")
     elif isinstance(expected.get("sha256"), str):
-        digest, size = stop_data_artifact_provenance(path, legacy_path_order=True)
-        if digest != expected["sha256"] or size != expected.get("size"):
+        digest, size = stop_data_artifact_provenance(path)
+        if size != expected.get("size"):
             raise ResumeError("candidate integrity evidence mismatch: stop-data")
-    elif isinstance(expected.get("sha256"), str):
-        digest, size = artifact_provenance(path)
-        if digest != expected["sha256"] or size != expected.get("size"):
-            raise ResumeError("candidate integrity evidence mismatch: stop-data")
+        if digest != expected["sha256"]:
+            # Older releases used pathlib ordering rather than relative POSIX paths.
+            digest, size = stop_data_artifact_provenance(path, legacy_path_order=True)
+            if digest != expected["sha256"] or size != expected.get("size"):
+                raise ResumeError("candidate integrity evidence mismatch: stop-data")
 
 
 def _accept_austrian_import_receipts(release_dir, previous, current):
