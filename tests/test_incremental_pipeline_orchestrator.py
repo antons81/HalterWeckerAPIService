@@ -19,6 +19,25 @@ from scripts.incremental_workspace import workspace  # noqa: E402
 
 
 class IncrementalPipelineOrchestratorTests(unittest.TestCase):
+    def test_orchestrator_defaults_to_the_shared_anchored_window(self):
+        args = orchestrator.parse_args([
+            "--repository", "/repository",
+            "--data-root", "/data",
+            "--release-id", "candidate",
+            "--baseline", "/data/current-release",
+            "--workspace-parent", "/data",
+            "--seed-cache", "/data/cache",
+            "--seed-kyiv-cache", "/data/kyiv-cache",
+            "--mvo-env", "/data/austria/.env",
+            "--provider-ids", "ttc-surface",
+            "--runtime-provider-ids", "",
+            "--normalized-cache-root", "/data/normalized",
+            "--static-artifact-root", "/data/static",
+            "--result", "/data/result.json",
+        ])
+
+        self.assertEqual(args.window_days, orchestrator.DEFAULT_WINDOW_DAYS)
+
     def test_failure_diagnostic_includes_detail_without_urls_or_credentials(self):
         detail = orchestrator.safe_exception_detail(ValueError(
             "invalid response https://example.test/feed?token=hidden X-API-Key: secret-value"

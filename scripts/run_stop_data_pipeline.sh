@@ -1854,7 +1854,6 @@ if [[ "$RUN_MODE" == "normal" && "$NO_ACTIVATE" != "1" &&
     --seed-cache "$CACHE_ROOT"
     --seed-kyiv-cache "$DATA_ROOT/kyiv-open-data-cache"
     --mvo-env "$MVO_ENV_FILE"
-    --window-days "${HALTEWECKER_STATIC_WINDOW_DAYS:-15}"
     --provider-ids "$HALTEWECKER_INCREMENTAL_PROVIDER_IDS"
     --runtime-provider-ids "$INCREMENTAL_RUNTIME_PROVIDER_IDS"
     --normalized-cache-root "${HALTEWECKER_NORMALIZED_PROVIDER_CACHE_ROOT:-$DATA_ROOT/provider-artifacts/normalized}"

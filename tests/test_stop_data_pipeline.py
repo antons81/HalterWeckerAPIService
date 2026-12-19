@@ -143,6 +143,8 @@ class StopDataPipelineTests(unittest.TestCase):
             'python3 -B "$REPO/scripts/incremental_pipeline_orchestrator.py"',
             source,
         )
+        early_args = source.split("early_args=(", 1)[1].split("\n  )", 1)[0]
+        self.assertNotIn("HALTEWECKER_STATIC_WINDOW_DAYS", early_args)
 
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)

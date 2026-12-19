@@ -34,6 +34,7 @@ from scripts.incremental_workspace import workspace
 from scripts.native_reader_coordination import ReaderCoordinationError, verify_native_readers
 from scripts.provider_release_assembler import validate_candidate_release
 from scripts.run_incremental_provider_pipeline import (
+    DEFAULT_WINDOW_DAYS,
     build_incremental_candidate,
     full_chain_preflight,
     provider_selection_plan,
@@ -949,7 +950,7 @@ def parse_args(argv=None):
     parser.add_argument("--seed-cache", type=Path, required=True)
     parser.add_argument("--seed-kyiv-cache", type=Path, required=True)
     parser.add_argument("--mvo-env", type=Path, required=True)
-    parser.add_argument("--window-days", type=int, default=15)
+    parser.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS)
     parser.add_argument("--provider-ids", required=True)
     parser.add_argument("--runtime-provider-ids", required=True)
     parser.add_argument("--normalized-cache-root", type=Path, required=True)
