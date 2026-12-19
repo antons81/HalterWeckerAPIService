@@ -19,6 +19,16 @@ from scripts.incremental_workspace import workspace  # noqa: E402
 
 
 class IncrementalPipelineOrchestratorTests(unittest.TestCase):
+    def test_failure_diagnostic_includes_detail_without_urls_or_credentials(self):
+        detail = orchestrator.safe_exception_detail(ValueError(
+            "invalid response https://example.test/feed?token=hidden X-API-Key: secret-value"
+        ))
+
+        self.assertIn("invalid response <url>", detail)
+        self.assertIn("X-API-Key=<redacted>", detail)
+        self.assertNotIn("hidden", detail)
+        self.assertNotIn("secret-value", detail)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="haltewecker-phase510-test-")
         self.addCleanup(self.temporary.cleanup)

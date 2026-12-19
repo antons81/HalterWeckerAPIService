@@ -6,6 +6,7 @@ import argparse
 from dataclasses import replace
 import json
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -102,6 +103,17 @@ def result(status: str, reason: str, *, plan: dict | None = None, **extra) -> di
         "transactionJournal": extra.get("transactionJournal"),
         "disk": extra.get("disk"),
     }
+
+
+def safe_exception_detail(error: Exception) -> str:
+    detail = str(error).replace("\r", " ").replace("\n", " ")
+    detail = re.sub(r"https?://\S+", "<url>", detail)
+    detail = re.sub(
+        r"(?i)\b(authorization|proxy-authorization|x-api-key|api[_-]?key|token|password|secret|signature|sig)\b\s*[:=]\s*['\"]?[^,\s;&'\"]+",
+        r"\1=<redacted>",
+        detail,
+    )
+    return detail[:240] or "<empty>"
 
 
 @contextmanager
@@ -963,7 +975,8 @@ def main() -> int:
     try:
         report = run(args)
     except Exception as error:
-        report = result("FAIL", f"{type(error).__name__};see-pipeline-diagnostics")
+        detail = safe_exception_detail(error)
+        report = result("FAIL", f"{type(error).__name__}:{detail}")
         write_json_atomic(args.result, report)
         print("[EarlyIncremental] " + json.dumps(report, sort_keys=True), file=sys.stderr, flush=True)
         return 1
