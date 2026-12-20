@@ -803,11 +803,39 @@ def reusable_or_preserved_artifacts(plan: dict) -> bool:
     )
 
 
+def artifact_rebuild_sources(plan: dict) -> dict[str, dict]:
+    return {
+        source_id: row for source_id, row in plan.get("artifactSources", {}).items()
+        if isinstance(row, dict) and row.get("operation") == "ARTIFACT_REBUILD"
+    }
+
+
+def artifact_rebuilds_supported(plan: dict) -> bool:
+    supported_sources = {"netherlands", "rnv", "swiss", "kyiv-systems"}
+    if plan.get("artifactBlockers"):
+        return False
+    rows = plan.get("artifactSources", {})
+    if not isinstance(rows, dict):
+        return False
+    for source_id, row in rows.items():
+        if not isinstance(row, dict):
+            return False
+        operation = row.get("operation")
+        if operation == "ARTIFACT_REBUILD" and source_id not in supported_sources:
+            return False
+        if operation not in {
+            "REUSE", "NOT_APPLICABLE", "ARTIFACT_REBUILD",
+            "PRESERVED_STALE", "SKIPPED_UNAVAILABLE",
+        }:
+            return False
+    return True
+
+
 def eligible_for_calendar_only(plan: dict) -> tuple[bool, str]:
     if plan.get("operation") != Operation.CALENDAR_ONLY:
         return False, "operation-not-calendar-only"
-    if plan.get("artifactOnly") or not reusable_or_preserved_artifacts(plan):
-        return False, "calendar-plan-has-artifact-work"
+    if plan.get("artifactOnly") or not artifact_rebuilds_supported(plan):
+        return False, "calendar-plan-has-unsupported-artifact-work"
     for key in ("blockers", "fullRebuildReasons", "artifactBlockers"):
         if plan.get(key):
             return False, f"planner-{key}-present"
@@ -917,8 +945,8 @@ def run(args) -> dict:
 def _native_calendar_only_safe(plan: dict, inspected: dict) -> tuple[bool, str]:
     if plan.get("operation") != Operation.CALENDAR_ONLY:
         return False, "not-calendar-only"
-    if not reusable_or_preserved_artifacts(plan):
-        return False, "artifact-operation-requires-release-assembly"
+    if not artifact_rebuilds_supported(plan):
+        return False, "artifact-operation-is-not-supported-for-native-publication"
     if plan.get("artifactBlockers"):
         return False, "artifact-evidence-is-incomplete"
     work = inspected.get("work", {})
@@ -958,8 +986,8 @@ def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
     """Run provider-scoped SQL work from checksum-verified inputs."""
     if not eligible_for_scoped_update(plan)[0]:
         return False, "scoped-plan-not-eligible"
-    if not reusable_or_preserved_artifacts(plan):
-        return False, "scoped-artifacts-require-rebuild"
+    if not artifact_rebuilds_supported(plan):
+        return False, "scoped-artifact-operation-is-not-supported-for-native-publication"
     freshness = release_manifest.get("sourceFreshness")
     work = inspected.get("work", {})
     if not work or set(work.values()) - {Operation.REUSE, Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}:
@@ -1102,6 +1130,11 @@ def _run_with_stable_baseline(args) -> dict:
         elif operation == Operation.SCOPED_UPDATE:
             eligible, eligibility_reason = eligible_for_scoped_update(plan)
             candidate_reason = "verified-scoped-update-candidate-assembled"
+        elif operation == Operation.NOOP and plan.get("artifactOnly") and artifact_rebuild_sources(plan):
+            eligible = artifact_rebuilds_supported(plan)
+            eligibility_reason = ("verified-artifact-only-inputs" if eligible
+                                  else "artifact-only-rebuild-is-not-supported")
+            candidate_reason = "verified-artifact-only-publication"
         else:
             return result(
                 "FULL_FALLBACK",
@@ -1114,13 +1147,32 @@ def _run_with_stable_baseline(args) -> dict:
         artifact_manifest = work_root / "inputs" / "gtfs-artifacts.json"
         if not artifact_manifest.is_file():
             return result("FULL_FALLBACK", "verified-upstream-artifact-manifest-missing", plan=plan)
+        artifact_updates = {}
+        replacements = []
+        if artifact_rebuild_sources(plan):
+            if not artifact_rebuilds_supported(plan):
+                return result("BLOCKED", "artifact-rebuild-adapter-is-not-supported", plan=plan)
+            try:
+                from scripts.incremental_artifact_rebuild import prepare_artifact_rebuilds
+
+                replacements, artifact_updates = prepare_artifact_rebuilds(
+                    repository, active_release, work_root, payload, plan,
+                )
+            except Exception as error:
+                return result(
+                    "BLOCKED",
+                    "artifact-rebuild-preparation-failed:" + type(error).__name__,
+                    plan=plan,
+                    errorDiagnostics=safe_exception_diagnostics(error),
+                )
         sqlite_inspection = None
-        native_safe = False
-        native_reason = ("operation-does-not-qualify-for-native-update" if reusable_or_preserved_artifacts(plan)
-                         else "artifact-work-requires-staged-publication")
+        artifact_only = operation == Operation.NOOP and bool(artifact_updates)
+        native_safe = artifact_only and artifact_rebuilds_supported(plan)
+        native_reason = ("verified-artifact-only-inputs" if native_safe
+                         else "operation-does-not-qualify-for-native-update")
         if (
             operation in {Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}
-            and reusable_or_preserved_artifacts(plan)
+            and artifact_rebuilds_supported(plan)
         ):
             try:
                 inspection_options = {}
@@ -1149,35 +1201,41 @@ def _run_with_stable_baseline(args) -> dict:
             native_safe = False
             native_reason = "activation-dry-run"
         if native_safe:
-            assert sqlite_inspection is not None
             try:
                 verify_native_readers(data_root)
             except (ReaderCoordinationError, OSError, KeyError) as error:
                 return result("BLOCKED", f"native-reader-coordination-unverified:{type(error).__name__}", plan=plan)
             required_window = payload.get("requiredCalendarWindow")
-            if not isinstance(required_window, dict):
+            if not artifact_only and not isinstance(required_window, dict):
                 return result("FULL_FALLBACK", "native-calendar-update-window-is-missing", plan=plan)
-            calendar_providers = sorted(
-                provider for provider, operation in sqlite_inspection["work"].items()
-                if operation == Operation.CALENDAR_ONLY
+            calendar_providers = [] if artifact_only else sorted(
+                provider for provider, provider_operation in sqlite_inspection["work"].items()
+                if provider_operation == Operation.CALENDAR_ONLY
             )
-            scoped_providers = sorted(
-                provider for provider, work in sqlite_inspection["work"].items()
-                if work == Operation.SCOPED_UPDATE
+            scoped_providers = [] if artifact_only else sorted(
+                provider for provider, provider_work in sqlite_inspection["work"].items()
+                if provider_work == Operation.SCOPED_UPDATE
             )
             journal_estimate = (30 * 1024**3 if scoped_providers else
-                                _native_calendar_journal_estimate(len(calendar_providers)))
+                                _native_calendar_journal_estimate(len(calendar_providers))
+                                if calendar_providers else 16 * 1024**2)
             workspace_bytes = allocated_bytes(work_root)
+            artifact_staging_bytes = sum(
+                replacement.source.stat().st_blocks * 512
+                for replacement in replacements if replacement.source.is_file()
+            )
             native_estimates = {
                 "sqliteJournalBytes": journal_estimate,
-                "artifactsBytes": 0,
+                "artifactsBytes": artifact_staging_bytes,
                 "workspaceBytes": workspace_bytes,
                 "beforeCloneWorkspaceBytes": 0,
             }
             native_budget = disk_plan(
                 plan,
                 native_estimates,
-                sqlite_inspection["database"].stat().st_blocks * 512,
+                ((sqlite_inspection["database"].stat().st_blocks * 512)
+                 if sqlite_inspection is not None else
+                 (active_release / "departures.sqlite").stat().st_blocks * 512),
                 free_bytes(data_root) + workspace_bytes,
                 args.minimum_free_gib,
                 native_writer=True,
@@ -1190,27 +1248,43 @@ def _run_with_stable_baseline(args) -> dict:
                     disk=native_budget,
                 )
 
-            source_checksums = {
+            source_checksums = {} if artifact_only else {
                 provider: sqlite_inspection["candidate"].sources[provider].archive.sha256
                 for provider in calendar_providers
             }
-            calendar_evidence_updates = {
+            calendar_evidence_updates = {} if artifact_only else {
                 provider: {
                     key: value for key, value in sqlite_inspection["calendarEvidence"].get(provider, {}).items()
                     if key != "expectedRawSHA256"
                 }
                 for provider in calendar_providers
             }
-            replacements = []
-            source_updates = {}
+            scoped_source_updates = {}
             freshness_sha = None
-            if scoped_providers:
+            if scoped_providers or artifact_updates:
                 from scripts.native_incremental_transaction import ArtifactReplacement
+                import hashlib
 
+                freshness_inputs = read_object(artifact_manifest)
+                known_ids = set()
+                for group in ("sources", "external", "supplemental"):
+                    entries = freshness_inputs.get(group, {})
+                    if isinstance(entries, dict):
+                        known_ids.update(entries)
+                external = freshness_inputs.setdefault("external", {})
+                if isinstance(external, dict):
+                    for source_id, update in artifact_updates.items():
+                        if source_id not in known_ids:
+                            external[source_id] = {
+                                "sourceID": source_id,
+                                "sha256": update["inputSHA256"],
+                                "status": "verified",
+                                "artifactAdapter": update["adapter"],
+                            }
                 freshness_path = work_root / "source-freshness.json"
                 freshness_path.write_text(json.dumps(
                     source_freshness_payload(
-                        payload, read_object(artifact_manifest),
+                        payload, freshness_inputs,
                         deferred_sources=frozenset(
                             key for key, row in plan.get("artifactSources", {}).items()
                             if row.get("operation") == "PRESERVED_STALE" and row.get("publishedOutputVerified") is True
@@ -1219,58 +1293,82 @@ def _run_with_stable_baseline(args) -> dict:
                     ),
                     ensure_ascii=False, sort_keys=True,
                 ) + "\n", encoding="utf-8")
-                import hashlib
                 freshness_sha = hashlib.sha256(freshness_path.read_bytes()).hexdigest()
                 replacements.append(ArtifactReplacement(freshness_path, "gtfs-artifacts.json"))
-                source_updates = {
+                scoped_source_updates = {} if artifact_only else {
                     provider: {
                         "previousSHA256": sqlite_inspection["baseline"].sources[provider].archive.sha256,
                         "inputSHA256": sqlite_inspection["candidate"].sources[provider].archive.sha256,
                     } for provider in scoped_providers
                 }
-            job = {
-                "releaseID": active_release.name,
-                "baselineReleaseID": sqlite_inspection["releaseID"],
-                "baselineIdentity": sqlite_inspection["baselineIdentity"],
-                "baselineManifestRecord": sqlite_inspection["manifestRecord"],
-                "legacyFreshness": baseline_state.get("legacyFreshness") if baseline_state.get("adopted") else None,
-                "databaseVersion": uuid.uuid4().hex,
-                "databaseWindow": required_window,
-                "estimatedJournalBytes": journal_estimate,
-                "work": sqlite_inspection["work"],
-                "adapters": sqlite_inspection["adapters"],
-                "calendarAdapters": sqlite_inspection["calendarAdapters"],
-                "windows": sqlite_inspection["windows"],
-                "calendarEvidence": sqlite_inspection["calendarEvidence"],
-                "resealEvidence": {
-                    "calendarProviders": calendar_providers,
-                    "baselineManifest": _baseline_manifest_payload(sqlite_inspection["baseline"]),
-                    "expectedInputSHA256": source_checksums,
-                    "calendarEvidence": calendar_evidence_updates,
-                    "databaseWindow": required_window,
-                    "scopedSources": source_updates,
-                    "freshnessSHA256": freshness_sha,
-                    # A published full release without release.json is a valid
-                    # starting point after the ordinary release checks pass.
-                    "legacyCommittedRelease": not (active_release / "release.json").is_file(),
-                },
+            reseal_evidence = {
+                "calendarProviders": calendar_providers,
+                "expectedInputSHA256": source_checksums,
+                "calendarEvidence": calendar_evidence_updates,
+                "scopedSources": scoped_source_updates,
+                "artifactSources": artifact_updates,
+                "freshnessSHA256": freshness_sha,
+                "legacyCommittedRelease": not (active_release / "release.json").is_file(),
             }
-            operation_id = ("scoped-" if scoped_providers else "calendar-") + uuid.uuid4().hex
-            native_result = execute_native_candidate(
-                data_root,
-                active_release,
-                job,
-                operation_id,
-                replacements,
-                allow_active=True,
-            )
+            if artifact_only:
+                from scripts.artifact_reuse_evidence import file_record
+                from scripts.native_incremental_transaction import apply_active_update
+                from scripts.transaction_file_seal import TransactionFileSeal
+
+                database = active_release / "departures.sqlite"
+                identity = TransactionFileSeal.capture_identity(database)
+                expected_active = {
+                    "databaseIdentity": list(identity.identity),
+                    "releaseMetadata": file_record(active_release / "release-metadata.json"),
+                }
+                native_result = {
+                    "journal": str(apply_active_update(
+                        data_root, active_release, "artifact-" + uuid.uuid4().hex, [], replacements,
+                        estimated_journal_bytes=journal_estimate,
+                        apply_rows=lambda _connection: None,
+                        scoped_validation=True,
+                        reseal_evidence=reseal_evidence,
+                        expected_active_baseline=expected_active,
+                    )),
+                    "metrics": {"activeSQLiteCopied": False},
+                    "status": "ACTIVE_UPDATED",
+                }
+            else:
+                job = {
+                    "releaseID": active_release.name,
+                    "baselineReleaseID": sqlite_inspection["releaseID"],
+                    "baselineIdentity": sqlite_inspection["baselineIdentity"],
+                    "baselineManifestRecord": sqlite_inspection["manifestRecord"],
+                    "legacyFreshness": baseline_state.get("legacyFreshness") if baseline_state.get("adopted") else None,
+                    "databaseVersion": uuid.uuid4().hex,
+                    "databaseWindow": required_window,
+                    "estimatedJournalBytes": journal_estimate,
+                    "work": sqlite_inspection["work"],
+                    "adapters": sqlite_inspection["adapters"],
+                    "calendarAdapters": sqlite_inspection["calendarAdapters"],
+                    "windows": sqlite_inspection["windows"],
+                    "calendarEvidence": sqlite_inspection["calendarEvidence"],
+                    "resealEvidence": {
+                        **reseal_evidence,
+                        "baselineManifest": _baseline_manifest_payload(sqlite_inspection["baseline"]),
+                        "databaseWindow": required_window,
+                    },
+                }
+                native_result = execute_native_candidate(
+                    data_root,
+                    active_release,
+                    job,
+                    ("scoped-" if scoped_providers else "calendar-") + uuid.uuid4().hex,
+                    replacements,
+                    allow_active=True,
+                )
             if native_result.get("status") != "ACTIVE_UPDATED":
-                raise RuntimeError("native writer did not update the active release")
+                raise RuntimeError("native writer did not publish the verified incremental update")
             if pointer.resolve(strict=True) != active_release:
                 raise RuntimeError("active release changed during native calendar update")
             return result(
                 "ACTIVE_UPDATED",
-                native_reason,
+                candidate_reason,
                 plan=plan,
                 activeReleaseID=active_release.name,
                 transactionJournal=native_result["journal"],

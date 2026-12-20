@@ -113,6 +113,75 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(report["verifiedSources"]["provider"], {"sha256": old["sha256"]})
         self.assertEqual(report["skippedSources"], skipped)
 
+    def test_registered_artifact_rebuilds_do_not_block_native_scoped_execution(self):
+        plan = self.plan(Operation.SCOPED_UPDATE)
+        plan["artifactOperation"] = "ARTIFACT_REBUILD"
+        plan["artifactSources"] = {
+            "netherlands": {"operation": "ARTIFACT_REBUILD"},
+            "rnv": {"operation": "ARTIFACT_REBUILD"},
+            "swiss": {"operation": "ARTIFACT_REBUILD"},
+            "kyiv-systems": {"operation": "ARTIFACT_REBUILD"},
+            "poland-unavailable": {"operation": "SKIPPED_UNAVAILABLE"},
+        }
+
+        self.assertTrue(orchestrator.artifact_rebuilds_supported(plan))
+        self.assertEqual(
+            set(orchestrator.artifact_rebuild_sources(plan)),
+            {"netherlands", "rnv", "swiss", "kyiv-systems"},
+        )
+        self.assertEqual(orchestrator.eligible_for_scoped_update(plan),
+                         (True, "scoped-update-capabilities-proven"))
+
+        plan["artifactSources"]["vbb"] = {"operation": "ARTIFACT_REBUILD"}
+        self.assertFalse(orchestrator.artifact_rebuilds_supported(plan))
+
+    def test_artifact_only_plan_uses_active_journal_without_sqlite_copy(self):
+        plan = self.plan(Operation.NOOP, artifact_only=True)
+        plan["artifactOperation"] = "ARTIFACT_REBUILD"
+        plan["artifactSources"] = {"kyiv-systems": {"operation": "ARTIFACT_REBUILD"}}
+
+        def prepare(_repository, _release, work_root, _payload, _plan):
+            from scripts.native_incremental_transaction import ArtifactReplacement
+
+            staged = work_root / "prepared-kyiv.json"
+            staged.write_text("{}\n", encoding="utf-8")
+            source = {
+                "sha256": "a" * 64,
+                "size": 2,
+                "status": "verified",
+                "artifactAdapter": "kyiv-systems",
+                "artifactDependencies": "b" * 64,
+            }
+            return [ArtifactReplacement(staged, "stop-data/transit/kyiv-systems.json")], {
+                "kyiv-systems": {
+                    "adapter": "kyiv-systems",
+                    "inputSHA256": "a" * 64,
+                    "dependencySHA256": "b" * 64,
+                    "outputPaths": ["stop-data/transit/kyiv-systems.json"],
+                    "sourceRecord": source,
+                },
+            }
+
+        with mock.patch.dict(os.environ, {"HALTEWECKER_ACTIVATION_DRY_RUN": "0"}), \
+             mock.patch("scripts.incremental_artifact_rebuild.prepare_artifact_rebuilds", side_effect=prepare), \
+             mock.patch.object(orchestrator, "verify_native_readers"), \
+             mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}), \
+             mock.patch("scripts.native_incremental_transaction.apply_active_update",
+                        return_value=self.root / "journal") as writer, \
+             mock.patch.object(orchestrator, "execute_sqlite_plan",
+                               side_effect=AssertionError("SQLite copy ran")), \
+             mock.patch.object(orchestrator, "build_incremental_candidate",
+                               side_effect=AssertionError("release assembly ran")):
+            report = self.run_with_plan(plan)
+
+        self.assertEqual(report["status"], "ACTIVE_UPDATED")
+        self.assertFalse(report["disk"]["activeSQLiteCopied"])
+        self.assertEqual(writer.call_args.args[3], [])
+        self.assertTrue(any(
+            item.target_relative_path == "stop-data/transit/kyiv-systems.json"
+            for item in writer.call_args.args[4]
+        ))
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="haltewecker-phase510-test-")
         self.addCleanup(self.temporary.cleanup)

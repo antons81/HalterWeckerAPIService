@@ -529,6 +529,86 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
         self.assertEqual(json.loads(metadata_path.read_text())["incrementalBuild"]["sources"]["germany"], source)
         self.assertEqual(self.active_row_value(), "old")
 
+    def test_artifact_only_active_update_reseals_receipt_freshness_and_output_evidence(self):
+        metadata_path = self.active / "release-metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        old_sha = "a" * 64
+        new_sha = "b" * 64
+        dependency_sha = "c" * 64
+        metadata["incrementalBuild"]["sources"] = {
+            "fixture": {
+                "sha256": old_sha,
+                "sourceRole": "supplemental-transit-systems",
+                "publishedOutputEvidence": {},
+            },
+        }
+        freshness = self.active / "gtfs-artifacts.json"
+        old_freshness_record = native._sha256(freshness)
+        metadata["incrementalBuild"]["artifactDigests"]["gtfs-artifacts.json"] = {
+            "sha256": old_freshness_record[0], "size": old_freshness_record[1],
+        }
+        metadata_path.write_text(json.dumps(metadata))
+        release_path = self.active / "release.json"
+        release = json.loads(release_path.read_text())
+        release["sourceFreshness"] = {
+            "path": "gtfs-artifacts.json",
+            "sha256": old_freshness_record[0],
+            "size": old_freshness_record[1],
+        }
+        release_path.write_text(json.dumps(release))
+
+        receipt_path = self.root / "receipt.json"
+        receipt_path.write_text(json.dumps({"sources": {
+            "fixture": {"sourceID": "fixture", "sha256": new_sha, "size": 13, "status": "used"},
+        }}))
+        freshness_path = self.root / "freshness.json"
+        freshness_path.write_text(json.dumps({"verifiedSources": {"fixture": {"sha256": new_sha}}}))
+        self.replacement.write_text('{"version":"new"}\n')
+        replacements = [
+            native.ArtifactReplacement(self.replacement, "stop-data/katowice.json"),
+            native.ArtifactReplacement(receipt_path, "stop-data/provenance/input-artifacts.json"),
+            native.ArtifactReplacement(freshness_path, "gtfs-artifacts.json"),
+        ]
+        source_record = {
+            "sha256": new_sha,
+            "size": 13,
+            "status": "verified",
+            "artifactAdapter": "fixture-adapter",
+            "artifactDependencies": dependency_sha,
+            "sourceRole": "supplemental-transit-systems",
+        }
+        evidence = {
+            "artifactSources": {"fixture": {
+                "adapter": "fixture-adapter",
+                "inputSHA256": new_sha,
+                "dependencySHA256": dependency_sha,
+                "outputPaths": ["stop-data/katowice.json"],
+                "sourceRecord": source_record,
+            }},
+            "freshnessSHA256": native._sha256(freshness_path)[0],
+        }
+        database_inode = self.active_database.stat().st_ino
+        journal = native.apply_active_update(
+            self.root, self.active, "artifact-only-reseal", [], replacements,
+            estimated_journal_bytes=1024 * 1024,
+            apply_rows=lambda _connection: None,
+            scoped_validation=True,
+            minimum_free_bytes=0,
+            reseal_evidence=evidence,
+            expected_active_baseline=self.active_baseline_evidence(),
+        )
+
+        sealed = json.loads(metadata_path.read_text())["incrementalBuild"]["sources"]["fixture"]
+        self.assertEqual(sealed["sha256"], new_sha)
+        self.assertTrue(sealed["publishedOutputEvidence"]["artifactReuseVerified"])
+        self.assertEqual(sealed["publishedOutputEvidence"]["artifactEvidence"]["inputSHA256"], new_sha)
+        self.assertEqual(json.loads(freshness.read_text())["verifiedSources"]["fixture"]["sha256"], new_sha)
+        self.assertEqual(json.loads(release_path.read_text())["sourceFreshness"]["sha256"], native._sha256(freshness)[0])
+        self.assertEqual(json.loads((self.active / "stop-data/provenance/input-artifacts.json").read_text())
+                         ["sources"]["fixture"]["sha256"], new_sha)
+        self.assertEqual(self.active_database.stat().st_ino, database_inode)
+        native.rollback_candidate_update(self.root, journal)
+
     def test_bad_calendar_reseal_evidence_recovers_by_rolling_back(self):
         with closing(sqlite3.connect(self.active_database)) as connection:
             connection.executemany(

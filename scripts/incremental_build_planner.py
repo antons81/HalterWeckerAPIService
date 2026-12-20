@@ -1292,7 +1292,7 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
             "artifactOnly": artifact_only,
             "artifactPublicationSupported": True,
             "artifactOnlyPublication": (
-                "INDEPENDENT_SQLITE_STAGING_AND_WHOLE_RELEASE_ASSEMBLY" if artifact_only
+                "JOURNALED_IN_PLACE_ARTIFACT_UPDATE" if artifact_only
                 else "COMBINED_WITH_SQLITE_CANDIDATE" if artifact_changes
                 else "NOT_REQUIRED"
             ),

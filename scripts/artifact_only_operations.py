@@ -279,15 +279,13 @@ def output_paths_for_source(source_id: str, adapter_id: str, repository: Path,
     shared_package_outputs = [
         "stop-data/cities.json",
         "stop-data/manifest.json",
-        "stop-data/transit-radar-cities.json",
-        "stop-data/attributions.json",
     ]
     if adapter_id == "netherlands-stop-packages":
         from scripts.build_stop_packages import nl_city_ids
 
         cities = json.loads((repository / "config/cities.json").read_text(encoding="utf-8"))
         city_ids = sorted(nl_city_ids(cities))
-        return [*shared_package_outputs,
+        return [*shared_package_outputs, "stop-data/transit-radar-cities.json",
                 *[f"stop-data/{directory}/{city_id}.json" for city_id in city_ids
                   for directory in ("stops", "routes", "departures")],
                 *[f"stop-data/transit/city-lines/{city_id}.json" for city_id in city_ids]]
@@ -295,8 +293,7 @@ def output_paths_for_source(source_id: str, adapter_id: str, repository: Path,
         cities = generator_receipt.get("generatedCities", [])
         if not isinstance(cities, list) or any(not isinstance(city, str) or not city for city in cities):
             raise ValueError("RNV artifact receipt has no generated city ownership")
-        return ["stop-data/transit/rnv/network.json", "stop-data/transit-radar-cities.json",
-                *[f"stop-data/transit/city-lines/{city}.json" for city in sorted(set(cities))]]
+        return ["stop-data/transit/rnv/network.json", "stop-data/transit-radar-cities.json"]
     if adapter_id == "vbb-network-index":
         return ["stop-data/transit/vbb", "stop-data/provenance/vbb-calendar"]
     if adapter_id == "swiss-departure-index":

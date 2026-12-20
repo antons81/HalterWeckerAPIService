@@ -281,6 +281,7 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         self.assertEqual(plan["artifactOperation"], "ARTIFACT_REBUILD")
         self.assertTrue(plan["artifactOnly"])
         self.assertEqual(plan["candidateReadiness"], "READY_FOR_ARTIFACT_ONLY_ASSEMBLY")
+        self.assertEqual(plan["artifactOnlyPublication"], "JOURNALED_IN_PLACE_ARTIFACT_UPDATE")
         self.assertTrue(plan["artifactPublicationSupported"])
 
     def test_verified_group_preservation_keeps_independent_scoped_work(self):
@@ -389,6 +390,31 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         self.assertTrue(plan["artifactOnly"])
         self.assertEqual(plan["artifactSources"]["kyiv-systems"]["operation"], "ARTIFACT_REBUILD")
         self.assertFalse(plan["fullRebuildReasons"])
+
+    def test_artifact_output_contract_excludes_unrelated_shared_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            repository = Path(root) / "repository"
+            release = Path(root) / "release"
+            repository.mkdir()
+            release.mkdir()
+            (repository / "config").mkdir()
+            (repository / "config/cities.json").write_text("[]")
+            (repository / "config/swiss-cities.json").write_text(
+                json.dumps([{"id": "zurich"}])
+            )
+
+            netherlands = output_paths_for_source(
+                "netherlands", "netherlands-stop-packages", repository, release, {},
+            )
+            rnv = output_paths_for_source(
+                "rnv", "rnv-network-overlay", repository, release,
+                {"generatedCities": ["mannheim"]},
+            )
+
+        self.assertIn("stop-data/cities.json", netherlands)
+        self.assertIn("stop-data/transit-radar-cities.json", netherlands)
+        self.assertNotIn("stop-data/attributions.json", netherlands)
+        self.assertEqual(rnv, ["stop-data/transit/rnv/network.json", "stop-data/transit-radar-cities.json"])
 
     def test_json_artifact_semantics_are_content_stable_but_keep_geometry_and_metadata(self):
         dependencies = {key: sha(key) for key in ("config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar")}

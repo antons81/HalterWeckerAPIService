@@ -849,6 +849,76 @@ def _reseal_scoped_sources(incremental, updates, freshness, window):
             source["configurationFingerprint"] = incoming.get("configurationFingerprint")
 
 
+def _reseal_artifact_sources(incremental, updates, release: Path) -> None:
+    """Record newly published artifact inputs and outputs in the active baseline."""
+    from scripts.artifact_only_operations import output_inventory
+    from scripts.artifact_reuse_evidence import generator_receipt
+
+    sources = incremental.get("sources")
+    if not isinstance(sources, dict) or not isinstance(updates, dict):
+        raise NativeTransactionError("artifact source evidence is incomplete")
+    for source_id, update in updates.items():
+        source = sources.get(source_id)
+        record = update.get("sourceRecord") if isinstance(update, dict) else None
+        adapter = update.get("adapter") if isinstance(update, dict) else None
+        input_sha = update.get("inputSHA256") if isinstance(update, dict) else None
+        dependency_sha = update.get("dependencySHA256") if isinstance(update, dict) else None
+        paths = update.get("outputPaths") if isinstance(update, dict) else None
+        if (not isinstance(source, dict) or not isinstance(record, dict)
+                or not isinstance(adapter, str) or not isinstance(input_sha, str)
+                or not isinstance(dependency_sha, str) or not isinstance(paths, list)
+                or any(not isinstance(path, str) or not path.startswith("stop-data/") for path in paths)):
+            raise NativeTransactionError(f"{source_id}: artifact reseal evidence is malformed")
+        if record.get("sha256") != input_sha or record.get("artifactDependencies") != dependency_sha:
+            raise NativeTransactionError(f"{source_id}: artifact input evidence differs from planning")
+        receipt = generator_receipt(release, source_id)
+        if receipt.get("sha256") != input_sha:
+            raise NativeTransactionError(f"{source_id}: published artifact receipt checksum differs")
+        relative_paths = [Path(path).relative_to("stop-data").as_posix() for path in paths]
+        try:
+            outputs = output_inventory(release / "stop-data", relative_paths)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise NativeTransactionError(f"{source_id}: rebuilt artifact outputs are invalid") from error
+        published = dict(source.get("publishedOutputEvidence", {}))
+        published.update({
+            "seal": "stop-data",
+            "generatorInputSHA256": input_sha,
+            "artifactEvidenceVerified": True,
+            "artifactReuseVerified": True,
+            "artifactEvidence": {
+                "schemaVersion": 1,
+                "adapter": adapter,
+                "dependencySHA256": dependency_sha,
+                "inputSHA256": input_sha,
+                "outputs": outputs,
+                "calendarEvidence": record.get("calendarEvidence"),
+            },
+        })
+        for key in ("calendarSemantics", "scheduleFingerprint"):
+            if key in record:
+                published[key] = record[key]
+        for key in (
+            "sha256", "size", "status", "dependencies", "configurationFingerprint",
+            "semanticFingerprints", "calendarEvidence", "publishedWindow",
+            "publishedServiceDates", "artifactAdapter", "artifactDependencies",
+            "sourceRole", "timezone", "namespace", "artifactGroup",
+            "rawArtifactSHA256", "rawArtifactSize", "calendarSemantics", "scheduleFingerprint",
+        ):
+            if key in record:
+                source[key] = record[key]
+            elif key in {"calendarEvidence", "publishedWindow", "publishedServiceDates"}:
+                source.pop(key, None)
+        if source_id == "rnv":
+            dependency = receipt.get("rnvDependencyEvidence")
+            if not isinstance(dependency, dict):
+                raise NativeTransactionError("RNV dependency receipt is incomplete")
+            published["rnvDependencyEvidence"] = dependency
+            published["rnvDependencyFingerprint"] = dependency.get("fingerprint")
+            published["rnvBkgMunicipalitySHA256"] = dependency.get("bkgMunicipalitySHA256")
+            published["rnvGatewayURLSHA256"] = dependency.get("gatewayURLSHA256")
+        source["publishedOutputEvidence"] = published
+
+
 def _assert_legacy_release_contract(release: Path) -> None:
     """Accept a committed full release using its ordinary published metadata."""
     from scripts.release_state import read_state
@@ -934,9 +1004,12 @@ def _reseal_active_release(
     scoped_sources = reseal.get("scopedSources", {})
     if not isinstance(scoped_sources, dict):
         raise NativeTransactionError("scoped source evidence is invalid")
+    artifact_sources = reseal.get("artifactSources", {})
+    if not isinstance(artifact_sources, dict):
+        raise NativeTransactionError("artifact source evidence is invalid")
     freshness_record = None
     freshness = None
-    if scoped_sources:
+    if scoped_sources or artifact_sources:
         freshness_path = release / "gtfs-artifacts.json"
         if freshness_path.is_symlink() or not freshness_path.is_file():
             raise NativeTransactionError("scoped freshness manifest is unavailable")
@@ -1127,6 +1200,12 @@ def _reseal_active_release(
                 source["publishedWindow"] = coverage_metadata
             if scoped_sources:
                 _reseal_scoped_sources(incremental, scoped_sources, freshness, coverage_metadata)
+    if artifact_sources:
+        _reseal_artifact_sources(incremental, artifact_sources, release)
+    if freshness_record is not None:
+        if "gtfs-artifacts.json" not in digests:
+            raise NativeTransactionError("source freshness digest is missing")
+        digests["gtfs-artifacts.json"] = freshness_record
     publish_json("release-metadata.json", metadata, "release-metadata-published")
 
     state = read_state(release, release.name)
