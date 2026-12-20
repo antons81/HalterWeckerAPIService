@@ -815,7 +815,7 @@ def artifact_rebuild_sources(plan: dict) -> dict[str, dict]:
 
 
 def artifact_rebuilds_supported(plan: dict) -> bool:
-    supported_sources = {"netherlands", "rnv", "swiss", "kyiv-systems"}
+    supported_sources = {"netherlands", "rnv", "swiss", "vbb", "kyiv-systems"}
     if plan.get("artifactBlockers"):
         return False
     rows = plan.get("artifactSources", {})

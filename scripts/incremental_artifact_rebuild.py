@@ -179,25 +179,38 @@ def _write_receipt(release: Path, output_root: Path, updates: dict[str, dict]) -
     _write_json(output_root / "provenance/input-artifacts.json", current)
 
 
-def _artifact_files(output_root: Path, source_id: str, adapter_id: str,
-                    repository: Path, release: Path, receipt: dict) -> list[tuple[Path, str]]:
+def _artifact_files(source_output: Path, shared_output: Path, source_id: str,
+                    adapter_id: str, repository: Path, release: Path,
+                    receipt: dict) -> list[tuple[Path, str]]:
     paths = output_paths_for_source(source_id, adapter_id, repository, release, receipt)
     files: dict[str, Path] = {}
     for target in paths:
         relative = Path(target).relative_to("stop-data")
-        generated = output_root / relative
-        if generated.is_file() and not generated.is_symlink():
+        generated = None
+        for root in (source_output, shared_output):
+            candidate = root / relative
+            if candidate.is_symlink():
+                raise ArtifactRebuildError("rebuilt artifact output is a symlink")
+            if candidate.exists():
+                generated = candidate
+                break
+        if generated is not None and generated.is_file():
             files[target] = generated
-        elif generated.is_dir() and not generated.is_symlink():
+            continue
+        if generated is not None and generated.is_dir():
+            members = 0
             for item in sorted(generated.rglob("*")):
                 if item.is_symlink():
                     raise ArtifactRebuildError("rebuilt artifact tree contains a symlink")
                 if item.is_file():
+                    members += 1
                     files[(Path(target) / item.relative_to(generated)).as_posix()] = item
-        elif (release / target).is_file() and not (release / target).is_symlink():
+            if members:
+                continue
+        if generated is None and (release / target).is_file() and not (release / target).is_symlink():
             files[target] = release / target
-        else:
-            raise ArtifactRebuildError(f"rebuilt output contract is incomplete: {target}")
+            continue
+        raise ArtifactRebuildError(f"rebuilt output contract is incomplete: {target}")
     return [(path, target) for target, path in sorted(files.items())]
 
 
@@ -244,6 +257,7 @@ def prepare_artifact_rebuilds(
         build_nl_stop_packages,
         build_rnv_assets,
         build_swiss_stop_packages,
+        build_vbb_network_indexes,
         load_cities,
         load_municipalities,
         nl_city_ids,
@@ -275,8 +289,13 @@ def prepare_artifact_rebuilds(
         if not isinstance(source, dict) or not isinstance(config, dict):
             raise ArtifactRebuildError(f"{source_id}: verified artifact configuration is missing")
         adapter_id = config.get("artifactAdapter")
-        if adapter_id not in {"netherlands-stop-packages", "rnv-network-overlay",
-                              "swiss-departure-index", "kyiv-systems"}:
+        if adapter_id not in {
+            "netherlands-stop-packages",
+            "rnv-network-overlay",
+            "swiss-departure-index",
+            "vbb-network-index",
+            "kyiv-systems",
+        }:
             raise ArtifactRebuildError(f"{source_id}: artifact adapter is not executable")
         input_path = _source_path(source, work_root)
         try:
@@ -347,6 +366,10 @@ def prepare_artifact_rebuilds(
             radar_updates.append(("rnv", radar_cities))
             receipt["generatedCities"] = sorted(generated_cities)
             receipt["rnvDependencyEvidence"] = expected_dependencies
+        elif adapter_id == "vbb-network-index":
+            cities = load_cities(repository / "config/cities.json")
+            with zipfile.ZipFile(input_path) as archive:
+                build_vbb_network_indexes(archive, output, cities)
         else:
             validate_kyiv_systems_artifact(input_path)
             target = output / "transit/kyiv-systems.json"
@@ -384,7 +407,8 @@ def prepare_artifact_rebuilds(
         adapter_id = update["adapter"]
         receipt = receipts[source_id]
         for source_path, target in _artifact_files(
-            output_root, source_id, adapter_id, repository, release, receipt,
+            work_root / "artifact-prepared" / source_id, output_root,
+            source_id, adapter_id, repository, release, receipt,
         ):
             previous = replacements.get(target)
             if previous is not None and previous != source_path:

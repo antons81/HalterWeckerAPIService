@@ -120,6 +120,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             "netherlands": {"operation": "ARTIFACT_REBUILD"},
             "rnv": {"operation": "ARTIFACT_REBUILD"},
             "swiss": {"operation": "ARTIFACT_REBUILD"},
+            "vbb": {"operation": "ARTIFACT_REBUILD"},
             "kyiv-systems": {"operation": "ARTIFACT_REBUILD"},
             "poland-unavailable": {"operation": "SKIPPED_UNAVAILABLE"},
         }
@@ -127,12 +128,12 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertTrue(orchestrator.artifact_rebuilds_supported(plan))
         self.assertEqual(
             set(orchestrator.artifact_rebuild_sources(plan)),
-            {"netherlands", "rnv", "swiss", "kyiv-systems"},
+            {"netherlands", "rnv", "swiss", "vbb", "kyiv-systems"},
         )
         self.assertEqual(orchestrator.eligible_for_scoped_update(plan),
                          (True, "scoped-update-capabilities-proven"))
 
-        plan["artifactSources"]["vbb"] = {"operation": "ARTIFACT_REBUILD"}
+        plan["artifactSources"]["unsupported"] = {"operation": "ARTIFACT_REBUILD"}
         self.assertFalse(orchestrator.artifact_rebuilds_supported(plan))
 
     def test_calendar_and_scoped_eligibility_accept_operation_enum_values(self):
