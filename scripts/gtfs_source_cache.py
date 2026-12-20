@@ -161,11 +161,26 @@ def _error_summary(error: BaseException) -> str:
     return type(error).__name__
 
 
-def _copy_http_body(response: object, output: object, headers: Mapping[str, str]) -> None:
+def _copy_http_body(
+    response: object,
+    output: object,
+    headers: Mapping[str, str],
+    digest_builder: object | None = None,
+) -> None:
     """Persist the decoded HTTP representation, not the wire encoding."""
+
+    def copy_chunks(source: object) -> None:
+        while chunk := source.read(1024 * 1024):
+            output.write(chunk)
+            if digest_builder is not None:
+                digest_builder.update(chunk)
+
     content_encoding = headers.get("content-encoding", "").strip().casefold()
     if not content_encoding or content_encoding == "identity":
-        shutil.copyfileobj(response, output)
+        if digest_builder is None:
+            shutil.copyfileobj(response, output)
+        else:
+            copy_chunks(response)
         return
 
     encodings = [item.strip().casefold() for item in content_encoding.split(",") if item.strip()]
@@ -174,7 +189,10 @@ def _copy_http_body(response: object, output: object, headers: Mapping[str, str]
 
     try:
         with gzip.GzipFile(fileobj=response, mode="rb") as decoded:
-            shutil.copyfileobj(decoded, output)
+            if digest_builder is None:
+                shutil.copyfileobj(decoded, output)
+            else:
+                copy_chunks(decoded)
     except (EOFError, gzip.BadGzipFile, zlib.error) as error:
         raise GTFSArchiveError("Invalid gzip HTTP Content-Encoding for GTFS artifact") from error
 
@@ -183,6 +201,7 @@ def validate_gtfs_archive(
     path: Path,
     validator: Callable[[Path], None] | None = None,
     *,
+    precomputed_sha256: str | None = None,
     include_semantic_fingerprints: bool = False,
     semantic_temporary_root: Path | None = None,
     max_semantic_temporary_bytes: int | None = None,
@@ -229,11 +248,18 @@ def validate_gtfs_archive(
                 raise GTFSArchiveError(f"GTFS artifact contains empty file: {name}")
     if validator is not None:
         validator(path)
-    digest_builder = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest_builder.update(chunk)
-    digest = digest_builder.hexdigest()
+    if precomputed_sha256 is not None:
+        if len(precomputed_sha256) != 64 or any(
+            character not in "0123456789abcdef" for character in precomputed_sha256
+        ):
+            raise ValueError("precomputed GTFS checksum is invalid")
+        digest = precomputed_sha256
+    else:
+        digest_builder = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest_builder.update(chunk)
+        digest = digest_builder.hexdigest()
     if semantic_fingerprints is not None:
         semantic_fingerprints["rawZipSHA256"] = digest
         return digest, path.stat().st_size, semantic_fingerprints
@@ -1045,6 +1071,7 @@ class GTFSArtifactCache:
                                     raise
                                 response = error
                             with response:
+                                digest_builder = hashlib.sha256()
                                 status = int(getattr(response, "status", 200))
                                 if not isinstance(response, urllib.error.HTTPError):
                                     observe_http_response("download", response)
@@ -1072,22 +1099,39 @@ class GTFSArtifactCache:
                                         response_headers,
                                     )
                                     return self._checked_result(source_id, artifact, "unchanged", "HTTP 304", state, http_status=304)
-                                _copy_http_body(response, output, response_headers)
+                                _copy_http_body(
+                                    response, output, response_headers, digest_builder,
+                                )
                             output.flush()
                             os.fsync(output.fileno())
                         if minimum_size is not None and candidate.stat().st_size < max(1024, minimum_size // 2):
                             raise ValueError(f"GTFS artifact is smaller than expected for {source_id}")
                         if admit_download is not None and not admit_download(candidate):
                             raise OutsideRequestedWindow(source_id)
-                        # Rejected windows are never published; validate admitted archives fully.
-                        digest, size = validate_gtfs_archive(candidate, validator=check_input)
-                        if valid_cache and digest == state.get("sha256") and size == int(state.get("size", -1)):
+                        digest = digest_builder.hexdigest()
+                        size = candidate.stat().st_size
+                        if (
+                            valid_cache
+                            and isinstance(state, dict)
+                            and state.get("validated") is True
+                            and digest == state.get("sha256")
+                            and size == state.get("size")
+                        ):
                             state = self._mark_source_checked(
                                 state_path,
-                                state or {},
+                                state,
                                 response_headers,
                             )
-                            return self._checked_result(source_id, artifact, "unchanged", "checksum", state, http_status=status)
+                            return self._checked_result(
+                                source_id, artifact, "unchanged", "checksum", state,
+                                http_status=status,
+                            )
+                        # Rejected windows are never published; validate admitted archives fully.
+                        digest, size = validate_gtfs_archive(
+                            candidate,
+                            validator=check_input,
+                            precomputed_sha256=digest,
+                        )
                         new_state = self._state(
                             source_id,
                             _state_url(url, state_url),

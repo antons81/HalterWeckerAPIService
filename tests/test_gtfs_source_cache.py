@@ -317,6 +317,10 @@ class GTFSArtifactCacheTests(unittest.TestCase):
             self.assertEqual(result.status, "updated")
             self.assertEqual(cached.read_bytes()[:4], b"PK\x03\x04")
             self.assertEqual(result.state["size"], source.stat().st_size)
+            self.assertEqual(
+                result.state["sha256"],
+                hashlib.sha256(source.read_bytes()).hexdigest(),
+            )
             with zipfile.ZipFile(cached) as archive:
                 self.assertIn("stops.txt", archive.namelist())
 
@@ -759,6 +763,35 @@ class GTFSArtifactCacheTests(unittest.TestCase):
             self.assertEqual(persisted["sha256"], first.state["sha256"])
             self.assertEqual(persisted["sourceCheckStatus"], "success")
             self.assertIsInstance(persisted["sourceCheckedAt"], str)
+
+    def test_identical_download_reuses_currently_validated_cache_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.zip"
+            write_gtfs(source)
+            cache = GTFSArtifactCache(root / "cache")
+            validation_calls = []
+
+            def validator(path):
+                validation_calls.append(Path(path).name)
+
+            first = cache.resolve("fixture", str(source), validator=validator)
+            validation_calls.clear()
+
+            with patch(
+                "gtfs_source_cache.urllib.request.urlopen",
+                return_value=FakeResponse(source.read_bytes()),
+            ):
+                result = cache.resolve(
+                    "fixture", "https://example.test/fixture.zip",
+                    metadata_probe=False,
+                    validator=validator,
+                )
+
+            self.assertEqual(result.status, "unchanged")
+            self.assertEqual(result.reason, "checksum")
+            self.assertEqual(result.state["sha256"], first.state["sha256"])
+            self.assertEqual(validation_calls, ["current.zip"])
 
     def test_austria_uses_mvo_version_without_downloading_again(self) -> None:
         from datetime import date
