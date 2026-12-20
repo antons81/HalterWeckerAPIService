@@ -356,6 +356,40 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         self.assertTrue(any("kyiv:unified-sqlite-and-dependent-stop-artifacts" in reason
                             for reason in kyiv_plan["fullRebuildReasons"]))
 
+    def test_changed_kyiv_systems_artifact_does_not_require_sqlite_full_rebuild(self):
+        def artifact_source(source_id, adapter_id, *, baseline):
+            value = source(source_id, baseline=baseline, operations=["REUSE", "SCOPED_UPDATE"])
+            value.update({
+                "sourceRole": ADAPTERS[adapter_id].role,
+                "expectsSqlTripOwnership": False,
+                "sqlOwnershipWitness": False,
+                "namespace": {"identifierPrefix": ""},
+                "artifactAdapter": adapter_id,
+                "artifactDependencies": sha("artifact-dependencies"),
+                "artifactOperations": ["REUSE", "CALENDAR_ONLY", "ARTIFACT_REBUILD"] if baseline else None,
+            })
+            if baseline:
+                value["publishedOutputEvidence"] = {
+                    "artifactEvidenceVerified": True,
+                    "artifactReuseVerified": True,
+                }
+            return value
+
+        old = {"kyiv-systems": artifact_source("kyiv-systems", "kyiv-systems", baseline=True)}
+        current = {"kyiv-systems": artifact_source("kyiv-systems", "kyiv-systems", baseline=False)}
+        baseline = Manifest.parse(evidence(old), baseline=True)
+        candidate = Manifest.parse(evidence(current), baseline=False)
+        with patch("scripts.incremental_build_planner.artifact_source_decision", return_value={
+            "operation": "ARTIFACT_REBUILD", "reason": "fixture-change", "blockers": [],
+        }):
+            plan = build_plan(candidate, baseline, set(old), set())
+
+        self.assertEqual(plan["operation"], Operation.NOOP)
+        self.assertEqual(plan["sqliteOperation"], Operation.NOOP)
+        self.assertTrue(plan["artifactOnly"])
+        self.assertEqual(plan["artifactSources"]["kyiv-systems"]["operation"], "ARTIFACT_REBUILD")
+        self.assertFalse(plan["fullRebuildReasons"])
+
     def test_json_artifact_semantics_are_content_stable_but_keep_geometry_and_metadata(self):
         dependencies = {key: sha(key) for key in ("config", "namespace", "ownership", "stops", "shapes", "indexes", "calendar")}
         first = [{"uid": "a", "label": "Central", "lat": 50.4, "lon": 30.5, "type": 0}]

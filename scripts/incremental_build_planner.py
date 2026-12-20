@@ -1263,7 +1263,7 @@ def build_plan(candidate: Manifest, baseline: Manifest | None, inventory: set[st
     if artifact_changes and not artifact_blockers:
         changed_kyiv_artifacts = {
             key for key, value in artifact_decisions.items()
-            if key in {"kyiv", "kyiv-systems", "kyiv:supplemental-stop-catalog"}
+            if key in {"kyiv", "kyiv:supplemental-stop-catalog"}
             and value.get("operation") in {"ARTIFACT_REBUILD", "CALENDAR_ONLY"}
         }
         if changed_kyiv_artifacts:
