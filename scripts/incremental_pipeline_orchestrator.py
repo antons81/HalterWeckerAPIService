@@ -1049,7 +1049,7 @@ def _run_with_stable_baseline(args) -> dict:
     window_start, window_through = calendar_window[0], calendar_window[-1]
     provider_ids = tuple(item for item in args.provider_ids.split(",") if item)
     runtime_ids = tuple(item for item in args.runtime_provider_ids.split(",") if item)
-    if not provider_ids or not runtime_ids:
+    if not provider_ids:
         return result("FULL_FALLBACK", "incremental-provider-selection-is-empty")
 
     with workspace(args.workspace_parent, ".phase510-upstream-") as (work_root, _lease):

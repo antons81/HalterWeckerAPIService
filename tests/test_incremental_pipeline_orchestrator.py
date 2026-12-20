@@ -360,6 +360,26 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertEqual(report["status"], "NOOP")
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
 
+    def test_unified_sqlite_scope_accepts_no_runtime_provider_shards(self):
+        args = self.args()
+        args.runtime_provider_ids = ""
+        with mock.patch.object(self, "args", return_value=args):
+            report = self.run_with_plan(
+                self.plan(Operation.NOOP),
+                extra_patches=(
+                    mock.patch.object(
+                        orchestrator, "execute_sqlite_plan",
+                        side_effect=AssertionError("SQLite staging ran"),
+                    ),
+                    mock.patch.object(
+                        orchestrator, "build_incremental_candidate",
+                        side_effect=AssertionError("release assembly ran"),
+                    ),
+                ),
+            )
+        self.assertEqual(report["status"], "NOOP")
+        self.assertEqual(self.pointer.resolve(), self.active.resolve())
+
     def test_noop_with_full_rebuild_reason_falls_back_before_staging(self):
         plan = self.plan(Operation.NOOP)
         plan["fullRebuildReasons"] = ["provider-ownership-witness-missing"]
