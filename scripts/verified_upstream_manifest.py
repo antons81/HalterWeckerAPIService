@@ -187,6 +187,9 @@ def collect_online(args, workspace: Path) -> dict:
     os.environ["HALTEWECKER_UPSTREAM_VERIFICATION"] = "1"
     os.environ["HALTEWECKER_UPSTREAM_VALID_FROM"] = args.valid_from
     os.environ["HALTEWECKER_UPSTREAM_VALID_THROUGH"] = args.valid_through
+    artifact_reference = getattr(args, "artifact_reference_date", None)
+    if artifact_reference is not None:
+        os.environ["HALTEWECKER_UPSTREAM_ARTIFACT_REFERENCE_DATE"] = artifact_reference.isoformat()
     isolate_provider_failures = os.environ.get("HALTEWECKER_INCREMENTAL_INPUT_ISOLATION") == "1"
     austrian_command = [
         sys.executable, "-B", str(REPO / "scripts/download_austrian_gtfs.py"),
@@ -519,7 +522,7 @@ def merge_group_fields(source_id: str, configs: dict) -> dict:
     return {"mergeGroup": group, "mergeGroupMembers": members}
 
 
-def verify_source(key, entry, configs, root, window, previous, dependencies):
+def verify_source(key, entry, configs, root, window, previous, dependencies, *, output_window=None):
     config = configs[key]
     options = config.get("source", {})
     role, expects_sql = source_role(key, config)
@@ -775,6 +778,8 @@ def verify_source(key, entry, configs, root, window, previous, dependencies):
            if "rawArtifactSHA256" in extra_provenance else {}),
         "semanticChange": change_classification,
         "requiredWindow": required, "coverage": coverage, "calendarEvidence": calendar_evidence,
+        **({"artifactOutputWindow": {"validFrom": output_window.start.isoformat(),
+                                     "validThrough": output_window.end.isoformat()}} if output_window else {}),
         "validation": "passed",
         "fileIdentity": entry.get("fileIdentity"),
         "cacheReuseStatus": cache_status(entry),
@@ -955,7 +960,20 @@ def build_manifest(
         )
         try:
             with OperationMonitor("verify-upstream-source", stage="incremental-preflight", provider_id=key):
-                verified = verify_source(key, entry, configs, root, window, previous_sources.get(key), dependencies)
+                source_window = window
+                output_window = None
+                adapter = adapter_for_source(key, configs[key])
+                reference = getattr(args, "artifact_reference_date", None)
+                if adapter is not None and reference is not None:
+                    from scripts.artifact_only_operations import artifact_calendar_windows
+
+                    ranges = artifact_calendar_windows(adapter, reference)
+                    if ranges is not None:
+                        output_window = Window(*ranges[0])
+                        source_window = Window(*ranges[1])
+                window_options = {"output_window": output_window} if output_window else {}
+                verified = verify_source(key, entry, configs, root, source_window,
+                                         previous_sources.get(key), dependencies, **window_options)
         except CalendarCoverageUnproven as error:
             if not optional:
                 reason = f"preserved-stale-calendar-{error.coverage_status}"

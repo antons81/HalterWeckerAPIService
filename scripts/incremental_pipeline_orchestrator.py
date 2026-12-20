@@ -112,6 +112,7 @@ def plan_diagnostics(plan: dict, payload: dict, inventory: set[str]) -> dict:
                 "classification": payload.get("skippedSources", {}).get(key, {}).get("classification"),
                 "publishedOutputVerified": row.get("publishedOutputVerified"),
                 "calendarCoverageStatus": (row.get("calendarCoverage") or {}).get("status"),
+                "artifactOutputWindow": payload.get("sources", {}).get(key, {}).get("artifactOutputWindow"),
                 "blockers": [safe_exception_detail(ValueError(str(value)))
                              for value in row.get("blockers", [])],
             }
@@ -198,6 +199,7 @@ def workspace_environment(directory: Path):
         "HALTEWECKER_UPSTREAM_VERIFICATION",
         "HALTEWECKER_UPSTREAM_VALID_FROM",
         "HALTEWECKER_UPSTREAM_VALID_THROUGH",
+        "HALTEWECKER_UPSTREAM_ARTIFACT_REFERENCE_DATE",
         "HALTEWECKER_INCREMENTAL_INPUT_ISOLATION",
     )
     original_environment = {
@@ -1008,6 +1010,7 @@ def _run_with_stable_baseline(args) -> dict:
             baseline=active_release,
             valid_from=window_start.isoformat(),
             valid_through=window_through.isoformat(),
+            artifact_reference_date=reference_date,
             workspace_parent=args.workspace_parent,
             seed_cache=args.seed_cache,
             seed_kyiv_cache=args.seed_kyiv_cache,

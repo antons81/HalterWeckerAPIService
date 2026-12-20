@@ -7,7 +7,7 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -139,7 +139,18 @@ def dutch_window(release: Path, repository: Path, required: Window, checksum: st
 
 def vbb_window(root: Path, repository: Path, required: Window) -> Window | None:
     from scripts.build_stop_packages import transit_radar_configurations
+    from scripts.artifact_only_operations import ADAPTERS, artifact_calendar_windows
 
+    # The generator consumes the previous service day for trips after midnight,
+    # but publishes only the three actual target days.
+    adapter = ADAPTERS["vbb-network-index"]
+    validation_offsets = adapter.validation_day_offsets
+    output_offsets = adapter.output_day_offsets
+    output_window = required
+    if validation_offsets and output_offsets and (required.end - required.start).days == validation_offsets[1] - validation_offsets[0]:
+        reference = required.start - timedelta(days=validation_offsets[0])
+        ranges = artifact_calendar_windows(adapter, reference)
+        output_window = Window(*ranges[0])
     cities = json.loads((repository / "config/cities.json").read_text(encoding="utf-8"))
     expected = {
         str(city["id"]) for city in cities if city.get("transitRadar")
@@ -154,7 +165,7 @@ def vbb_window(root: Path, repository: Path, required: Window) -> Window | None:
             return None
         covered = {date.fromisoformat(day) for day in proof["coveredDates"]}
         hours = proof["hourlyPackages"]
-        if not covers_dates(covered, required) or not hours:
+        if not covers_dates(covered, output_window) or not hours:
             return None
         if any(not isinstance(hour, str) or not re.fullmatch(r"[0-9]{8}-[0-9]{2}", hour)
                or not (folder / f"{hour}.json").is_file() for hour in hours):

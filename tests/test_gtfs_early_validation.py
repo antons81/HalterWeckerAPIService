@@ -90,6 +90,21 @@ class EarlyGTFSValidationTests(unittest.TestCase):
             with self.assertRaises(CalendarCoverageUnproven):
                 rail(path)
 
+    def test_artifact_validation_uses_generator_window_and_preserves_sqlite_window(self):
+        from scripts.gtfs_early_validation import make_validator
+        values = {"HALTEWECKER_UPSTREAM_VERIFICATION": "1",
+                  "HALTEWECKER_UPSTREAM_VALID_FROM": "2026-12-14",
+                  "HALTEWECKER_UPSTREAM_VALID_THROUGH": "2027-01-03",
+                  "HALTEWECKER_UPSTREAM_ARTIFACT_REFERENCE_DATE": "2026-12-19"}
+        with patch.dict(os.environ, values), patch("scripts.gtfs_early_validation.validate_timetable", return_value={}) as validate:
+            for provider, start, days in (("swiss", date(2026, 12, 18), 3),
+                                           ("netherlands", date(2026, 12, 19), 3),
+                                           ("vbb", date(2026, 12, 18), 4),
+                                           ("germany", date(2026, 12, 14), 21)):
+                make_validator(provider, timezone_name="Europe/Berlin")(self.root / "unused.zip")
+                self.assertEqual(validate.call_args.kwargs["today"], start)
+                self.assertEqual(validate.call_args.kwargs["days"], days)
+
     def test_unchanged_feed_refreshes_calendar_window_without_rescanning_stop_times(self):
         calendar = (
             "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"

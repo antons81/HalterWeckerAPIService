@@ -496,6 +496,19 @@ def make_validator(source_id, *, timezone_name, cities=(), find_cities=None, age
         if os.environ.get("HALTEWECKER_UPSTREAM_VERIFICATION") == "1":
             start = date.fromisoformat(os.environ["HALTEWECKER_UPSTREAM_VALID_FROM"])
             end = date.fromisoformat(os.environ["HALTEWECKER_UPSTREAM_VALID_THROUGH"])
+            artifact_reference = os.environ.get("HALTEWECKER_UPSTREAM_ARTIFACT_REFERENCE_DATE")
+            if artifact_reference:
+                try:
+                    from .artifact_only_operations import ADAPTERS, artifact_calendar_windows, load_artifact_source_registry
+                except ImportError:
+                    from artifact_only_operations import ADAPTERS, artifact_calendar_windows, load_artifact_source_registry
+
+                registry = load_artifact_source_registry(Path(__file__).resolve().parents[1])
+                config = registry.get(source_id)
+                if config is not None:
+                    ranges = artifact_calendar_windows(ADAPTERS[config["artifactAdapter"]], date.fromisoformat(artifact_reference))
+                    if ranges is not None:
+                        start, end = ranges[1]
             check_days = (end - start).days + 1
             if not 1 <= check_days <= 31:
                 raise ValueError("invalid upstream verification window")

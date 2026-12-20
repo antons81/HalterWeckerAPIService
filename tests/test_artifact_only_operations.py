@@ -4,12 +4,14 @@ import json
 import sqlite3
 import tempfile
 from contextlib import closing
+from datetime import date
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts.artifact_only_operations import (
     ADAPTERS,
+    artifact_calendar_windows,
     classify_artifact_operation,
     configured_artifact_sources,
     json_artifact_semantic_fingerprints,
@@ -57,6 +59,16 @@ class ArtifactOnlyOperationTests(unittest.TestCase):
         ))
         self.assertEqual(matrix["kyiv"]["scopedImplementation"], "unsupported")
         self.assertNotEqual(matrix["kyiv"]["role"], "not-applicable")
+
+    def test_rolling_artifact_windows_match_existing_generators(self):
+        reference = date(2026, 12, 19)
+        swiss = (date(2026, 12, 18), date(2026, 12, 20))
+        target = (date(2026, 12, 19), date(2026, 12, 21))
+        self.assertEqual(artifact_calendar_windows(ADAPTERS["swiss-departure-index"], reference), (swiss, swiss))
+        self.assertEqual(artifact_calendar_windows(ADAPTERS["netherlands-stop-packages"], reference), (target, target))
+        self.assertEqual(artifact_calendar_windows(ADAPTERS["vbb-network-index"], reference),
+                         (target, (date(2026, 12, 18), date(2026, 12, 21))))
+        self.assertIsNone(artifact_calendar_windows(ADAPTERS["kyiv-external-package"], reference))
 
     def test_kyiv_sqlite_board_requires_ownership_and_radar_contract(self):
         with tempfile.TemporaryDirectory() as temporary:

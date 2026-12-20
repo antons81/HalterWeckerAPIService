@@ -7,6 +7,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,8 @@ class ArtifactAdapter:
     configuration: tuple[str, ...]
     calendar_mode: str
     operations: tuple[str, ...] = ("REUSE", "ARTIFACT_REBUILD")
+    output_day_offsets: tuple[int, int] | None = None
+    validation_day_offsets: tuple[int, int] | None = None
 
 
 ADAPTERS = {
@@ -36,6 +39,7 @@ ADAPTERS = {
         ("build_stop_packages.py", "gtfs_early_validation.py", "gtfs_csv.py"),
         ("config/cities.json",), "DATED_SCHEDULE",
         ("REUSE", "CALENDAR_ONLY", "ARTIFACT_REBUILD"),
+        output_day_offsets=(0, 2),
     ),
     "rnv-network-overlay": ArtifactAdapter(
         "rnv-network-overlay", "rnv-network-overlay",
@@ -48,12 +52,14 @@ ADAPTERS = {
         ("build_stop_packages.py", "build_swiss_departure_index.py", "gtfs_csv.py"),
         ("config/swiss-cities.json",), "DATED_SCHEDULE",
         ("REUSE", "CALENDAR_ONLY", "ARTIFACT_REBUILD"),
+        output_day_offsets=(-1, 1),
     ),
     "vbb-network-index": ArtifactAdapter(
         "vbb-network-index", "vbb-network-overlay",
         ("build_stop_packages.py", "gtfs_csv.py"),
         ("config/cities.json",), "ROLLING_CALENDAR",
         ("REUSE", "CALENDAR_ONLY", "ARTIFACT_REBUILD"),
+        output_day_offsets=(0, 2), validation_day_offsets=(-1, 2),
     ),
     "kyiv-systems": ArtifactAdapter(
         "kyiv-systems", "supplemental-transit-systems",
@@ -174,6 +180,17 @@ def configured_artifact_adapters(repository: Path, provider_registry: dict[str, 
             "timezone": config.get("timezone"),
         }
     return result
+
+
+def artifact_calendar_windows(adapter: ArtifactAdapter, reference: date) -> tuple[tuple[date, date], tuple[date, date]] | None:
+    """Use the calendar ranges emitted by each existing artifact generator."""
+    if adapter.output_day_offsets is None:
+        return None
+    output = tuple(reference + timedelta(days=offset) for offset in adapter.output_day_offsets)
+    validation = tuple(reference + timedelta(days=offset) for offset in (
+        adapter.validation_day_offsets or adapter.output_day_offsets
+    ))
+    return output, validation
 
 
 def output_contract_for_adapter(adapter_id: str, repository: Path) -> tuple[str, ...]:

@@ -320,6 +320,19 @@ class VerifiedUpstreamTests(unittest.TestCase):
         self.assertEqual(result["calendarEvidence"]["rawSHA256"], checksum)
         self.assertEqual(result["calendarEvidence"]["noServiceDates"], ["2026-11-29"])
 
+    def test_vbb_input_includes_previous_service_day_without_claiming_extra_output_day(self):
+        configs = {"vbb": {"kind": "artifact", "artifactAdapter": "vbb-network-index",
+                           "source": {"classification": "required"}, "timezone": "Europe/Berlin"}}
+        input_window = Window(date(2026, 12, 18), date(2026, 12, 21))
+        output_window = Window(date(2026, 12, 19), date(2026, 12, 21))
+        with patch.object(builder, "artifact_validation_cities", return_value=([], None)):
+            verified = builder.verify_source("vbb", self.receipt("vbb-window"), configs, self.root,
+                                             input_window, None, self.dependencies, output_window=output_window)
+        self.assertEqual(verified["requiredWindow"], {"validFrom": "2026-12-18", "validThrough": "2026-12-21"})
+        self.assertEqual(verified["artifactOutputWindow"], {"validFrom": "2026-12-19", "validThrough": "2026-12-21"})
+        self.assertTrue(verified["calendarEvidence"]["complete"])
+        Manifest.parse(evidence({"vbb": verified}), baseline=False)
+
     def test_calendar_evidence_must_match_archive_and_requested_window(self):
         result = self.verify(self.receipt())
         payload = evidence({"germany": result})
