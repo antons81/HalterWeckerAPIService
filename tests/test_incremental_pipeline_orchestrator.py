@@ -135,6 +135,28 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         plan["artifactSources"]["vbb"] = {"operation": "ARTIFACT_REBUILD"}
         self.assertFalse(orchestrator.artifact_rebuilds_supported(plan))
 
+    def test_calendar_and_scoped_eligibility_accept_operation_enum_values(self):
+        calendar_plan = self.plan(Operation.CALENDAR_ONLY)
+        calendar_plan["sources"] = {
+            "germany": {"effectiveWork": Operation.CALENDAR_ONLY},
+            "unchanged": {"effectiveWork": Operation.REUSE},
+        }
+        self.assertEqual(
+            orchestrator.eligible_for_calendar_only(calendar_plan),
+            (True, "calendar-only-capabilities-proven"),
+        )
+
+        scoped_plan = self.plan(Operation.SCOPED_UPDATE)
+        scoped_plan["sources"] = {
+            "germany": {"effectiveWork": Operation.SCOPED_UPDATE},
+            "unchanged": {"effectiveWork": Operation.REUSE},
+            "calendar": {"effectiveWork": Operation.CALENDAR_ONLY},
+        }
+        self.assertEqual(
+            orchestrator.eligible_for_scoped_update(scoped_plan),
+            (True, "scoped-update-capabilities-proven"),
+        )
+
     def test_artifact_only_plan_uses_active_journal_without_sqlite_copy(self):
         plan = self.plan(Operation.NOOP, artifact_only=True)
         plan["artifactOperation"] = "ARTIFACT_REBUILD"

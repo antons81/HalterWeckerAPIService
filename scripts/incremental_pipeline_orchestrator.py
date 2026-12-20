@@ -792,6 +792,10 @@ def operation_counts(plan: dict) -> dict[str, int]:
     return counts
 
 
+def operation_name(operation: object) -> str:
+    return operation.value if isinstance(operation, Operation) else str(operation)
+
+
 def reusable_or_preserved_artifacts(plan: dict) -> bool:
     if plan.get("artifactOperation") not in {"REUSE", "NOT_APPLICABLE", "PRESERVED_STALE", "SKIPPED_UNAVAILABLE", None}:
         return False
@@ -846,9 +850,9 @@ def eligible_for_calendar_only(plan: dict) -> tuple[bool, str]:
         Operation.SKIPPED_UNAVAILABLE.value,
     }
     unsupported = sorted({
-        str(row.get("effectiveWork", row.get("operation", "UNKNOWN")))
+        operation_name(row.get("effectiveWork", row.get("operation", "UNKNOWN")))
         for row in plan.get("sources", {}).values()
-        if str(row.get("effectiveWork", row.get("operation", "UNKNOWN"))) not in allowed
+        if operation_name(row.get("effectiveWork", row.get("operation", "UNKNOWN"))) not in allowed
     })
     if unsupported:
         return False, "unsupported-provider-work:" + ",".join(unsupported)
@@ -877,7 +881,7 @@ def eligible_for_scoped_update(plan: dict) -> tuple[bool, str]:
         Operation.SKIPPED_UNAVAILABLE.value,
     }
     work = {
-        str(row.get("effectiveWork", row.get("operation", "UNKNOWN")))
+        operation_name(row.get("effectiveWork", row.get("operation", "UNKNOWN")))
         for row in plan.get("sources", {}).values()
     }
     unsupported = sorted(work - allowed)
