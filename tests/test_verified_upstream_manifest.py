@@ -257,6 +257,10 @@ class VerifiedUpstreamTests(unittest.TestCase):
         self.assertEqual((copy / "bkg" / municipality_name).read_bytes(), municipality_cache.read_bytes())
         self.assertFalse(municipality_cache.samefile(copy / "bkg" / municipality_name))
         self.assertTrue((copy / "germany/.lock").is_file())
+        seeded_cache = cache.state("germany")
+        self.assertEqual(seeded_cache["fileIdentity"], cache._file_identity(copy / "germany/current.zip"))
+        with patch("scripts.gtfs_source_cache.validate_gtfs_archive", side_effect=AssertionError):
+            self.assertTrue(cache.validate_cached_archive("germany"))
         state_file = head.path.with_name("state.json")
         original_state = state_file.read_bytes()
         validator = lambda path: builder.validate_timetable(
@@ -284,6 +288,26 @@ class VerifiedUpstreamTests(unittest.TestCase):
         stale = self.verify(old | {"status": fallback.status})
         self.assertEqual(stale["status"], "preserved-stale")
         self.assertEqual(head.path.read_bytes(), Path(old["path"]).read_bytes())
+
+    def test_cache_seed_does_not_trust_digest_when_archive_changed(self):
+        source = self.root / "source-cache"
+        destination = self.root / "isolated"
+        active = GTFSArtifactCache(source)
+        receipt = self.receipt()
+        with patch("scripts.gtfs_source_cache.urllib.request.urlopen", return_value=FakeResponse(
+            Path(receipt["path"]).read_bytes(), headers={"ETag": '"stable"'},
+        )):
+            active.resolve("germany", "https://example.test/gtfs", metadata_probe=False)
+
+        archive = source / "germany/current.zip"
+        original = archive.read_bytes()
+        archive.write_bytes(bytes([original[0] ^ 0xFF]) + original[1:])
+        builder.cache_seed(source, destination)
+
+        seeded = GTFSArtifactCache(destination)
+        state = seeded.state("germany")
+        self.assertNotIn("fileIdentity", state)
+        self.assertFalse(seeded.validate_cached_archive("germany"))
 
     def test_isolated_cache_seed_keeps_configured_annual_components_only(self):
         source = self.root / "production-cache"

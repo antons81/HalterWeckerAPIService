@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from http.client import HTTPException
 from contextlib import closing
@@ -45,7 +46,7 @@ from scripts.gtfs_early_validation import (
     validate_calendar_window, validation_contract,
 )
 from scripts.gtfs_source_cache import validate_gtfs_archive
-from scripts.pipeline_observability import OperationMonitor, emit_event
+from scripts.pipeline_observability import OperationMonitor, ProgressReporter, emit_event
 from scripts.incremental_build_planner import Manifest, Window, load_baseline, read_object
 from scripts.incremental_unified_sqlite import REPO, source_registry
 from scripts.normalized_provider_artifact import (
@@ -87,6 +88,107 @@ def adapter_source_ids(repository: Path, adapter_ids: set[str]) -> dict[str, str
 
 def cache_seed(source: Path, destination: Path, source_ids: set[str] | None = None) -> None:
     """Copy only cache heads and validators. Never share a writable inode."""
+
+    def file_identity(path: Path) -> dict[str, int]:
+        value = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(value.st_mode):
+            raise ValueError("cache seed input is not a regular file")
+        return {
+            "device": value.st_dev,
+            "inode": value.st_ino,
+            "size": value.st_size,
+            "mtimeNs": value.st_mtime_ns,
+            "ctimeNs": value.st_ctime_ns,
+        }
+
+    def copy_cache_head(archive: Path, state_path: Path, target: Path, provider_id: str) -> None:
+        if archive.is_symlink() or state_path.is_symlink():
+            emit_event("PROGRESS", operation="seed-raw-cache", stage="incremental-preflight",
+                       provider_id=provider_id, details={"status": "SKIP", "reason": "symlink-input"})
+            return
+
+        started = time.monotonic()
+        emit_event("START", operation="seed-raw-cache", stage="incremental-preflight",
+                   provider_id=provider_id)
+        archive_identity_before = file_identity(archive)
+        state_identity_before = file_identity(state_path)
+        state_bytes = state_path.read_bytes()
+        try:
+            state_value = json.loads(state_bytes)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            state_value = None
+
+        target_archive = target / archive.name
+        descriptor, temporary_name = tempfile.mkstemp(prefix=".cache-seed-", dir=target)
+        temporary_archive = Path(temporary_name)
+        copied_digest = hashlib.sha256()
+        copied_size = 0
+        progress = ProgressReporter("seed-raw-cache", stage="incremental-preflight",
+                                    provider_id=provider_id, artifact="current.zip")
+        try:
+            with os.fdopen(descriptor, "wb") as target_file:
+                with archive.open("rb") as source_file:
+                    while True:
+                        chunk = source_file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        target_file.write(chunk)
+                        copied_digest.update(chunk)
+                        copied_size += len(chunk)
+                        progress(copied_size, archive_identity_before["size"], 0, 1)
+                target_file.flush()
+                os.fsync(target_file.fileno())
+
+            archive_identity_after = file_identity(archive)
+            state_identity_after = file_identity(state_path)
+            if (archive_identity_before != archive_identity_after
+                    or state_identity_before != state_identity_after):
+                temporary_archive.unlink(missing_ok=True)
+                emit_event("PROGRESS", operation="seed-raw-cache", stage="incremental-preflight",
+                           provider_id=provider_id,
+                           elapsed_seconds=time.monotonic() - started,
+                           details={"status": "SKIP", "reason": "source-changed-during-copy"})
+                return
+
+            os.replace(temporary_archive, target_archive)
+            copied_sha256 = copied_digest.hexdigest()
+            reused_validation = (
+                isinstance(state_value, dict)
+                and state_value.get("validated") is True
+                and state_value.get("sha256") == copied_sha256
+                and state_value.get("size") == copied_size
+                and copied_size == archive_identity_after["size"]
+            )
+            if isinstance(state_value, dict):
+                seeded_state = dict(state_value)
+                if reused_validation:
+                    seeded_state["fileIdentity"] = file_identity(target_archive)
+                else:
+                    seeded_state.pop("fileIdentity", None)
+                encoded_state = (json.dumps(seeded_state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            else:
+                encoded_state = state_bytes
+
+            state_descriptor, temporary_state_name = tempfile.mkstemp(prefix=".state-seed-", dir=target)
+            temporary_state = Path(temporary_state_name)
+            try:
+                with os.fdopen(state_descriptor, "wb") as output:
+                    output.write(encoded_state)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary_state, target / state_path.name)
+            finally:
+                temporary_state.unlink(missing_ok=True)
+
+            (target / ".lock").touch()
+            progress(copied_size, copied_size, 1, 1)
+            emit_event("PASS", operation="seed-raw-cache", stage="incremental-preflight",
+                       provider_id=provider_id, elapsed_seconds=time.monotonic() - started,
+                       details={"copiedBytes": copied_size,
+                                "reusedValidatedDigest": reused_validation})
+        finally:
+            temporary_archive.unlink(missing_ok=True)
+
     configured_ids = source_ids or set()
     for parent in (Path("."), Path("austria")):
         folder = source / parent
@@ -112,10 +214,8 @@ def cache_seed(source: Path, destination: Path, source_ids: set[str] | None = No
             if not archive.is_file() or not state.is_file():
                 continue
             target = destination / parent / entry.name
-            target.mkdir(parents=True)
-            shutil.copyfile(archive, target / archive.name)
-            shutil.copyfile(state, target / state.name)
-            (target / ".lock").touch()
+            target.mkdir(parents=True, exist_ok=True)
+            copy_cache_head(archive, state, target, entry.name)
     from scripts.build_stop_packages import BKG_MUNICIPALITIES_URL
 
     municipality_name = "municipalities-" + hashlib.sha256(
@@ -866,10 +966,7 @@ def build_manifest(
         records = collect_local(root)
     else:
         require_online_configuration(args)
-        try:
-            records = collect_online(args, workspace)
-        except Exception as error:
-            raise ValueError(f"online collectors failed ({type(error).__name__}); see source status logs") from None
+        records = collect_online(args, workspace)
     extra = records.keys() - configs.keys()
     missing = configs.keys() - records.keys()
     if preserve_required_source_failures:

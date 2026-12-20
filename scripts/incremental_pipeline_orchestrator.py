@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import traceback
 import uuid
 from contextlib import closing, contextmanager
 from datetime import date, datetime
@@ -184,6 +185,26 @@ def safe_exception_detail(error: Exception) -> str:
         detail,
     )
     return detail[:240] or "<empty>"
+
+
+def safe_exception_diagnostics(error: Exception) -> list[dict[str, object]]:
+    diagnostics = []
+    current: BaseException | None = error
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited and len(diagnostics) < 8:
+        visited.add(id(current))
+        frames = traceback.extract_tb(current.__traceback__) if current.__traceback__ else []
+        detail_error = current if isinstance(current, Exception) else Exception(str(current))
+        diagnostics.append({
+            "type": type(current).__name__,
+            "detail": safe_exception_detail(detail_error),
+            "frames": [
+                {"file": Path(frame.filename).name, "line": frame.lineno, "function": frame.name}
+                for frame in frames[-12:]
+            ],
+        })
+        current = current.__cause__ or current.__context__
+    return diagnostics
 
 
 @contextmanager
@@ -1029,7 +1050,9 @@ def _run_with_stable_baseline(args) -> dict:
                     recovered_baseline=recovered_baseline,
                 )
         except Exception as error:
-            raise RuntimeError(f"verified-upstream-inputs-failed:{type(error).__name__}") from None
+            raise RuntimeError(
+                f"verified-upstream-inputs-failed:{type(error).__name__}:{safe_exception_detail(error)}"
+            ) from error
 
         attach_input_paths(payload, records)
         inputs_path = work_root / "planner-inputs.json"
@@ -1290,7 +1313,7 @@ def persist_final_outcome(args, report: dict) -> None:
     persist_plan_diagnostics(args.diagnostics_directory, args.release_id, {
         key: report.get(key) for key in (
             "status", "reason", "sqliteOperation", "artifactOperation",
-            "providerOperationCounts", "activeReleaseID",
+            "providerOperationCounts", "activeReleaseID", "errorDiagnostics",
         )
     }, outcome=True)
 
@@ -1313,6 +1336,7 @@ def main() -> int:
     except Exception as error:
         detail = safe_exception_detail(error)
         report = result("FAIL", f"{type(error).__name__}:{detail}")
+        report["errorDiagnostics"] = safe_exception_diagnostics(error)
         persist_final_outcome(args, report)
         write_json_atomic(args.result, report)
         print("[EarlyIncremental] " + json.dumps(report, sort_keys=True), file=sys.stderr, flush=True)

@@ -48,6 +48,21 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertNotIn("hidden", detail)
         self.assertNotIn("secret-value", detail)
 
+    def test_error_diagnostics_keep_sanitized_cause_and_source_location(self):
+        try:
+            try:
+                raise KeyError("provider_field")
+            except KeyError as cause:
+                raise RuntimeError("collector failed https://example.test/feed?token=hidden") from cause
+        except RuntimeError as error:
+            diagnostics = orchestrator.safe_exception_diagnostics(error)
+
+        self.assertEqual([item["type"] for item in diagnostics], ["RuntimeError", "KeyError"])
+        self.assertIn("collector failed <url>", diagnostics[0]["detail"])
+        self.assertEqual(diagnostics[1]["detail"], "'provider_field'")
+        self.assertNotIn("hidden", json.dumps(diagnostics))
+        self.assertTrue(all(item["frames"] for item in diagnostics))
+
     def test_plan_only_persists_blockers_and_skip_reasons_before_workspace_cleanup(self):
         plan = self.plan(Operation.SCOPED_UPDATE)
         plan["artifactBlockers"] = ["group:artifact-group-member-capability-unproven:provider"]
@@ -64,6 +79,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
                 mock.patch.object(orchestrator, "execute_native_candidate", side_effect=AssertionError("writer ran")),
             ))
         self.assertEqual(report["status"], "PLAN_ONLY")
+        report["errorDiagnostics"] = [{"type": "KeyError", "detail": "provider_field", "frames": []}]
         saved = json.loads((args.diagnostics_directory / f"{args.release_id}.plan.json").read_text())
         self.assertEqual(saved["artifactBlockers"], plan["artifactBlockers"])
         self.assertEqual(saved["skippedSources"]["previous"]["reason"], "optional-calendar-partial")
@@ -73,6 +89,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         orchestrator.persist_final_outcome(args, report)
         saved = json.loads((args.diagnostics_directory / f"{args.release_id}.plan.json").read_text())
         self.assertEqual(saved["outcome"]["status"], "PLAN_ONLY")
+        self.assertEqual(saved["outcome"]["errorDiagnostics"][0]["detail"], "provider_field")
         self.assertEqual(saved["artifactBlockers"], plan["artifactBlockers"])
 
     def test_deferred_group_inputs_are_not_published_as_new_freshness(self):
