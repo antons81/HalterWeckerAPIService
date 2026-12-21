@@ -109,6 +109,9 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             orchestrator,
             "inspect_sqlite_plan",
             side_effect=BuildBlocked("invalid artifact path"),
+        ), mock.patch.object(
+            orchestrator, "prepare_sqlite_memberships",
+            return_value={"providers": 0, "cities": 0, "stops": 0},
         ), mock.patch(
             "scripts.incremental_artifact_rebuild.prepare_artifact_rebuilds",
             side_effect=AssertionError("artifact generation ran before native preflight"),
@@ -562,6 +565,10 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         report = self.run_with_plan(
             self.plan(Operation.SCOPED_UPDATE),
             extra_patches=(
+                mock.patch.object(
+                    orchestrator, "prepare_sqlite_memberships",
+                    return_value={"providers": 0, "cities": 0, "stops": 0},
+                ),
                 mock.patch.object(orchestrator, "inspect_sqlite_plan", side_effect=ValueError("missing evidence")),
                 mock.patch.object(orchestrator, "execute_sqlite_plan", side_effect=AssertionError("SQLite copy ran")),
                 mock.patch.object(orchestrator, "build_incremental_candidate", side_effect=AssertionError("assembly ran")),
@@ -641,6 +648,10 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, {"HALTEWECKER_ACTIVATION_DRY_RUN": "0"}), \
              mock.patch.object(orchestrator, "inspect_sqlite_plan", return_value=inspected), \
+             mock.patch.object(
+                 orchestrator, "prepare_sqlite_memberships",
+                 return_value={"providers": 0, "cities": 0, "stops": 0},
+             ) as membership_preparation, \
              mock.patch.object(orchestrator, "_baseline_manifest_payload", return_value={}), \
              mock.patch.object(orchestrator, "verify_native_readers"), \
              mock.patch.object(orchestrator, "disk_plan", return_value={"status": "PASS"}), \
@@ -650,6 +661,10 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
              mock.patch.object(orchestrator, "execute_sqlite_plan", side_effect=AssertionError("SQLite copy ran")):
             report = self.run_with_plan(self.plan(Operation.SCOPED_UPDATE))
         self.assertEqual(report["status"], "ACTIVE_UPDATED")
+        self.assertEqual(
+            membership_preparation.call_args.kwargs["baseline_database"],
+            self.active / "departures.sqlite",
+        )
         job = writer.call_args.args[2]
         self.assertEqual(job["resealEvidence"]["scopedSources"]["germany"],
                          {"previousSHA256": "a" * 64, "inputSHA256": "b" * 64})

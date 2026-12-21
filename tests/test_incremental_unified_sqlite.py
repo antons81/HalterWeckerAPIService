@@ -389,6 +389,211 @@ class UnifiedSQLiteTests(unittest.TestCase):
                 {f"{provider}:s1", f"{provider}:s2"},
             )
 
+    def test_scoped_membership_handoff_reuses_published_germany_and_austria_memberships(self):
+        from scripts.incremental_pipeline_orchestrator import prepare_sqlite_memberships
+
+        stop_data = self.release / "stop-data"
+        packages = stop_data / "stops"
+        packages.mkdir(parents=True)
+        city_entries = []
+        for city_id in ("wien", "st-poelten"):
+            package_path = packages / f"{city_id}.json"
+            package_path.write_text(json.dumps([
+                {"id": "austrian-s1", "sourceStopIDs": ["austrian-s1"]},
+                {"id": "austrian-s2", "sourceStopIDs": ["austrian-s2"]},
+            ]))
+            city_entries.append({"id": city_id, "url": f"stops/{city_id}.json"})
+        (stop_data / "manifest.json").write_text(json.dumps({
+            "version": "fixture", "cities": city_entries,
+        }))
+
+        providers = ("germany", "vor")
+        for provider in providers:
+            self.set_feed(provider, count=3)
+            self.sources[provider]["validation"] = "passed"
+            self.sources[provider].pop("sqliteMemberships", None)
+
+        self.write_inputs()
+        payload = json.loads(self.input.read_text(encoding="utf-8"))
+        plan = {
+            "sources": {
+                provider: {"effectiveWork": stage.Operation.SCOPED_UPDATE}
+                for provider in providers
+            },
+        }
+        totals = prepare_sqlite_memberships(
+            stage.REPO,
+            payload,
+            plan,
+            self.root,
+            self.root / "processed-cache",
+            baseline_database=self.db,
+        )
+
+        self.assertEqual(totals["providers"], 2)
+        self.assertGreater(totals["cities"], 0)
+        self.assertGreater(totals["stops"], 0)
+        for provider in providers:
+            membership = payload["sources"][provider]["sqliteMemberships"]
+            encoded = self.root.joinpath(membership["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(encoded).hexdigest(), membership["sha256"])
+            city_memberships = json.loads(encoded)
+            with closing(stage.open_readonly(self.db)) as connection:
+                expected = {}
+                for city_id, stop_id in connection.execute(
+                    "SELECT city_id, stop_id FROM provider_city_stops "
+                    "WHERE provider_id=? ORDER BY city_id, stop_id",
+                    (provider,),
+                ):
+                    expected.setdefault(city_id, []).append(stop_id)
+            self.assertEqual(city_memberships, expected)
+            self.sources[provider] = payload["sources"][provider]
+
+        self.write_inputs()
+        inspected = stage.inspect_plan(self.data, self.input)
+        self.assertEqual(
+            {provider: inspected["work"][provider] for provider in providers},
+            {provider: stage.Operation.SCOPED_UPDATE for provider in providers},
+        )
+
+        candidate = self.data / "releases" / "membership-reuse-candidate"
+        candidate.mkdir()
+        shutil.copyfile(self.db, candidate / stage.DATABASE)
+        with sqlite3.connect(candidate / stage.DATABASE) as connection:
+            connection.execute(
+                "INSERT INTO metadata(key, value) VALUES('releaseID', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (candidate.name,),
+            )
+            connection.commit()
+        job = {
+            key: inspected[key]
+            for key in (
+                "work", "adapters", "windows", "calendarEvidence", "calendarAdapters",
+            )
+        }
+        job.update(
+            releaseID=candidate.name,
+            databaseVersion="membership-reuse-fixture",
+            estimatedJournalBytes=16 * 1024 * 1024,
+        )
+        report = stage.execute_native_candidate(
+            self.data,
+            candidate,
+            job,
+            "membership-reuse-fixture",
+        )
+        self.assertEqual(report["status"], "CANDIDATE_UPDATED")
+        with closing(stage.open_readonly(candidate / stage.DATABASE)) as connection:
+            self.assertEqual(
+                connection.execute("PRAGMA integrity_check").fetchone(),
+                ("ok",),
+            )
+            self.assertIsNone(connection.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_austrian_membership_handoff_filters_current_ids_through_published_packages(self):
+        from scripts.incremental_pipeline_orchestrator import prepare_sqlite_memberships
+
+        stop_data = self.release / "stop-data"
+        packages = stop_data / "stops"
+        packages.mkdir(parents=True)
+        city_entries = []
+        for city_id in ("wien", "st-poelten"):
+            package_path = packages / f"{city_id}.json"
+            package_path.write_text(json.dumps([
+                {"id": "austrian-s1", "sourceStopIDs": ["austrian-s1"]},
+                {"id": "austrian-s2", "sourceStopIDs": ["austrian-s2"]},
+            ]))
+            city_entries.append({"id": city_id, "url": f"stops/{city_id}.json"})
+        (stop_data / "manifest.json").write_text(json.dumps({
+            "version": "fixture", "cities": city_entries,
+        }))
+
+        archive_path = self.root / "vor-new-stop.zip"
+        make_feed(
+            archive_path,
+            "vor-new-stop",
+            count=3,
+            native_prefix="austrian-",
+        )
+        with zipfile.ZipFile(archive_path) as source_archive:
+            members = {name: source_archive.read(name) for name in source_archive.namelist()}
+        members["stops.txt"] += b"austrian-s3,New stop,48.25,16.35\n"
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, contents in members.items():
+                archive.writestr(name, contents)
+        self.sources["vor"] = source(
+            sha256=content(archive_path),
+            path=archive_path.name,
+            validation="passed",
+        )
+        self.write_inputs()
+        payload = json.loads(self.input.read_text(encoding="utf-8"))
+        plan = {
+            "sources": {
+                "vor": {"effectiveWork": stage.Operation.SCOPED_UPDATE},
+            },
+        }
+
+        totals = prepare_sqlite_memberships(
+            stage.REPO,
+            payload,
+            plan,
+            self.root,
+            self.root / "processed-cache",
+            baseline_database=self.db,
+        )
+
+        self.assertEqual(totals["providers"], 1)
+        membership = payload["sources"]["vor"]["sqliteMemberships"]
+        self.assertEqual(membership["generator"], "verified-published-stop-packages")
+        city_memberships = json.loads(self.root.joinpath(membership["path"]).read_text())
+        self.assertEqual(set(city_memberships), {"wien", "st-poelten"})
+        self.assertEqual(set(city_memberships["wien"]), {"austrian-s1", "austrian-s2"})
+        self.assertNotIn("austrian-s3", city_memberships["wien"])
+
+    def test_published_membership_reuse_rejects_changed_provider_stop_identity(self):
+        from scripts.incremental_pipeline_orchestrator import prepare_sqlite_memberships
+
+        archive_path = self.root / "germany-stop-identity-changed.zip"
+        make_feed(archive_path, "germany-new-stop", count=3)
+        with zipfile.ZipFile(archive_path) as source_archive:
+            members = {name: source_archive.read(name) for name in source_archive.namelist()}
+        members["stops.txt"] = members["stops.txt"].replace(
+            b"s2,Terminal", b"s3,Terminal",
+        )
+        members["stop_times.txt"] = members["stop_times.txt"].replace(
+            b",s2,2,", b",s3,2,",
+        )
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, contents in members.items():
+                archive.writestr(name, contents)
+        self.sources["germany"] = source(
+            sha256=content(archive_path),
+            path=archive_path.name,
+            validation="passed",
+        )
+        self.write_inputs()
+        payload = json.loads(self.input.read_text(encoding="utf-8"))
+        plan = {
+            "sources": {
+                "germany": {"effectiveWork": stage.Operation.SCOPED_UPDATE},
+            },
+        }
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"germany: published city package cannot classify new GTFS stops",
+        ):
+            prepare_sqlite_memberships(
+                stage.REPO,
+                payload,
+                plan,
+                self.root,
+                self.root / "processed-cache",
+                baseline_database=self.db,
+            )
+
     def test_native_copy_on_write_keeps_open_reader_and_baseline_unchanged(self):
         source = self.root / "clone-source.sqlite"
         target = self.root / "clone-target.sqlite"

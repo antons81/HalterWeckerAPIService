@@ -612,8 +612,9 @@ def prepare_sqlite_memberships(
     plan: dict,
     workspace_root: Path,
     processed_cache_root: Path,
+    baseline_database: Path | None = None,
 ) -> dict[str, int]:
-    """Pass generated stop-package membership to the SQLite writer."""
+    """Pass verified provider stop membership to the SQLite writer."""
     work = plan.get("sources", {})
     scoped = {
         provider_id
@@ -652,10 +653,15 @@ def prepare_sqlite_memberships(
             config_root / "config/external-gtfs-sources.json"
         )
     }
-    affected = {
+    external_affected = {
         provider_id for provider_id in scoped
         if sql_adapters.get(provider_id, {}).get("kind") == "external"
     }
+    published_membership_affected = {
+        provider_id for provider_id in scoped
+        if sql_adapters.get(provider_id, {}).get("kind") in {"germany", "austria"}
+    }
+    affected = external_affected | published_membership_affected
     skipped = scoped - affected
     if not affected:
         return {
@@ -667,7 +673,8 @@ def prepare_sqlite_memberships(
     unsupported = sorted(
         provider_id
         for provider_id in affected
-        if provider_id not in external_sources
+        if (sql_adapters[provider_id]["kind"] == "external"
+            and provider_id not in external_sources)
     )
     if unsupported:
         raise ValueError(
@@ -710,7 +717,7 @@ def prepare_sqlite_memberships(
                 raise ValueError(f"{provider_id}: verified source archive changed")
         archive_paths[provider_id] = str(archive_path)
 
-    cacheable = sorted(affected & TRANSFORMED_CACHE_PROVIDER_IDS)
+    cacheable = sorted(external_affected & TRANSFORMED_CACHE_PROVIDER_IDS)
     environment = dict(os.environ)
     environment.pop("HALTEWECKER_PREPARED_GTFS_MANIFEST", None)
     if cacheable:
@@ -733,18 +740,19 @@ def prepare_sqlite_memberships(
     totals = {"providers": 0, "cities": 0, "stops": 0}
     completed = False
     try:
-        process_external_gtfs_sources(
-            repository_root=config_root,
-            sources_path=config_root / "config/external-gtfs-sources.json",
-            url_by_provider=archive_paths,
-            output=output,
-            load_gtfs_archive=open_verified_archive,
-            environ=environment,
-            selected_source_ids=affected,
-            gtfs_cache=GTFSArtifactCache(processed_cache_root),
-            preserve_namespaced_outputs=True,
-        )
-        for provider_id in sorted(affected):
+        if external_affected:
+            process_external_gtfs_sources(
+                repository_root=config_root,
+                sources_path=config_root / "config/external-gtfs-sources.json",
+                url_by_provider={key: archive_paths[key] for key in external_affected},
+                output=output,
+                load_gtfs_archive=open_verified_archive,
+                environ=environment,
+                selected_source_ids=external_affected,
+                gtfs_cache=GTFSArtifactCache(processed_cache_root),
+                preserve_namespaced_outputs=True,
+            )
+        for provider_id in sorted(external_affected):
             source = external_sources[provider_id]
             city_list = load_external_cities(source, config_root)
             namespace = str(source.get("namespace", ""))
@@ -819,6 +827,182 @@ def prepare_sqlite_memberships(
                     "processedCache": "enabled" if provider_id in cacheable else "not-supported",
                 },
             )
+
+        if published_membership_affected:
+            if baseline_database is None:
+                raise ValueError(
+                    "published provider stop memberships require the pinned active SQLite"
+                )
+            from scripts.build_german_departure_index import gtfs_rows, internal_stop_id
+            from scripts.incremental_unified_sqlite import open_readonly
+
+            current_stop_ids_by_provider: dict[str, set[str]] = {}
+            published_memberships_by_provider: dict[str, dict[str, list[str]]] = {}
+            with closing(open_readonly(baseline_database)) as connection:
+                for provider_id in sorted(published_membership_affected):
+                    adapter = sql_adapters[provider_id]
+                    archive_path = archive_paths[provider_id]
+                    with zipfile.ZipFile(archive_path) as archive:
+                        current_stop_ids = {
+                            internal_stop_id(row.get("stop_id", ""), adapter["stopPrefix"])
+                            for row in gtfs_rows(archive, "stops.txt")
+                            if row.get("stop_id", "").strip()
+                        }
+                    current_stop_ids.discard("")
+                    current_stop_ids_by_provider[provider_id] = current_stop_ids
+                    published_stop_ids = {
+                        str(row[0]) for row in connection.execute(
+                            "SELECT key_1 FROM provider_entities "
+                            "WHERE provider_id=? AND entity_type='raw_stops'",
+                            (provider_id,),
+                        )
+                    }
+                    if not published_stop_ids or not current_stop_ids:
+                        raise ValueError(
+                            f"{provider_id}: verified provider stop identity is empty"
+                        )
+                    if (adapter["kind"] == "germany"
+                            and not current_stop_ids.issubset(published_stop_ids)):
+                        added = len(current_stop_ids - published_stop_ids)
+                        removed = len(published_stop_ids - current_stop_ids)
+                        raise ValueError(
+                            f"{provider_id}: published city package cannot classify new GTFS stops "
+                            f"(added={added}, removed={removed})"
+                        )
+                    city_memberships: dict[str, list[str]] = {}
+                    if adapter["kind"] == "germany":
+                        for city_id, stop_id in connection.execute(
+                            "SELECT city_id, stop_id FROM provider_city_stops "
+                            "WHERE provider_id=? ORDER BY city_id, stop_id",
+                            (provider_id,),
+                        ):
+                            if str(stop_id) in current_stop_ids:
+                                city_memberships.setdefault(str(city_id), []).append(str(stop_id))
+                    if not city_memberships or any(not stops for stops in city_memberships.values()):
+                        if adapter["kind"] == "germany":
+                            raise ValueError(
+                                f"{provider_id}: published provider city membership is incomplete"
+                            )
+                    published_memberships_by_provider[provider_id] = city_memberships
+
+            austrian_providers = {
+                provider_id for provider_id in published_membership_affected
+                if sql_adapters[provider_id]["kind"] == "austria"
+            }
+            if austrian_providers:
+                from scripts.austrian_sources import load_austrian_sources
+
+                registry = load_austrian_sources(
+                    config_root / "config/austrian-sources.json"
+                )
+                registry_by_id = {str(item["id"]): item for item in registry}
+                stop_data_root = (baseline_database.parent / "stop-data").resolve(strict=True)
+                package_manifest = json.loads(
+                    (stop_data_root / "manifest.json").read_text(encoding="utf-8")
+                )
+                package_entries = package_manifest.get("cities")
+                if not isinstance(package_entries, list):
+                    raise ValueError("published Austrian stop-package manifest is invalid")
+                package_by_city = {
+                    str(item.get("id")): item
+                    for item in package_entries if isinstance(item, dict)
+                }
+                for provider_id in sorted(austrian_providers):
+                    source = registry_by_id.get(provider_id)
+                    if not isinstance(source, dict):
+                        raise ValueError(
+                            f"{provider_id}: Austrian source registry entry is missing"
+                        )
+                    current_stop_ids = current_stop_ids_by_provider[provider_id]
+                    city_memberships: dict[str, list[str]] = {}
+                    for city_id in source["cities"]:
+                        package_entry = package_by_city.get(str(city_id))
+                        url = package_entry.get("url") if isinstance(package_entry, dict) else None
+                        if not isinstance(url, str) or not url:
+                            raise ValueError(
+                                f"{provider_id}: published stop package is missing for {city_id}"
+                            )
+                        relative_package = Path(url)
+                        if relative_package.is_absolute() or ".." in relative_package.parts:
+                            raise ValueError(
+                                f"{provider_id}: published stop package path is invalid for {city_id}"
+                            )
+                        package_path = stop_data_root / relative_package
+                        resolved_package = package_path.resolve(strict=True)
+                        if (stop_data_root not in resolved_package.parents
+                                or package_path.is_symlink() or not resolved_package.is_file()):
+                            raise ValueError(
+                                f"{provider_id}: published stop package is unsafe for {city_id}"
+                            )
+                        package = json.loads(resolved_package.read_text(encoding="utf-8"))
+                        if not isinstance(package, list):
+                            raise ValueError(
+                                f"{provider_id}: published stop package is invalid for {city_id}"
+                            )
+                        memberships: set[str] = set()
+                        for item in package:
+                            if not isinstance(item, dict):
+                                raise ValueError(
+                                    f"{provider_id}: published stop package row is invalid for {city_id}"
+                                )
+                            aliases = item.get("sourceStopIDs")
+                            if aliases is None:
+                                aliases = [item.get("id")]
+                            if not isinstance(aliases, list):
+                                raise ValueError(
+                                    f"{provider_id}: published stop package aliases are invalid for {city_id}"
+                                )
+                            memberships.update(
+                                alias for alias in aliases
+                                if isinstance(alias, str) and alias in current_stop_ids
+                            )
+                        if memberships:
+                            city_memberships[str(city_id)] = sorted(memberships)
+                    if not city_memberships:
+                        raise ValueError(
+                            f"{provider_id}: published stop packages contain no current GTFS memberships"
+                        )
+                    published_memberships_by_provider[provider_id] = city_memberships
+
+            for provider_id in sorted(published_membership_affected):
+                city_memberships = published_memberships_by_provider[provider_id]
+                if not city_memberships:
+                    raise ValueError(
+                        f"{provider_id}: published provider city membership is incomplete"
+                    )
+                membership_path = membership_root / f"{provider_id}.json"
+                encoded = (json.dumps(
+                    city_memberships, ensure_ascii=False, sort_keys=True,
+                    separators=(",", ":"),
+                ) + "\n").encode("utf-8")
+                membership_path.write_bytes(encoded)
+                sources[provider_id]["sqliteMemberships"] = {
+                    "path": membership_path.relative_to(workspace_root).as_posix(),
+                    "sha256": hashlib.sha256(encoded).hexdigest(),
+                    "size": len(encoded),
+                    "generator": (
+                        "verified-published-stop-packages"
+                        if sql_adapters[provider_id]["kind"] == "austria"
+                        else "verified-active-sqlite-membership-reuse"
+                    ),
+                }
+                totals["providers"] += 1
+                totals["cities"] += len(city_memberships)
+                totals["stops"] += sum(len(items) for items in city_memberships.values())
+                emit_event(
+                    "PASS", operation="prepare-sqlite-memberships",
+                    stage="incremental-preflight", provider_id=provider_id,
+                    details={
+                        "cities": len(city_memberships),
+                        "stops": sum(len(items) for items in city_memberships.values()),
+                        "membershipSource": (
+                            "verified-published-stop-packages"
+                            if sql_adapters[provider_id]["kind"] == "austria"
+                            else "verified-active-sqlite"
+                        ),
+                        "stopIdentity": "current-input-filtered",
+                    },
+                )
         completed = True
         return totals
     finally:
@@ -1363,6 +1547,7 @@ def _run_with_stable_baseline(args) -> dict:
             try:
                 membership_totals = prepare_sqlite_memberships(
                     repository, payload, plan, work_root, args.seed_cache,
+                    baseline_database=active_release / "departures.sqlite",
                 )
             except Exception as error:
                 return result(
