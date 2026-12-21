@@ -63,6 +63,62 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         self.assertNotIn("hidden", json.dumps(diagnostics))
         self.assertTrue(all(item["frames"] for item in diagnostics))
 
+    def test_attached_input_paths_are_relative_to_owned_workspace(self):
+        from scripts.incremental_unified_sqlite import verified_input
+
+        root = self.workspace_parent / "input-paths"
+        (root / "cache/provider").mkdir(parents=True)
+        archive = root / "cache/provider/archive.zip"
+        archive.write_bytes(b"verified archive fixture")
+        import hashlib
+
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        payload = {
+            "sources": {
+                "provider": {
+                    "path": "unused.zip",
+                    "sha256": digest,
+                    "size": archive.stat().st_size,
+                },
+            },
+        }
+        records = {"provider": {"path": str(archive)}}
+
+        orchestrator.attach_input_paths(payload, records, root)
+
+        self.assertEqual(payload["sources"]["provider"]["path"], "cache/provider/archive.zip")
+        self.assertEqual(verified_input(root, payload["sources"]["provider"]), archive)
+
+    def test_input_path_outside_workspace_is_rejected(self):
+        root = self.workspace_parent / "input-paths"
+        root.mkdir()
+        outside = self.root / "outside.zip"
+        outside.write_bytes(b"verified archive fixture")
+        payload = {"sources": {"provider": {}}}
+
+        with self.assertRaisesRegex(ValueError, "outside its owned workspace"):
+            orchestrator.attach_input_paths(payload, {"provider": {"path": str(outside)}}, root)
+
+    def test_writer_preflight_runs_before_artifact_generation(self):
+        from scripts.incremental_artifacts import BuildBlocked
+
+        plan = self.plan(Operation.SCOPED_UPDATE)
+        plan["artifactOperation"] = "ARTIFACT_REBUILD"
+        plan["artifactSources"] = {"netherlands": {"operation": "ARTIFACT_REBUILD"}}
+        with mock.patch.object(
+            orchestrator,
+            "inspect_sqlite_plan",
+            side_effect=BuildBlocked("invalid artifact path"),
+        ), mock.patch(
+            "scripts.incremental_artifact_rebuild.prepare_artifact_rebuilds",
+            side_effect=AssertionError("artifact generation ran before native preflight"),
+        ):
+            report = self.run_with_plan(plan)
+
+        self.assertEqual(report["status"], "FULL_FALLBACK")
+        self.assertIn("invalid artifact path", report["reason"])
+        self.assertEqual(report["errorDiagnostics"][0]["type"], "BuildBlocked")
+
     def test_plan_only_persists_blockers_and_skip_reasons_before_workspace_cleanup(self):
         plan = self.plan(Operation.SCOPED_UPDATE)
         plan["artifactBlockers"] = ["group:artifact-group-member-capability-unproven:provider"]

@@ -656,6 +656,9 @@ def publish_source_artifact(
         "path": str(target),
         "status": result.status,
         "reason": result.reason,
+        "validation": "passed" if (result.state or {}).get("validated") is True else "unknown",
+        "fileIdentity": (result.state or {}).get("fileIdentity"),
+        "earlyValidation": (result.state or {}).get("earlyValidation"),
         "serviceThrough": horizon.isoformat() if horizon is not None else "",
         "downloadedAt": (result.state or {}).get("downloadedAt") or (result.state or {}).get("validatedAt"),
         "sourceURL": source_url,
@@ -714,9 +717,11 @@ def preserve_cached_sources(
                 try:
                     year = int(source_version["year"])
                     path = cache.root / cache_id / "current.zip"
-                    digest, size = validate_gtfs_archive(path, validator=validate_austrian_component)
-                    if digest != state.get("sha256") or size != state.get("size"):
-                        raise ValueError("cached archive SHA-256 or size mismatch")
+                    if not cache.validate_cached_archive(cache_id):
+                        raise ValueError("cached archive identity or checksum mismatch")
+                    digest, size = state.get("sha256"), state.get("size")
+                    if not isinstance(digest, str) or not isinstance(size, int):
+                        raise ValueError("cached archive provenance is incomplete")
                     result = ArtifactResult(cache_id, path, "preserved-stale", reason, state)
                     component_entries.append((result, year, source_version, 0))
                 except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile) as error:
@@ -804,9 +809,11 @@ def preserve_cached_sources(
             path = cache.root / source_id / "current.zip"
             validator = (timetable_validator(source, days=1)
                          if validation_enabled() else None)
-            digest, size = validate_gtfs_archive(path, validator=validator)
-            if digest != state.get("sha256") or size != state.get("size"):
-                raise ValueError("cached archive SHA-256 or size mismatch")
+            if not cache.validate_cached_archive(source_id):
+                raise ValueError("cached archive identity or checksum mismatch")
+            digest, size = state.get("sha256"), state.get("size")
+            if not isinstance(digest, str) or not isinstance(size, int):
+                raise ValueError("cached archive provenance is incomplete")
             immutable = path.with_name(f"{digest}.zip")
             if immutable.exists() and not immutable.samefile(path):
                 if validate_gtfs_archive(immutable) != (digest, size):

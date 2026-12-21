@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import signal
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -163,6 +164,153 @@ class UnifiedSQLiteTests(unittest.TestCase):
                 query = f"SELECT * FROM {table}"
                 self.assertCountEqual(conn.execute(query).fetchall(), active.execute(query).fetchall())
         self.assertEqual(content(self.db), self.baseline_sha)
+
+    def test_native_preflight_accepts_absolute_upstream_records_after_workspace_binding(self):
+        from scripts.incremental_pipeline_orchestrator import attach_input_paths
+
+        self.set_feed("cta-chicago", count=3)
+        self.write_inputs()
+        payload = json.loads(self.input.read_text(encoding="utf-8"))
+        records = payload["sources"]
+        for entry in records.values():
+            entry["path"] = str((self.root / entry["path"]).resolve())
+
+        self.input.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaisesRegex(stage.BuildBlocked, "invalid artifact path"):
+            stage.inspect_plan(self.data, self.input)
+
+        attach_input_paths(payload, records, self.root)
+        self.input.write_text(json.dumps(payload), encoding="utf-8")
+        inspected = stage.inspect_plan(self.data, self.input)
+
+        self.assertEqual(inspected["work"]["cta-chicago"], stage.Operation.SCOPED_UPDATE)
+
+    def test_stop_package_membership_handoff_reuses_processed_cache_and_updates_candidate(self):
+        from scripts import external_gtfs
+        from scripts.incremental_pipeline_orchestrator import prepare_sqlite_memberships
+        from zoneinfo import ZoneInfo
+
+        provider = "cta-chicago"
+        archive_path = self.root / "cta-package-handoff.zip"
+        make_feed(archive_path, "cta-package-handoff", 3, public_stop_codes=True)
+        with zipfile.ZipFile(archive_path) as source_archive:
+            members = {name: source_archive.read(name) for name in source_archive.namelist()}
+        members["stops.txt"] = members["stops.txt"].replace(
+            b"48.2,16.3", b"41.8781,-87.6298",
+        ).replace(b"48.3,16.4", b"41.9000,-87.6100")
+        members["calendar.txt"] = members["calendar.txt"].replace(
+            b"20261231", b"20271231",
+        )
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as updated:
+            for name, contents in members.items():
+                updated.writestr(name, contents)
+
+        self.sources[provider] = source(
+            sha256=content(archive_path),
+            path=archive_path.name,
+            validation="passed",
+            sqliteMemberships=self.sources[provider]["sqliteMemberships"],
+        )
+        self.write_inputs()
+        payload = json.loads(self.input.read_text(encoding="utf-8"))
+        plan = {"sources": {provider: {"effectiveWork": stage.Operation.SCOPED_UPDATE}}}
+        processed_cache = self.root / "processed-cache"
+
+        class FixedDateTime(datetime):
+            current = datetime(2026, 12, 10, 12, tzinfo=ZoneInfo("America/Chicago"))
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is None:
+                    return cls.current.replace(tzinfo=None)
+                return cls.current.astimezone(tz)
+
+        with patch.object(
+            external_gtfs,
+            "build_external_stop_packages",
+            wraps=external_gtfs.build_external_stop_packages,
+        ) as package_builder, patch.object(
+            external_gtfs,
+            "build_external_departure_index",
+            wraps=external_gtfs.build_external_departure_index,
+        ) as departure_builder, patch.object(
+            external_gtfs, "datetime", FixedDateTime,
+        ):
+            first = prepare_sqlite_memberships(
+                stage.REPO, payload, plan, self.root, processed_cache,
+            )
+            first_package_calls = package_builder.call_count
+            first_departure_calls = departure_builder.call_count
+            self.assertGreater(first_package_calls, 0)
+            self.assertEqual(first_departure_calls, 1)
+
+            second = prepare_sqlite_memberships(
+                stage.REPO, payload, plan, self.root, processed_cache,
+            )
+            self.assertEqual(package_builder.call_count, first_package_calls)
+            self.assertEqual(departure_builder.call_count, first_departure_calls)
+
+            FixedDateTime.current += timedelta(days=1)
+            shifted = prepare_sqlite_memberships(
+                stage.REPO, payload, plan, self.root, processed_cache,
+            )
+            self.assertEqual(package_builder.call_count, first_package_calls)
+            self.assertEqual(departure_builder.call_count, first_departure_calls + 1)
+
+        self.assertEqual(first["providers"], 1)
+        self.assertEqual(second, first)
+        self.assertEqual(shifted, first)
+        membership = payload["sources"][provider]["sqliteMemberships"]
+        membership_path = self.root / membership["path"]
+        self.assertEqual(content(membership_path), membership["sha256"])
+        cache_root = processed_cache / "external-build" / provider
+        self.assertTrue(any(cache_root.glob("*/manifest.json")))
+        departure_cache_root = processed_cache / "external-departure-partitions" / provider
+        self.assertEqual(len(list(departure_cache_root.rglob("manifest.json"))), 4)
+
+        self.input.write_text(json.dumps(payload), encoding="utf-8")
+        inspected = stage.inspect_plan(self.data, self.input)
+        self.assertEqual(inspected["work"][provider], stage.Operation.SCOPED_UPDATE)
+
+        candidate = self.data / "releases" / "membership-handoff-candidate"
+        candidate.mkdir()
+        shutil.copyfile(self.db, candidate / stage.DATABASE)
+        with sqlite3.connect(candidate / stage.DATABASE) as connection:
+            connection.execute(
+                "INSERT INTO metadata(key, value) VALUES('releaseID', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (candidate.name,),
+            )
+        job = {
+            key: inspected[key]
+            for key in ("work", "adapters", "windows", "calendarEvidence", "calendarAdapters")
+        }
+        job.update(
+            releaseID=candidate.name,
+            databaseVersion="membership-handoff-fixture",
+            estimatedJournalBytes=16 * 1024 * 1024,
+        )
+        result = stage.execute_native_candidate(
+            self.data, candidate, job, "membership-handoff-fixture",
+        )
+        self.assertEqual(result["status"], "CANDIDATE_UPDATED")
+
+        self.sources[provider] = payload["sources"][provider]
+        reference = self.root / "membership-handoff-reference.sqlite"
+        self.make_full(reference, self.sources)
+        with closing(stage.open_readonly(candidate / stage.DATABASE)) as actual, \
+                closing(stage.open_readonly(reference)) as expected:
+            for table in (
+                "raw_stops", "routes", "trips", "stop_times", "calendar",
+                "active_services", "city_stops", "provider_entities", "city_departure_modes",
+            ):
+                with self.subTest(table=table):
+                    self.assertCountEqual(
+                        actual.execute(f"SELECT * FROM {table}").fetchall(),
+                        expected.execute(f"SELECT * FROM {table}").fetchall(),
+                    )
+            self.assertEqual(actual.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertIsNone(actual.execute("PRAGMA foreign_key_check").fetchone())
 
     def test_native_copy_on_write_keeps_open_reader_and_baseline_unchanged(self):
         source = self.root / "clone-source.sqlite"

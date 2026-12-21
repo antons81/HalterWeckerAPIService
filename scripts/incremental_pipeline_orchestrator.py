@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 from dataclasses import replace
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import traceback
 import uuid
+import zipfile
 from contextlib import closing, contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -34,6 +36,7 @@ from scripts.incremental_unified_sqlite import (
 )
 from scripts.incremental_workspace import workspace
 from scripts.native_reader_coordination import ReaderCoordinationError, verify_native_readers
+from scripts.pipeline_observability import emit_event
 from scripts.provider_release_assembler import validate_candidate_release
 from scripts.run_incremental_provider_pipeline import (
     DEFAULT_WINDOW_DAYS,
@@ -46,6 +49,7 @@ from scripts.verified_upstream_manifest import (
     build_manifest,
     collect_online,
     configured_inputs,
+    persist_verified_cache_heads,
 )
 
 
@@ -99,6 +103,7 @@ def result(status: str, reason: str, *, plan: dict | None = None, **extra) -> di
         "transactionJournal": extra.get("transactionJournal"),
         "disk": extra.get("disk"),
         "errorDiagnostics": extra.get("errorDiagnostics"),
+        "cachePersistence": extra.get("cachePersistence") or (plan or {}).get("cachePersistence"),
     }
 
 
@@ -129,6 +134,7 @@ def plan_diagnostics(plan: dict, payload: dict, inventory: set[str]) -> dict:
         "artifactOperation": plan.get("artifactOperation"),
         "geometryOperation": plan.get("geometryOperation"),
         "candidateReadiness": plan.get("candidateReadiness"),
+        "cachePersistence": plan.get("cachePersistence"),
         "preservedArtifactGroups": plan.get("preservedArtifactGroups", []),
         "preservedArtifactSources": plan.get("preservedArtifactSources", []),
         "deferredArtifactBlockers": plan.get("deferredArtifactBlockers", []),
@@ -564,16 +570,31 @@ def recover_committed_baseline(repository: Path, release: Path, inventory: set[s
     return baseline
 
 
-def attach_input_paths(payload: dict, records: dict) -> None:
+def attach_input_paths(payload: dict, records: dict, workspace_root: Path) -> None:
+    root = workspace_root.resolve(strict=True)
+
+    def relative_workspace_path(value: str) -> str:
+        path = Path(value)
+        if not path.is_absolute():
+            path = root / path
+        path = path.resolve(strict=True)
+        try:
+            relative = path.relative_to(root)
+        except ValueError as error:
+            raise ValueError("verified upstream input is outside its owned workspace") from error
+        if not relative.parts or ".." in relative.parts:
+            raise ValueError("verified upstream input path is invalid")
+        return relative.as_posix()
+
     for source_id, record in records.items():
         target = payload.get("sources", {}).get(source_id)
         if not isinstance(target, dict):
             continue
         path = record.get("path")
         if isinstance(path, str) and path:
-            target["path"] = path
+            target["path"] = relative_workspace_path(path)
         component_paths = {
-            str(item.get("componentID")): item.get("path")
+            str(item.get("componentID")): relative_workspace_path(item["path"])
             for item in record.get("componentSources", ())
             if isinstance(item, dict) and isinstance(item.get("path"), str)
         }
@@ -582,6 +603,220 @@ def attach_input_paths(payload: dict, records: dict) -> None:
             for component_id, component in components.items():
                 if isinstance(component, dict) and component_id in component_paths:
                     component["path"] = component_paths[component_id]
+
+
+def prepare_sqlite_memberships(
+    repository: Path,
+    payload: dict,
+    plan: dict,
+    workspace_root: Path,
+    processed_cache_root: Path,
+) -> dict[str, int]:
+    """Pass generated stop-package membership to the SQLite writer."""
+    work = plan.get("sources", {})
+    scoped = {
+        provider_id
+        for provider_id, decision in work.items()
+        if isinstance(decision, dict)
+        and decision.get("effectiveWork") == Operation.SCOPED_UPDATE
+    }
+    if not scoped:
+        return {"providers": 0, "cities": 0, "stops": 0}
+
+    from scripts.external_build_cache import (
+        DEPARTURE_CACHE_FEATURE_GATE,
+        DEPARTURE_CACHE_PROVIDER_ALLOWLIST,
+        FEATURE_GATE,
+        PROVIDER_ALLOWLIST,
+        TRANSFORMED_CACHE_PROVIDER_IDS,
+        TRANSFORMED_FEATURE_GATE,
+    )
+    from scripts.external_gtfs import (
+        load_external_cities,
+        load_external_gtfs_sources,
+        process_external_gtfs_sources,
+    )
+    from scripts.gtfs_source_cache import GTFSArtifactCache
+    from scripts.incremental_unified_sqlite import source_registry
+
+    config_root = (
+        repository
+        if (repository / "config/external-gtfs-sources.json").is_file()
+        else Path(__file__).resolve().parents[1]
+    )
+    sql_adapters = source_registry(config_root)
+    external_sources = {
+        str(item["id"]): item
+        for item in load_external_gtfs_sources(
+            config_root / "config/external-gtfs-sources.json"
+        )
+    }
+    affected = {
+        provider_id for provider_id in scoped
+        if sql_adapters.get(provider_id, {}).get("kind") == "external"
+    }
+    skipped = scoped - affected
+    if not affected:
+        return {
+            "providers": 0,
+            "cities": 0,
+            "stops": 0,
+            "otherAdapterProviders": len(skipped),
+        }
+    unsupported = sorted(
+        provider_id
+        for provider_id in affected
+        if provider_id not in external_sources
+    )
+    if unsupported:
+        raise ValueError(
+            "stop-package membership handoff is unsupported for: "
+            + ",".join(unsupported)
+        )
+
+    sources = payload.get("sources")
+    if not isinstance(sources, dict):
+        raise ValueError("verified source inventory is unavailable for membership preparation")
+    archive_paths: dict[str, str] = {}
+    for provider_id in sorted(affected):
+        entry = sources.get(provider_id)
+        if not isinstance(entry, dict):
+            raise ValueError(f"{provider_id}: verified source record is missing")
+        relative = entry.get("path")
+        if (entry.get("status") != "verified" or entry.get("validation") != "passed"
+                or not isinstance(relative, str) or not relative):
+            raise ValueError(f"{provider_id}: verified source archive is required")
+        archive_path = (workspace_root / relative).resolve(strict=True)
+        root = workspace_root.resolve(strict=True)
+        if root not in archive_path.parents or not archive_path.is_file() or archive_path.is_symlink():
+            raise ValueError(f"{provider_id}: source archive is outside the owned workspace")
+        expected_identity = entry.get("fileIdentity")
+        observed = archive_path.stat(follow_symlinks=False)
+        actual_identity = {
+            "device": observed.st_dev,
+            "inode": observed.st_ino,
+            "size": observed.st_size,
+            "mtimeNs": observed.st_mtime_ns,
+            "ctimeNs": observed.st_ctime_ns,
+        }
+        if expected_identity != actual_identity:
+            digest_state = hashlib.sha256()
+            with archive_path.open("rb") as archive_stream:
+                for chunk in iter(lambda: archive_stream.read(1024 * 1024), b""):
+                    digest_state.update(chunk)
+            digest = digest_state.hexdigest()
+            if digest != entry.get("sha256"):
+                raise ValueError(f"{provider_id}: verified source archive changed")
+        archive_paths[provider_id] = str(archive_path)
+
+    cacheable = sorted(affected & TRANSFORMED_CACHE_PROVIDER_IDS)
+    environment = dict(os.environ)
+    environment.pop("HALTEWECKER_PREPARED_GTFS_MANIFEST", None)
+    if cacheable:
+        environment[FEATURE_GATE] = "1"
+        environment[TRANSFORMED_FEATURE_GATE] = "1"
+        environment[PROVIDER_ALLOWLIST] = ",".join(cacheable)
+        environment[DEPARTURE_CACHE_FEATURE_GATE] = "1"
+        environment[DEPARTURE_CACHE_PROVIDER_ALLOWLIST] = ",".join(cacheable)
+        environment["HALTEWECKER_EXTERNAL_DEPARTURES_V3_PROVIDERS"] = ",".join(cacheable)
+
+    output = workspace_root / ("prepared-sqlite-packages-" + uuid.uuid4().hex)
+    output.mkdir()
+
+    def open_verified_archive(path: str, headers: dict | None = None):
+        del headers
+        return zipfile.ZipFile(path)
+
+    process_external_gtfs_sources(
+        repository_root=config_root,
+        sources_path=config_root / "config/external-gtfs-sources.json",
+        url_by_provider=archive_paths,
+        output=output,
+        load_gtfs_archive=open_verified_archive,
+        environ=environment,
+        selected_source_ids=affected,
+        gtfs_cache=GTFSArtifactCache(processed_cache_root),
+    )
+
+    membership_root = workspace_root / ("prepared-sqlite-memberships-" + uuid.uuid4().hex)
+    membership_root.mkdir()
+    totals = {"providers": 0, "cities": 0, "stops": 0}
+    for provider_id in sorted(affected):
+        source = external_sources[provider_id]
+        city_list = load_external_cities(source, config_root)
+        namespace = str(source.get("namespace", ""))
+        stop_prefix = str(
+            source.get("staticStopIDPrefix")
+            or namespace
+            or source.get("identifierPrefix", "")
+        )
+        namespaced_output = output / ".external-namespaces" / provider_id
+        provider_output = (
+            namespaced_output
+            if namespaced_output.is_dir()
+            else output
+        )
+        city_memberships: dict[str, list[str]] = {}
+        for city in city_list:
+            city_id = str(city["id"])
+            package_path = provider_output / "stops" / f"{city_id}.json"
+            if package_path.is_symlink() or not package_path.is_file():
+                raise ValueError(
+                    f"{provider_id}: stop-package output is missing for city {city_id}"
+                )
+            package = json.loads(package_path.read_text(encoding="utf-8"))
+            if not isinstance(package, list) or not package:
+                raise ValueError(
+                    f"{provider_id}: stop-package output is empty or invalid for city {city_id}"
+                )
+            memberships = set()
+            for item in package:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                    raise ValueError(
+                        f"{provider_id}: stop-package membership is invalid for city {city_id}"
+                    )
+                stop_id = item["id"]
+                if namespace:
+                    if not stop_id.startswith(namespace):
+                        raise ValueError(
+                            f"{provider_id}: stop-package namespace mismatch for city {city_id}"
+                        )
+                    stop_id = stop_id[len(namespace):]
+                if not stop_id:
+                    raise ValueError(
+                        f"{provider_id}: stop-package contains an empty stop ID"
+                    )
+                memberships.add(stop_prefix + stop_id)
+            if not memberships:
+                raise ValueError(
+                    f"{provider_id}: stop-package has no SQLite memberships for city {city_id}"
+                )
+            city_memberships[city_id] = sorted(memberships)
+
+        membership_path = membership_root / f"{provider_id}.json"
+        encoded = (json.dumps(
+            city_memberships, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ) + "\n").encode("utf-8")
+        membership_path.write_bytes(encoded)
+        sources[provider_id]["sqliteMemberships"] = {
+            "path": membership_path.relative_to(workspace_root).as_posix(),
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+            "size": len(encoded),
+            "generator": "build_external_stop_packages",
+        }
+        totals["providers"] += 1
+        totals["cities"] += len(city_memberships)
+        totals["stops"] += sum(len(items) for items in city_memberships.values())
+        emit_event(
+            "PASS", operation="prepare-sqlite-memberships",
+            stage="incremental-preflight", provider_id=provider_id,
+            details={
+                "cities": len(city_memberships),
+                "stops": sum(len(items) for items in city_memberships.values()),
+                "processedCache": "enabled" if provider_id in cacheable else "not-supported",
+            },
+        )
+    return totals
 
 
 def _without_local_paths(value):
@@ -1074,7 +1309,23 @@ def _run_with_stable_baseline(args) -> dict:
         )
         try:
             with workspace_environment(work_root):
-                records = collect_online(manifest_args, work_root)
+                cache_persistence = None
+                try:
+                    records = collect_online(manifest_args, work_root)
+                finally:
+                    try:
+                        cache_persistence = persist_verified_cache_heads(
+                            work_root / "cache",
+                            args.seed_cache,
+                            already_allocated_bytes=allocated_bytes(work_root),
+                            maximum_additional_bytes=70 * 1024**3,
+                            minimum_free_bytes=args.minimum_free_gib * 1024**3,
+                        )
+                    except Exception as cache_error:
+                        emit_event(
+                            "FAIL", operation="persist-raw-cache", stage="incremental-preflight",
+                            details={"errorType": type(cache_error).__name__},
+                        )
                 payload = build_manifest(
                     manifest_args,
                     work_root,
@@ -1087,7 +1338,7 @@ def _run_with_stable_baseline(args) -> dict:
                 f"verified-upstream-inputs-failed:{type(error).__name__}:{safe_exception_detail(error)}"
             ) from error
 
-        attach_input_paths(payload, records)
+        attach_input_paths(payload, records, work_root)
         inputs_path = work_root / "planner-inputs.json"
         inputs_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
         plan = plan_candidate(
@@ -1097,6 +1348,28 @@ def _run_with_stable_baseline(args) -> dict:
             payload,
             args.external_geometry_contract,
         )
+        operation = plan.get("operation")
+        membership_totals = {"providers": 0, "cities": 0, "stops": 0}
+        if (operation == Operation.SCOPED_UPDATE
+                and eligible_for_scoped_update(plan)[0]):
+            try:
+                membership_totals = prepare_sqlite_memberships(
+                    repository, payload, plan, work_root, args.seed_cache,
+                )
+            except Exception as error:
+                return result(
+                    "BLOCKED",
+                    "sqlite-stop-membership-preparation-failed:" + type(error).__name__,
+                    plan=plan,
+                    errorDiagnostics=safe_exception_diagnostics(error),
+                    cachePersistence=cache_persistence,
+                )
+        if membership_totals["providers"]:
+            inputs_path.write_text(
+                json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8",
+            )
+            plan["sqliteMembershipPreparation"] = membership_totals
+        plan["cachePersistence"] = cache_persistence
         diagnostics = plan_diagnostics(plan, payload, baseline_state["inventory"])
         diagnostics_directory = getattr(args, "diagnostics_directory", None)
         if diagnostics_directory is not None:
@@ -1154,24 +1427,8 @@ def _run_with_stable_baseline(args) -> dict:
             return result("FULL_FALLBACK", "verified-upstream-artifact-manifest-missing", plan=plan)
         artifact_updates = {}
         replacements = []
-        if artifact_rebuild_sources(plan):
-            if not artifact_rebuilds_supported(plan):
-                return result("BLOCKED", "artifact-rebuild-adapter-is-not-supported", plan=plan)
-            try:
-                from scripts.incremental_artifact_rebuild import prepare_artifact_rebuilds
-
-                replacements, artifact_updates = prepare_artifact_rebuilds(
-                    repository, active_release, work_root, payload, plan,
-                )
-            except Exception as error:
-                return result(
-                    "BLOCKED",
-                    "artifact-rebuild-preparation-failed:" + type(error).__name__,
-                    plan=plan,
-                    errorDiagnostics=safe_exception_diagnostics(error),
-                )
         sqlite_inspection = None
-        artifact_only = operation == Operation.NOOP and bool(artifact_updates)
+        artifact_only = operation == Operation.NOOP and bool(artifact_rebuild_sources(plan))
         native_safe = artifact_only and artifact_rebuilds_supported(plan)
         native_reason = ("verified-artifact-only-inputs" if native_safe
                          else "operation-does-not-qualify-for-native-update")
@@ -1209,6 +1466,30 @@ def _run_with_stable_baseline(args) -> dict:
                 native_preflight_diagnostics = safe_exception_diagnostics(error)
         else:
             native_preflight_diagnostics = None
+        if operation in {Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE} and not native_safe:
+            return result(
+                "FULL_FALLBACK", native_reason, plan=plan,
+                errorDiagnostics=native_preflight_diagnostics,
+                cachePersistence=cache_persistence,
+            )
+        if artifact_rebuild_sources(plan):
+            if not artifact_rebuilds_supported(plan):
+                return result("BLOCKED", "artifact-rebuild-adapter-is-not-supported", plan=plan)
+            try:
+                from scripts.incremental_artifact_rebuild import prepare_artifact_rebuilds
+
+                replacements, artifact_updates = prepare_artifact_rebuilds(
+                    repository, active_release, work_root, payload, plan,
+                )
+            except Exception as error:
+                return result(
+                    "BLOCKED",
+                    "artifact-rebuild-preparation-failed:" + type(error).__name__,
+                    plan=plan,
+                    errorDiagnostics=safe_exception_diagnostics(error),
+                )
+        artifact_only = operation == Operation.NOOP and bool(artifact_updates)
+        native_safe = native_safe or (artifact_only and artifact_rebuilds_supported(plan))
         if os.environ.get("HALTEWECKER_ACTIVATION_DRY_RUN") == "1":
             native_safe = False
             native_reason = "activation-dry-run"
@@ -1426,7 +1707,7 @@ def persist_final_outcome(args, report: dict) -> None:
     persist_plan_diagnostics(args.diagnostics_directory, args.release_id, {
         key: report.get(key) for key in (
             "status", "reason", "sqliteOperation", "artifactOperation",
-            "providerOperationCounts", "activeReleaseID", "errorDiagnostics",
+            "providerOperationCounts", "activeReleaseID", "errorDiagnostics", "cachePersistence",
         )
     }, outcome=True)
 

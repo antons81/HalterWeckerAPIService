@@ -1032,6 +1032,18 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
         for key, adapter in job["adapters"].items():
             import_provider(connection, key, adapter, destination.parent)
             track_keys(connection, key, agencies=False)
+    provider_inputs = job.get("providerInputs", {})
+    if not isinstance(provider_inputs, dict) or set(provider_inputs) - set(imported):
+        raise BuildBlocked("provider input receipts do not match imported providers")
+    for provider, record in sorted(provider_inputs.items()):
+        if not isinstance(record, dict) or not isinstance(record.get("sha256"), str):
+            raise BuildBlocked(f"{provider}: provider input receipt is invalid")
+        encoded = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        connection.execute(
+            """INSERT INTO metadata(key, value) VALUES(?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (f"providerInput:{provider}", encoded),
+        )
     with timed(metrics, "derived"):
         for provider in imported:
             duplicates = connection.execute(

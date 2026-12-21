@@ -45,7 +45,7 @@ from scripts.gtfs_early_validation import (
     CalendarCoverageUnproven, feed_info_window, service_date_masks, validate_timetable,
     validate_calendar_window, validation_contract,
 )
-from scripts.gtfs_source_cache import validate_gtfs_archive
+from scripts.gtfs_source_cache import GTFSArtifactCache, validate_gtfs_archive
 from scripts.pipeline_observability import OperationMonitor, ProgressReporter, emit_event
 from scripts.incremental_build_planner import Manifest, Window, load_baseline, read_object
 from scripts.incremental_unified_sqlite import REPO, source_registry
@@ -226,6 +226,149 @@ def cache_seed(source: Path, destination: Path, source_ids: set[str] | None = No
         municipality_target = destination / "bkg" / municipality_name
         municipality_target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(municipality_source, municipality_target)
+
+
+def persist_verified_cache_heads(
+    source: Path,
+    destination: Path,
+    *,
+    already_allocated_bytes: int = 0,
+    maximum_additional_bytes: int = 70 * GIB,
+    minimum_free_bytes: int = 25 * GIB,
+) -> dict[str, object]:
+    """Promote validated workspace cache heads before the disposable workspace is removed."""
+    source = Path(source)
+    destination = Path(destination)
+    summary: dict[str, object] = {
+        "status": "PASS",
+        "promoted": 0,
+        "metadataUpdated": 0,
+        "unchanged": 0,
+        "skipped": 0,
+        "bytesCopied": 0,
+        "reasons": {},
+    }
+    if not source.is_dir() or source.is_symlink() or destination.is_symlink():
+        return summary
+    if source.resolve() == destination.resolve():
+        summary["status"] = "SKIP"
+        summary["reasons"] = {"same-cache-root": 1}
+        return summary
+
+    def skip(reason: str, source_id: str) -> None:
+        summary["skipped"] = int(summary["skipped"]) + 1
+        reasons = summary["reasons"]
+        reasons[reason] = reasons.get(reason, 0) + 1
+        emit_event("PROGRESS", operation="persist-raw-cache", stage="incremental-preflight",
+                   provider_id=source_id, details={"status": "SKIP", "reason": reason})
+
+    for parent in (Path("."), Path("austria")):
+        source_root = source / parent
+        if not source_root.is_dir() or source_root.is_symlink():
+            continue
+        target_root = destination / parent
+        source_cache = GTFSArtifactCache(source_root)
+        target_cache = GTFSArtifactCache(target_root)
+        for directory in sorted(source_root.iterdir()):
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            source_id = directory.name
+            try:
+                source_archive, source_state_path, source_lock_path = source_cache._paths(source_id)
+                target_archive, target_state_path, target_lock_path = target_cache._paths(source_id)
+            except ValueError:
+                skip("invalid-source-id", source_id)
+                continue
+            if (source_archive.is_symlink() or source_state_path.is_symlink()
+                    or not source_archive.is_file() or not source_state_path.is_file()
+                    or source_lock_path.is_symlink() or not source_lock_path.is_file()):
+                continue
+
+            started = time.monotonic()
+            try:
+                if not source_cache.validate_cached_archive(source_id):
+                    skip("workspace-cache-head-unverified", source_id)
+                    continue
+                source_state = source_cache.state(source_id)
+                expected_sha = source_state.get("sha256") if source_state else None
+                expected_size = source_state.get("size") if source_state else None
+                if (not isinstance(expected_sha, str) or len(expected_sha) != 64
+                        or not isinstance(expected_size, int)
+                        or expected_size != source_archive.stat().st_size):
+                    skip("workspace-cache-state-invalid", source_id)
+                    continue
+
+                target_archive.parent.mkdir(parents=True, exist_ok=True)
+                if (target_archive.is_symlink() or target_state_path.is_symlink()
+                        or target_lock_path.is_symlink()):
+                    skip("persistent-cache-path-is-symlink", source_id)
+                    continue
+                with target_lock_path.open("a+") as target_lock:
+                    fcntl.flock(target_lock.fileno(), fcntl.LOCK_EX)
+                    target_state = target_cache._read_state(target_state_path)
+                    target_valid = target_cache._state_artifact_is_valid(target_archive, target_state)
+                    if (target_valid and target_state is not None
+                            and target_state.get("sha256") == expected_sha
+                            and target_state.get("size") == expected_size):
+                        current = dict(source_state)
+                        current["fileIdentity"] = target_cache._file_identity(target_archive)
+                        if current != target_state:
+                            target_cache._write_state(target_state_path, current)
+                            summary["metadataUpdated"] = int(summary["metadataUpdated"]) + 1
+                            status = "metadata-updated"
+                        else:
+                            summary["unchanged"] = int(summary["unchanged"]) + 1
+                            status = "unchanged"
+                        emit_event("PASS", operation="persist-raw-cache", stage="incremental-preflight",
+                                   provider_id=source_id, elapsed_seconds=time.monotonic() - started,
+                                   details={"status": status, "bytesCopied": 0})
+                        continue
+
+                allocated = source_archive.stat().st_blocks * 512
+                if source_archive.stat().st_dev != target_archive.parent.stat().st_dev:
+                    skip("cache-promotion-cross-filesystem", source_id)
+                    continue
+                free = free_bytes(destination if destination.exists() else destination.parent)
+                copied_before = int(summary["bytesCopied"])
+                if (already_allocated_bytes + copied_before + allocated > maximum_additional_bytes
+                        or free - allocated < minimum_free_bytes):
+                    skip("disk-budget", source_id)
+                    continue
+
+                state_url = source_state.get("url")
+                target_cache.resolve(
+                    source_id, str(source_archive),
+                    source_version=source_state.get("sourceVersion")
+                    if isinstance(source_state.get("sourceVersion"), dict) else None,
+                    state_url=state_url if isinstance(state_url, str) else None,
+                    metadata_probe=False,
+                    force_download=True,
+                )
+                with target_lock_path.open("a+") as target_lock:
+                    fcntl.flock(target_lock.fileno(), fcntl.LOCK_EX)
+                    promoted_state = target_cache._read_state(target_state_path)
+                    if (promoted_state is None or promoted_state.get("sha256") != expected_sha
+                            or promoted_state.get("size") != expected_size):
+                        skip("workspace-cache-changed-during-promotion", source_id)
+                        continue
+                    current = dict(source_state)
+                    current["fileIdentity"] = target_cache._file_identity(target_archive)
+                    target_cache._write_state(target_state_path, current)
+                summary["promoted"] = int(summary["promoted"]) + 1
+                summary["bytesCopied"] = copied_before + allocated
+                emit_event("PASS", operation="persist-raw-cache", stage="incremental-preflight",
+                           provider_id=source_id, elapsed_seconds=time.monotonic() - started,
+                           details={"status": "promoted", "bytesCopied": allocated})
+            except (OSError, ValueError, zipfile.BadZipFile) as error:
+                skip("promotion-failed:" + type(error).__name__, source_id)
+
+    if int(summary["skipped"]):
+        summary["status"] = "PARTIAL"
+    emit_event("PASS" if summary["status"] == "PASS" else "PROGRESS",
+               operation="persist-raw-cache", stage="incremental-preflight",
+               details={key: value for key, value in summary.items() if key != "reasons"}
+               | {"skipReasons": summary["reasons"]})
+    return summary
 
 
 def require_online_configuration(args) -> None:

@@ -332,6 +332,75 @@ class VerifiedUpstreamTests(unittest.TestCase):
             (destination / "austria/vor-2026/current.zip").stat().st_ino,
         )
 
+    def test_verified_workspace_cache_heads_survive_disposable_workspace_cleanup(self):
+        workspace_cache_root = self.root / "workspace-cache"
+        persistent_cache_root = self.root / "persistent-cache"
+        source_cache = GTFSArtifactCache(workspace_cache_root / "austria")
+        source_feed = self.receipt("annual-current")
+        with patch("scripts.gtfs_source_cache.urllib.request.urlopen", return_value=FakeResponse(
+            Path(source_feed["path"]).read_bytes(), headers={"ETag": '"current"'},
+        )):
+            resolved = source_cache.resolve(
+                "vor-2027", "https://example.test/vor/2027.zip",
+                source_version={"year": 2027, "version": "current"},
+                metadata_probe=False,
+            )
+        state = source_cache.state("vor-2027")
+        state["earlyValidation"] = {"rawSHA256": state["sha256"], "complete": True}
+        archive, state_path, lock_path = source_cache._paths("vor-2027")
+        with lock_path.open("r") as lock:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            source_cache._write_state(state_path, state)
+
+        summary = builder.persist_verified_cache_heads(
+            workspace_cache_root, persistent_cache_root,
+            already_allocated_bytes=0,
+            maximum_additional_bytes=1024**3,
+            minimum_free_bytes=0,
+        )
+        promoted_cache = GTFSArtifactCache(persistent_cache_root / "austria")
+        promoted_archive, _, _ = promoted_cache._paths("vor-2027")
+        promoted_state = promoted_cache.state("vor-2027")
+
+        self.assertEqual(summary["promoted"], 1)
+        self.assertEqual(summary["bytesCopied"], archive.stat().st_blocks * 512)
+        self.assertEqual(promoted_archive.read_bytes(), archive.read_bytes())
+        self.assertFalse(promoted_archive.samefile(archive))
+        self.assertEqual(promoted_state["sourceVersion"], {"year": 2027, "version": "current"})
+        self.assertEqual(promoted_state["earlyValidation"], state["earlyValidation"])
+        self.assertTrue(promoted_cache.validate_cached_archive("vor-2027"))
+
+        repeated = builder.persist_verified_cache_heads(
+            workspace_cache_root, persistent_cache_root,
+            already_allocated_bytes=0,
+            maximum_additional_bytes=1024**3,
+            minimum_free_bytes=0,
+        )
+        self.assertEqual(repeated["bytesCopied"], 0)
+        self.assertEqual(repeated["unchanged"], 1)
+
+    def test_verified_workspace_cache_promotion_respects_disk_reserve(self):
+        workspace_cache_root = self.root / "workspace-cache"
+        persistent_cache_root = self.root / "persistent-cache"
+        source_cache = GTFSArtifactCache(workspace_cache_root)
+        source_feed = self.receipt("disk-guard")
+        with patch("scripts.gtfs_source_cache.urllib.request.urlopen", return_value=FakeResponse(
+            Path(source_feed["path"]).read_bytes(), headers={"ETag": '"guard"'},
+        )):
+            source_cache.resolve("germany", "https://example.test/germany.zip", metadata_probe=False)
+        with patch.object(builder, "free_bytes", return_value=0):
+            summary = builder.persist_verified_cache_heads(
+                workspace_cache_root, persistent_cache_root,
+                already_allocated_bytes=0,
+                maximum_additional_bytes=1024**3,
+                minimum_free_bytes=1,
+            )
+
+        self.assertEqual(summary["status"], "PARTIAL")
+        self.assertEqual(summary["reasons"], {"disk-budget": 1})
+        self.assertFalse((persistent_cache_root / "germany/current.zip").exists())
+
     def test_calendar_exclusion_does_not_remove_rule_coverage(self):
         path = self.root / "exceptions.zip"
         make_feed(path, "exceptions", exceptions=True)
