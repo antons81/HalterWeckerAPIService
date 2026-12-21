@@ -312,6 +312,83 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.assertEqual(actual.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertIsNone(actual.execute("PRAGMA foreign_key_check").fetchone())
 
+    def test_scoped_membership_handoff_keeps_merge_group_namespaces_separate(self):
+        from scripts.incremental_pipeline_orchestrator import prepare_sqlite_memberships
+
+        providers = ("ttc-surface", "ttc-subway")
+        payload_sources = {}
+        for provider in providers:
+            archive_path = self.root / f"{provider}-toronto.zip"
+            route_type = "1" if provider == "ttc-subway" else "3"
+            with zipfile.ZipFile(
+                archive_path, "w", compression=zipfile.ZIP_DEFLATED,
+            ) as archive:
+                archive.writestr(
+                    "agency.txt",
+                    "agency_id,agency_name\na,Fixture Toronto\n",
+                )
+                archive.writestr(
+                    "routes.txt",
+                    f"route_id,route_short_name,route_type,agency_id\nr,7,{route_type},a\n",
+                )
+                archive.writestr(
+                    "stops.txt",
+                    "stop_id,stop_code,stop_name,stop_lat,stop_lon\n"
+                    "s1,s1,First stop,43.6532,-79.3832\n"
+                    "s2,s2,Second stop,43.6600,-79.3800\n",
+                )
+                archive.writestr(
+                    "trips.txt",
+                    "route_id,service_id,trip_id,trip_headsign,direction_id\n"
+                    "r,svc,t1,Fixture destination,0\n",
+                )
+                archive.writestr(
+                    "stop_times.txt",
+                    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                    "t1,08:00:00,08:00:00,s1,1\n"
+                    "t1,08:10:00,08:10:00,s2,2\n",
+                )
+                archive.writestr(
+                    "calendar.txt",
+                    "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+                    "start_date,end_date\nsvc,1,1,1,1,1,1,1,20261001,20261231\n",
+                )
+            payload_sources[provider] = source(
+                sha256=content(archive_path),
+                path=archive_path.name,
+                validation="passed",
+            )
+
+        payload = {"sources": payload_sources}
+        plan = {
+            "sources": {
+                provider: {"effectiveWork": stage.Operation.SCOPED_UPDATE}
+                for provider in providers
+            },
+        }
+        totals = prepare_sqlite_memberships(
+            stage.REPO,
+            payload,
+            plan,
+            self.root,
+            self.root / "processed-cache",
+        )
+
+        self.assertEqual(totals["providers"], 2)
+        self.assertEqual(totals["cities"], 2)
+        self.assertFalse(
+            any(self.root.glob("prepared-sqlite-packages-*/.external-namespaces"))
+        )
+        for provider in providers:
+            membership = payload_sources[provider]["sqliteMemberships"]
+            encoded = self.root.joinpath(membership["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(encoded).hexdigest(), membership["sha256"])
+            city_memberships = json.loads(encoded)
+            self.assertEqual(
+                set(city_memberships["toronto"]),
+                {f"{provider}:s1", f"{provider}:s2"},
+            )
+
     def test_native_copy_on_write_keeps_open_reader_and_baseline_unchanged(self):
         source = self.root / "clone-source.sqlite"
         target = self.root / "clone-target.sqlite"

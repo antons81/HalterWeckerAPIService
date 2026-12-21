@@ -1244,6 +1244,7 @@ class ExternalGTFSRegistryTests(unittest.TestCase):
                 set(trips), {"ttc-surface:trip-600", "ttc-subway:trip-600"}
             )
             self.assertEqual(set(lines), {"ttc-surface:100", "ttc-subway:100"})
+            self.assertFalse((output / ".external-namespaces").exists())
 
     def test_toronto_merge_skips_json_when_all_members_use_shared_sqlite(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

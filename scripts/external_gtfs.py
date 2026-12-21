@@ -3216,6 +3216,7 @@ def process_external_gtfs_sources(
     kyiv_resource_cache: KyivResourceCache | None = None,
     use_normalized_context: bool = True,
     exact_cache_only: bool = False,
+    preserve_namespaced_outputs: bool = False,
 ) -> tuple[
     list[dict[str, object]],
     list[dict[str, object]],
@@ -4111,7 +4112,8 @@ def process_external_gtfs_sources(
     )
 
     cleanup_started = time.monotonic()
-    shutil.rmtree(namespace_root, ignore_errors=True)
+    if not preserve_namespaced_outputs:
+        shutil.rmtree(namespace_root, ignore_errors=True)
     print(
         "[ExternalGTFS] stage=merge-cleanup "
         f"duration={time.monotonic() - cleanup_started:.2f}s",

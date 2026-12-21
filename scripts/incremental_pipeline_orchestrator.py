@@ -9,6 +9,7 @@ from dataclasses import replace
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import traceback
@@ -727,96 +728,103 @@ def prepare_sqlite_memberships(
         del headers
         return zipfile.ZipFile(path)
 
-    process_external_gtfs_sources(
-        repository_root=config_root,
-        sources_path=config_root / "config/external-gtfs-sources.json",
-        url_by_provider=archive_paths,
-        output=output,
-        load_gtfs_archive=open_verified_archive,
-        environ=environment,
-        selected_source_ids=affected,
-        gtfs_cache=GTFSArtifactCache(processed_cache_root),
-    )
-
     membership_root = workspace_root / ("prepared-sqlite-memberships-" + uuid.uuid4().hex)
     membership_root.mkdir()
     totals = {"providers": 0, "cities": 0, "stops": 0}
-    for provider_id in sorted(affected):
-        source = external_sources[provider_id]
-        city_list = load_external_cities(source, config_root)
-        namespace = str(source.get("namespace", ""))
-        stop_prefix = str(
-            source.get("staticStopIDPrefix")
-            or namespace
-            or source.get("identifierPrefix", "")
+    completed = False
+    try:
+        process_external_gtfs_sources(
+            repository_root=config_root,
+            sources_path=config_root / "config/external-gtfs-sources.json",
+            url_by_provider=archive_paths,
+            output=output,
+            load_gtfs_archive=open_verified_archive,
+            environ=environment,
+            selected_source_ids=affected,
+            gtfs_cache=GTFSArtifactCache(processed_cache_root),
+            preserve_namespaced_outputs=True,
         )
-        namespaced_output = output / ".external-namespaces" / provider_id
-        provider_output = (
-            namespaced_output
-            if namespaced_output.is_dir()
-            else output
-        )
-        city_memberships: dict[str, list[str]] = {}
-        for city in city_list:
-            city_id = str(city["id"])
-            package_path = provider_output / "stops" / f"{city_id}.json"
-            if package_path.is_symlink() or not package_path.is_file():
-                raise ValueError(
-                    f"{provider_id}: stop-package output is missing for city {city_id}"
-                )
-            package = json.loads(package_path.read_text(encoding="utf-8"))
-            if not isinstance(package, list) or not package:
-                raise ValueError(
-                    f"{provider_id}: stop-package output is empty or invalid for city {city_id}"
-                )
-            memberships = set()
-            for item in package:
-                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+        for provider_id in sorted(affected):
+            source = external_sources[provider_id]
+            city_list = load_external_cities(source, config_root)
+            namespace = str(source.get("namespace", ""))
+            stop_prefix = str(
+                source.get("staticStopIDPrefix")
+                or namespace
+                or source.get("identifierPrefix", "")
+            )
+            namespaced_output = output / ".external-namespaces" / provider_id
+            provider_output = (
+                namespaced_output
+                if namespaced_output.is_dir()
+                else output
+            )
+            city_memberships: dict[str, list[str]] = {}
+            for city in city_list:
+                city_id = str(city["id"])
+                package_path = provider_output / "stops" / f"{city_id}.json"
+                if package_path.is_symlink() or not package_path.is_file():
                     raise ValueError(
-                        f"{provider_id}: stop-package membership is invalid for city {city_id}"
+                        f"{provider_id}: stop-package output is missing for city {city_id}"
                     )
-                stop_id = item["id"]
-                if namespace:
-                    if not stop_id.startswith(namespace):
+                package = json.loads(package_path.read_text(encoding="utf-8"))
+                if not isinstance(package, list) or not package:
+                    raise ValueError(
+                        f"{provider_id}: stop-package output is empty or invalid for city {city_id}"
+                    )
+                memberships = set()
+                for item in package:
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), str):
                         raise ValueError(
-                            f"{provider_id}: stop-package namespace mismatch for city {city_id}"
+                            f"{provider_id}: stop-package membership is invalid for city {city_id}"
                         )
-                    stop_id = stop_id[len(namespace):]
-                if not stop_id:
+                    stop_id = item["id"]
+                    if namespace:
+                        if not stop_id.startswith(namespace):
+                            raise ValueError(
+                                f"{provider_id}: stop-package namespace mismatch for city {city_id}"
+                            )
+                        stop_id = stop_id[len(namespace):]
+                    if not stop_id:
+                        raise ValueError(
+                            f"{provider_id}: stop-package contains an empty stop ID"
+                        )
+                    memberships.add(stop_prefix + stop_id)
+                if not memberships:
                     raise ValueError(
-                        f"{provider_id}: stop-package contains an empty stop ID"
+                        f"{provider_id}: stop-package has no SQLite memberships for city {city_id}"
                     )
-                memberships.add(stop_prefix + stop_id)
-            if not memberships:
-                raise ValueError(
-                    f"{provider_id}: stop-package has no SQLite memberships for city {city_id}"
-                )
-            city_memberships[city_id] = sorted(memberships)
+                city_memberships[city_id] = sorted(memberships)
 
-        membership_path = membership_root / f"{provider_id}.json"
-        encoded = (json.dumps(
-            city_memberships, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ) + "\n").encode("utf-8")
-        membership_path.write_bytes(encoded)
-        sources[provider_id]["sqliteMemberships"] = {
-            "path": membership_path.relative_to(workspace_root).as_posix(),
-            "sha256": hashlib.sha256(encoded).hexdigest(),
-            "size": len(encoded),
-            "generator": "build_external_stop_packages",
-        }
-        totals["providers"] += 1
-        totals["cities"] += len(city_memberships)
-        totals["stops"] += sum(len(items) for items in city_memberships.values())
-        emit_event(
-            "PASS", operation="prepare-sqlite-memberships",
-            stage="incremental-preflight", provider_id=provider_id,
-            details={
-                "cities": len(city_memberships),
-                "stops": sum(len(items) for items in city_memberships.values()),
-                "processedCache": "enabled" if provider_id in cacheable else "not-supported",
-            },
-        )
-    return totals
+            membership_path = membership_root / f"{provider_id}.json"
+            encoded = (json.dumps(
+                city_memberships, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ) + "\n").encode("utf-8")
+            membership_path.write_bytes(encoded)
+            sources[provider_id]["sqliteMemberships"] = {
+                "path": membership_path.relative_to(workspace_root).as_posix(),
+                "sha256": hashlib.sha256(encoded).hexdigest(),
+                "size": len(encoded),
+                "generator": "build_external_stop_packages",
+            }
+            totals["providers"] += 1
+            totals["cities"] += len(city_memberships)
+            totals["stops"] += sum(len(items) for items in city_memberships.values())
+            emit_event(
+                "PASS", operation="prepare-sqlite-memberships",
+                stage="incremental-preflight", provider_id=provider_id,
+                details={
+                    "cities": len(city_memberships),
+                    "stops": sum(len(items) for items in city_memberships.values()),
+                    "processedCache": "enabled" if provider_id in cacheable else "not-supported",
+                },
+            )
+        completed = True
+        return totals
+    finally:
+        shutil.rmtree(output / ".external-namespaces", ignore_errors=True)
+        if not completed:
+            shutil.rmtree(membership_root, ignore_errors=True)
 
 
 def _without_local_paths(value):
