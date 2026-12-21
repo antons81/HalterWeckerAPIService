@@ -512,7 +512,12 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             ),
         )
         self.assertEqual(report["status"], "FULL_FALLBACK")
-        self.assertEqual(report["reason"], "native-writer-preflight-failed:ValueError")
+        self.assertEqual(
+            report["reason"],
+            "native-writer-preflight-failed:ValueError:missing evidence",
+        )
+        self.assertEqual(report["errorDiagnostics"][0]["detail"], "missing evidence")
+        self.assertTrue(report["errorDiagnostics"][0]["frames"])
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
 
     def test_scoped_update_with_unresolved_or_geometry_blockers_fails_closed(self):
@@ -544,7 +549,11 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             ),
         )
         self.assertEqual(report["status"], "FULL_FALLBACK")
-        self.assertEqual(report["reason"], "native-writer-preflight-failed:ValueError")
+        self.assertEqual(
+            report["reason"],
+            "native-writer-preflight-failed:ValueError:missing evidence",
+        )
+        self.assertEqual(report["errorDiagnostics"][0]["detail"], "missing evidence")
         self.assertEqual(self.pointer.resolve(), self.active.resolve())
 
     def test_scoped_update_uses_native_writer_and_sealed_freshness(self):

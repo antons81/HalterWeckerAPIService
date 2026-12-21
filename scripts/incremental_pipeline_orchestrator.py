@@ -98,6 +98,7 @@ def result(status: str, reason: str, *, plan: dict | None = None, **extra) -> di
         "activeReleaseID": extra.get("activeReleaseID"),
         "transactionJournal": extra.get("transactionJournal"),
         "disk": extra.get("disk"),
+        "errorDiagnostics": extra.get("errorDiagnostics"),
     }
 
 
@@ -1178,6 +1179,7 @@ def _run_with_stable_baseline(args) -> dict:
             operation in {Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE}
             and artifact_rebuilds_supported(plan)
         ):
+            native_preflight_diagnostics = None
             try:
                 inspection_options = {}
                 groups = frozenset(plan.get("preservedArtifactGroups", []))
@@ -1200,7 +1202,13 @@ def _run_with_stable_baseline(args) -> dict:
             except Exception as error:
                 # The detached candidate path remains the safe fallback when
                 # a baseline cannot satisfy the narrower active-writer contract.
-                native_reason = f"native-writer-preflight-failed:{type(error).__name__}"
+                native_reason = (
+                    f"native-writer-preflight-failed:{type(error).__name__}:"
+                    f"{safe_exception_detail(error)}"
+                )
+                native_preflight_diagnostics = safe_exception_diagnostics(error)
+        else:
+            native_preflight_diagnostics = None
         if os.environ.get("HALTEWECKER_ACTIVATION_DRY_RUN") == "1":
             native_safe = False
             native_reason = "activation-dry-run"
@@ -1384,7 +1392,10 @@ def _run_with_stable_baseline(args) -> dict:
             )
 
         # An unverified native update must not silently clone the unified database.
-        return result("FULL_FALLBACK", native_reason, plan=plan)
+        return result(
+            "FULL_FALLBACK", native_reason, plan=plan,
+            errorDiagnostics=native_preflight_diagnostics,
+        )
 
 
 def parse_args(argv=None):
