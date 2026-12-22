@@ -308,13 +308,6 @@ def _writer_lease(root: Path) -> Iterator[None]:
 def _exclusive_operation(root: Path) -> Iterator[None]:
     """Share the pipeline-wide locks before taking the reader/writer gate."""
 
-    # The outer disk-budget supervisor already owns the pipeline lock. Taking
-    # it again from its child would self-deadlock before the native writer gate.
-    if os.environ.get("HALTEWECKER_INCREMENTAL_SUPERVISED") == "1":
-        with _writer_lease(root):
-            yield
-        return
-
     try:
         from scripts.disk_budget import operation_context
     except ImportError as error:
@@ -839,12 +832,23 @@ def _reseal_scoped_sources(incremental, updates, freshness, window):
         calendar = incoming.get("calendarEvidence")
         if (source.get("sha256") != update.get("previousSHA256") or not isinstance(sha, str)
                 or incoming.get("sha256") != sha or incoming.get("validation") != "passed"
-                or not isinstance(calendar, dict) or calendar.get("rawSHA256") != sha
-                or source.get("components")):
+                or not isinstance(calendar, dict) or calendar.get("rawSHA256") != sha):
             raise NativeTransactionError(f"{provider}: scoped input evidence does not match")
         if calendar.get("complete") is not True:
             raise NativeTransactionError(f"{provider}: scoped calendar coverage is incomplete")
-        for key in ("etag", "lastModified"):
+        previous_components = {key: value.get("sha256") for key, value in source.get("components", {}).items()}
+        incoming_components = incoming.get("components", {})
+        if not isinstance(incoming_components, dict) or any(
+            not isinstance(value, dict) or value.get("status") != "verified"
+            or not isinstance(value.get("sha256"), str) for value in incoming_components.values()
+        ):
+            raise NativeTransactionError(f"{provider}: scoped component provenance is invalid")
+        current_components = {key: value["sha256"] for key, value in incoming_components.items()}
+        if (previous_components != update.get("previousComponents", {})
+                or current_components != update.get("inputComponents", {})):
+            raise NativeTransactionError(f"{provider}: scoped component checksums differ from the writer inputs")
+        source["components"] = incoming_components
+        for key in ("etag", "lastModified", "httpStatus"):
             source.pop(key, None)
         source["sha256"] = sha
         source["status"] = "verified"
@@ -920,6 +924,10 @@ def _reseal_artifact_sources(incremental, updates, release: Path) -> None:
                 source[key] = record[key]
             elif key in {"calendarEvidence", "publishedWindow", "publishedServiceDates"}:
                 source.pop(key, None)
+        if "requiredWindow" in record:
+            source["publishedWindow"] = record["requiredWindow"]
+        if "coverage" in record:
+            source["coverage"] = record["coverage"]
         if source_id == "rnv":
             dependency = receipt.get("rnvDependencyEvidence")
             if not isinstance(dependency, dict):
@@ -1102,6 +1110,10 @@ def _reseal_active_release(
         raise NativeTransactionError("active release metadata is unreadable") from error
     if not isinstance(metadata, dict) or metadata.get("releaseID") != release.name:
         raise NativeTransactionError("active release metadata identity is invalid")
+    stop_manifest = json.loads((release / "stop-data/manifest.json").read_text(encoding="utf-8"))
+    if stop_manifest.get("releaseID") != release.name or not isinstance(stop_manifest.get("version"), str):
+        raise NativeTransactionError("published stop-data manifest version is invalid")
+    metadata["stopManifestVersion"] = stop_manifest["version"]
     incremental = metadata.get("incrementalBuild")
     baseline_manifest = reseal.get("baselineManifest")
     if baseline_manifest is None:
@@ -1537,8 +1549,17 @@ def apply_candidate_update(
                 if fault_hook:
                     fault_hook("transaction-started")
                 if apply_rows is not None:
+                    manifest_replacement = next((entry for entry in replacements
+                                                 if entry.target_relative_path == "stop-data/manifest.json"), None)
+                    def apply_with_manifest(db):
+                        apply_rows(db)
+                        if manifest_replacement is not None:
+                            manifest = json.loads(manifest_replacement.source.read_text(encoding="utf-8"))
+                            if manifest.get("releaseID") != candidate.name or not isinstance(manifest.get("version"), str):
+                                raise NativeTransactionError("replacement stop-data manifest is invalid")
+                            _set_metadata(db, "stopDataManifestVersion", manifest["version"])
                     journal["undo"] = _capture_changes(
-                        connection, transaction_dir, apply_rows, disk_guard
+                        connection, transaction_dir, apply_with_manifest, disk_guard
                     )
                 for mutation in mutations:
                     connection.execute(mutation.forward, mutation.parameters)
@@ -1978,11 +1999,13 @@ def finalize_transaction(data_root: Path | str, transaction_dir: Path | str) -> 
     with _exclusive_operation(root):
         _assert_candidate(root, candidate, database, allow_active=active_target)
         journal = _read_journal(directory)
-        if journal.get("state") != "COMMITTED":
-            raise NativeTransactionError("only a committed transaction can be finalized")
-        if _marker_state(database, str(journal["markerKey"])) != "COMMITTED":
+        state = journal.get("state")
+        if state not in {"COMMITTED", "ROLLED_BACK"} or (state == "ROLLED_BACK" and not active_target):
+            raise NativeTransactionError("only a verified active rollback or committed transaction can be finalized")
+        if _marker_state(database, str(journal["markerKey"])) != state:
             raise NativeTransactionError("SQLite commit marker does not match the journal")
-        if _marker_state(database, HEAD_KEY) != directory.name:
+        expected_head = directory.name if state == "COMMITTED" else journal.get("previousHead")
+        if _marker_state(database, HEAD_KEY) != expected_head:
             raise NativeTransactionError("only the latest native transaction can be finalized")
         if active_target:
             _verify_active_commit(candidate, journal)

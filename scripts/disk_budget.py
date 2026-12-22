@@ -270,15 +270,25 @@ def operation_context(root: Path, minimum_gib: int = MINIMUM_FREE_GIB):
 
     lock_handles = []
     try:
-        for lock_path in _lock_paths(filesystem_root):
+        lock_paths = _lock_paths(filesystem_root)
+        inherited = os.environ.get("HALTEWECKER_INCREMENTAL_INHERITED_LOCK_FDS")
+        inherited_fds = None
+        if inherited is not None:
+            try:
+                inherited_fds = tuple(int(value) for value in inherited.split(","))
+            except ValueError as error:
+                raise OperationLockUnavailable("invalid inherited pipeline lock descriptors") from error
+            if len(inherited_fds) != len(lock_paths) or len(set(inherited_fds)) != len(lock_paths):
+                raise OperationLockUnavailable("incomplete inherited pipeline lock descriptors")
+        for index, lock_path in enumerate(lock_paths):
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             if lock_path.is_symlink():
                 raise OperationLockUnavailable(f"unsafe lock path: {lock_path}")
-            descriptor = os.open(
-                lock_path,
-                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o660,
-            )
+            try:
+                descriptor = (os.dup(inherited_fds[index]) if inherited_fds is not None else
+                              os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o660))
+            except OSError as error:
+                raise OperationLockUnavailable(f"pipeline lock descriptor unavailable: {lock_path.name}") from error
             handle_stat = os.fstat(descriptor)
             try:
                 path_stat = os.stat(lock_path, follow_symlinks=False)
@@ -437,6 +447,7 @@ def run_guarded(
         child_env["PYTHONUNBUFFERED"] = "1"
         if budget is not None:
             child_env["HALTEWECKER_INCREMENTAL_SUPERVISED"] = "1"
+            child_env["HALTEWECKER_INCREMENTAL_INHERITED_LOCK_FDS"] = ",".join(map(str, budget.lock_fds))
         process_options["env"] = child_env
         process = subprocess.Popen(background_command(command), **process_options)
 
@@ -529,6 +540,10 @@ def main() -> None:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a build command is required")
+    if os.environ.get("HALTEWECKER_INCREMENTAL_INHERITED_LOCK_FDS") is not None:
+        with operation_context(args.root, args.minimum_free_gib):
+            status = run_guarded(command, args.root, args.minimum_free_gib)
+        raise SystemExit(status)
     raise SystemExit(run_guarded(command, args.root, args.minimum_free_gib))
 
 

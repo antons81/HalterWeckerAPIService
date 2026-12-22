@@ -731,6 +731,18 @@ if ! "$FLOCK_BIN" -n 10; then
   exit 1
 fi
 
+if [[ "$RUN_MODE" == "normal" && "$NO_ACTIVATE" != "1" && "$INCREMENTAL_PRODUCTION" == "1" && "$UNIFIED_SQLITE_PIPELINE" == "1" ]]; then
+  HALTEWECKER_VBB_REFRESH_LOCK="${HALTEWECKER_VBB_REFRESH_LOCK:-/run/lock/haltewecker-vbb-refresh.lock}"
+  mkdir -p "$(dirname "$HALTEWECKER_VBB_REFRESH_LOCK")"
+  exec 11>"$HALTEWECKER_VBB_REFRESH_LOCK"
+  if ! "$FLOCK_BIN" -n 11; then
+    echo "[StopData] VBB refresh lock is held by another job" >&2
+    exit 1
+  fi
+  export STOP_DATA_LOCK STATIC_DEPARTURES_LOCK HALTEWECKER_VBB_REFRESH_LOCK
+  export HALTEWECKER_INCREMENTAL_INHERITED_LOCK_FDS=9,10,11
+fi
+
 # Invalidate the standalone static-departures handoff before starting a new
 # stop-data build. A failed build must never leave the previous release eligible
 # for the downstream nightly static-departures timer. Resume preserves the
@@ -1184,7 +1196,7 @@ haltewecker_activation_readiness() {
     providers="${PREVIOUS_STATIC_PROVIDER_IDS:-${HALTEWECKER_RUNTIME_PROVIDER_IDS:-}}"
   fi
   python3 "$REPO/scripts/active_release_readiness.py" haltewecker \
-    --container static-departures-api --release-id "$expected_release" \
+    --container "${HALTEWECKER_STATIC_CONTAINER_NAME:-static-departures-api}" --release-id "$expected_release" \
     --providers "$providers" --runtime-mode "$runtime_mode" --purpose "$purpose"
 }
 
@@ -1193,7 +1205,7 @@ native_active_consumer_readiness() {
   local static_environment
   local runtime_mode
   capture_route_recall_state || return 1
-  static_environment="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' static-departures-api)" || return 1
+  static_environment="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${HALTEWECKER_STATIC_CONTAINER_NAME:-static-departures-api}")" || return 1
   runtime_mode="$(printf '%s\n' "$static_environment" | awk -F= '$1 == "HALTEWECKER_STATIC_DEPARTURES_RUNTIME_MODE" { print $2; exit }')"
   if [[ -z "$runtime_mode" ]]; then
     if printf '%s\n' "$static_environment" | grep -qx 'HALTEWECKER_STATIC_DEPARTURES_HYBRID_RUNTIME=1'; then
@@ -1862,6 +1874,12 @@ if [[ "$RUN_MODE" == "normal" && "$NO_ACTIVATE" != "1" &&
     --diagnostics-directory "$DIAGNOSTICS_ROOT/incremental-plans"
     --result "$EARLY_INCREMENTAL_RESULT_FILE"
   )
+  if [[ -n "${HALTEWECKER_INCREMENTAL_OFFLINE_INPUTS:-}" ]]; then
+    early_args+=(--offline-inputs "$HALTEWECKER_INCREMENTAL_OFFLINE_INPUTS")
+    if [[ -n "${HALTEWECKER_INCREMENTAL_REFERENCE_DATE:-}" ]]; then
+      early_args+=(--reference-date "$HALTEWECKER_INCREMENTAL_REFERENCE_DATE")
+    fi
+  fi
   if [[ -n "${HALTEWECKER_EXTERNAL_GEOMETRY_CONTRACT:-}" ]]; then
     early_args+=(--external-geometry-contract "$HALTEWECKER_EXTERNAL_GEOMETRY_CONTRACT")
   fi
@@ -1956,6 +1974,8 @@ PY
           echo "[Nightly] ERROR: baseline consumer readiness failed after native rollback" >&2
           exit 1
         fi
+        python3 -B "$REPO/scripts/native_incremental_transaction.py" finalize \
+          --data-root "$DATA_ROOT" --journal "$ACTIVE_NATIVE_JOURNAL" || exit 1
         exit 1
       fi
       if ! python3 -B "$REPO/scripts/native_incremental_transaction.py" finalize \

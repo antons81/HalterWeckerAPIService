@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -66,6 +67,11 @@ def verify_native_readers(root: Path) -> None:
         containers = json.loads(_command("docker", "inspect", *ids))
     except (ValueError, TypeError) as error:
         raise ReaderCoordinationError("container inventory is invalid") from error
+    static_name = os.environ.get("HALTEWECKER_STATIC_CONTAINER_NAME", "static-departures-api")
+    route_name = os.environ.get("HALTEWECKER_ROUTERECALL_CONTAINER_NAME", "routerecall-api")
+    if (root.is_relative_to(Path("/srv/haltewecker")) or root.is_relative_to(Path("/data"))) and (
+            static_name != "static-departures-api" or route_name != "routerecall-api"):
+        raise ReaderCoordinationError("consumer name overrides are forbidden for production")
     found = set()
     for container in containers:
         name = container["Name"].lstrip("/")
@@ -89,15 +95,15 @@ def verify_native_readers(root: Path) -> None:
             if any(mount.get("RW") for mount, _source in mounts):
                 raise ReaderCoordinationError(f"{name}: writable infrastructure mount")
             continue
-        kind = "static" if name == "static-departures-api" else "route" if (
-            name == "routerecall-api" or name.startswith("routerecall-geometry-")) else None
+        kind = "static" if name == static_name else "route" if (
+            name == route_name or name.startswith("routerecall-geometry-")) else None
         if kind is None or len(mounts) != 1 or mounts[0][1] != root:
             raise ReaderCoordinationError(f"{name}: unverified database mount")
         destination = mounts[0][0]["Destination"]
         _command("docker", "exec", name, "python3", "-B", "-c", _PROBE,
                  destination, str(identity.st_dev), str(identity.st_ino), kind)
         found.add(name)
-    if not {"static-departures-api", "routerecall-api"} <= found:
+    if not {static_name, route_name} <= found:
         raise ReaderCoordinationError("required API readers are missing")
     updater = Path("/srv/routerecall/gtfs-updater/scripts/update_routerecall_gtfs_geometry.py")
     try:

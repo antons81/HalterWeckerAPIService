@@ -548,6 +548,49 @@ def attach_transport(entry: dict, directory: Path) -> None:
             entry["reason"] = observed["reason"]
 
 
+def collect_offline_cached(inputs: Path, workspace: Path, seed_cache: Path) -> dict:
+    """Resolve an isolated set of local GTFS inputs through the normal raw cache."""
+    from scripts.gtfs_source_cache import GTFSArtifactCache
+
+    inputs = inputs.resolve(strict=True)
+    cache_root = workspace / "cache"
+    cache_seed(seed_cache, cache_root)
+    cache = GTFSArtifactCache(cache_root)
+    records = collect_local(inputs)
+    manifest_root = workspace / "inputs"
+    manifest_root.mkdir()
+
+    def resolve_entry(source_id, entry):
+        path = semantic_input_path(entry.get("path"), inputs).resolve(strict=True)
+        if not path.is_relative_to(inputs) or not path.is_file():
+            raise ValueError("offline input must be a regular file below its input root")
+        expected = entry.get("sha256")
+        result = cache.resolve(source_id, str(path), source_version={"sha256": expected},
+                               metadata_probe=False, allow_stale=False)
+        if result.state.get("sha256") != expected or result.state.get("size") != entry.get("size"):
+            raise ValueError("offline archive differs from supplied provenance")
+        emit_event("PASS", operation="offline-cache-resolve", stage="incremental-preflight",
+                   provider_id=source_id, details={"cacheDecision": result.status})
+        return entry | {"path": str(result.path), "validation": "passed", "status": "verified",
+                        "fileIdentity": result.state.get("fileIdentity"), "cacheDecision": result.status}
+
+    for source_id, record in sorted(records.items()):
+        if record.get("status") == "skipped-unavailable":
+            continue
+        original = dict(record)
+        try:
+            record = resolve_entry(source_id, record)
+            if original.get("componentSources"):
+                record["componentSources"] = [resolve_entry(f"{source_id}-{component['componentID']}", component)
+                                              for component in original["componentSources"]]
+            records[source_id] = record
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            records[source_id] = {"status": "skipped-unavailable", "classification": "preserved",
+                                  "reason": f"incremental-provider-failure:{type(error).__name__}"}
+    (manifest_root / "gtfs-artifacts.json").write_text(json.dumps({"sources": records}), encoding="utf-8")
+    return records
+
+
 def collect_local(inputs: Path) -> dict:
     records = accepted_records(inputs)
     artifact_sources = configured_artifact_sources(REPO, source_registry(REPO))

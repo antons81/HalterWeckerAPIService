@@ -576,6 +576,8 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             "artifactAdapter": "fixture-adapter",
             "artifactDependencies": dependency_sha,
             "sourceRole": "supplemental-transit-systems",
+            "requiredWindow": {"validFrom": "2026-12-01", "validThrough": "2026-12-21"},
+            "coverage": "complete",
         }
         evidence = {
             "artifactSources": {"fixture": {
@@ -600,6 +602,8 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
 
         sealed = json.loads(metadata_path.read_text())["incrementalBuild"]["sources"]["fixture"]
         self.assertEqual(sealed["sha256"], new_sha)
+        self.assertEqual(sealed["publishedWindow"], source_record["requiredWindow"])
+        self.assertEqual(sealed["coverage"], source_record["coverage"])
         self.assertTrue(sealed["publishedOutputEvidence"]["artifactReuseVerified"])
         self.assertEqual(sealed["publishedOutputEvidence"]["artifactEvidence"]["inputSHA256"], new_sha)
         self.assertEqual(json.loads(freshness.read_text())["verifiedSources"]["fixture"]["sha256"], new_sha)

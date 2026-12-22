@@ -49,6 +49,7 @@ from scripts.run_incremental_provider_pipeline import (
 from scripts.verified_upstream_manifest import (
     build_manifest,
     collect_online,
+    collect_offline_cached,
     configured_inputs,
     persist_verified_cache_heads,
 )
@@ -629,7 +630,7 @@ def prepare_sqlite_memberships(
         return {"providers": 0, "cities": 0, "stops": 0}
 
     from scripts.external_build_cache import (
-        ExternalBuildCache, cache_key, canonical_merge_group_members,
+        ExternalBuildCache, cache_key, canonical_merge_group_members, code_fingerprint,
     )
     from scripts.external_gtfs import (
         _external_cache_is_eligible, build_external_stop_packages,
@@ -637,6 +638,7 @@ def prepare_sqlite_memberships(
     )
     from scripts.gtfs_agency import agency_scoped_archive, source_scoped_archive
     from scripts.incremental_unified_sqlite import source_registry
+    from scripts.stop_package_cache import GermanStopPackageCache
 
     config_root = (
         repository
@@ -757,14 +759,41 @@ def prepare_sqlite_memberships(
                 except (OSError, ValueError, TypeError) as error:
                     emit_event("PROGRESS", operation="prepare-sqlite-memberships", stage="incremental-preflight",
                                provider_id=provider_id, details={"processedCache": "MISS", "errorType": type(error).__name__})
+            stop_cache = None
+            stop_cache_key = None
             if package_root == provider_output:
                 if source.get("supplementalStopCatalog"):
                     raise ValueError(f"{provider_id}: supplemental catalog requires its verified adapter")
+                try:
+                    code_root = Path(__file__).resolve().parents[1]
+                    key_data = {
+                        "kind": "external-stop-package-memberships-v1",
+                        "provider": provider_id,
+                        "input": sources[provider_id]["sha256"],
+                        "cities": city_list,
+                        "configuration": {key: source.get(key) for key in (
+                            "agencyID", "routeTypes", "namespace", "stopIDMode",
+                            "publishPassengerStopIDs", "exclusiveCityPartition",
+                        )},
+                        "builder": code_fingerprint(code_root),
+                        "archiveFilter": hashlib.sha256((code_root / "scripts/gtfs_agency.py").read_bytes()).hexdigest(),
+                    }
+                    stop_cache_key = hashlib.sha256(json.dumps(
+                        key_data, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+                    ).encode()).hexdigest()
+                    stop_cache = GermanStopPackageCache(processed_cache_root, stop_cache_key)
+                    cached, _ = stop_cache.load(stop_cache_key, provider_output)
+                    if cached is not None:
+                        cache_status = "HIT"
+                except (OSError, ValueError, TypeError) as error:
+                    emit_event("PROGRESS", operation="prepare-sqlite-memberships", stage="incremental-preflight",
+                               provider_id=provider_id, details={"processedCache": "MISS", "errorType": type(error).__name__})
+            if package_root == provider_output and cache_status == "MISS":
                 with zipfile.ZipFile(archive_paths[provider_id]) as archive:
                     scoped_archive = (source_scoped_archive(archive, source) if source.get("routeTypes") is not None
                                       else agency_scoped_archive(archive, source.get("agencyID")))
                     try:
-                        build_external_stop_packages(
+                        manifest, package_stops = build_external_stop_packages(
                             scoped_archive, city_list, provider_output,
                             stop_id_mode=str(source.get("stopIDMode", "exact")), namespace=namespace,
                             publish_passenger_stop_ids=bool(source.get("publishPassengerStopIDs", False)),
@@ -773,6 +802,14 @@ def prepare_sqlite_memberships(
                     finally:
                         if scoped_archive is not archive:
                             scoped_archive.close()
+                if stop_cache is not None and stop_cache_key is not None:
+                    try:
+                        status = stop_cache.store(stop_cache_key, provider_output, manifest, 0, package_stops)
+                        emit_event("PROGRESS", operation="persist-stop-package-cache", stage="incremental-preflight",
+                                   provider_id=provider_id, details={"status": status})
+                    except (OSError, ValueError, TypeError) as error:
+                        emit_event("PROGRESS", operation="persist-stop-package-cache", stage="incremental-preflight",
+                                   provider_id=provider_id, details={"status": "SKIP", "errorType": type(error).__name__})
             city_memberships: dict[str, list[str]] = {}
             for city in city_list:
                 city_id = str(city["id"])
@@ -1524,7 +1561,7 @@ def _run_with_stable_baseline(args) -> dict:
         baseline_state["baseline"] = recovered_baseline
         baseline_state["recoveredBaseline"] = True
 
-    reference_date = datetime.now(ZoneInfo("Europe/Vienna")).date()
+    reference_date = getattr(args, "reference_date", None) or datetime.now(ZoneInfo("Europe/Vienna")).date()
     calendar_window = service_dates(
         valid_from=reference_date,
         window_days=args.window_days,
@@ -1537,12 +1574,12 @@ def _run_with_stable_baseline(args) -> dict:
 
     with workspace(args.workspace_parent, ".phase510-upstream-") as (work_root, _lease):
         manifest_args = argparse.Namespace(
-            online=True,
-            offline_inputs=None,
+            online=getattr(args, "offline_inputs", None) is None,
+            offline_inputs=getattr(args, "offline_inputs", None),
             baseline=active_release,
             valid_from=window_start.isoformat(),
             valid_through=window_through.isoformat(),
-            artifact_reference_date=reference_date,
+            artifact_reference_date=datetime.now(ZoneInfo("Europe/Vienna")).date(),
             workspace_parent=args.workspace_parent,
             seed_cache=args.seed_cache,
             seed_kyiv_cache=args.seed_kyiv_cache,
@@ -1554,7 +1591,10 @@ def _run_with_stable_baseline(args) -> dict:
             with workspace_environment(work_root):
                 cache_persistence = None
                 try:
-                    records = collect_online(manifest_args, work_root)
+                    if manifest_args.offline_inputs is not None:
+                        records = collect_offline_cached(manifest_args.offline_inputs, work_root, args.seed_cache)
+                    else:
+                        records = collect_online(manifest_args, work_root)
                 finally:
                     try:
                         cache_persistence = persist_verified_cache_heads(
@@ -1829,6 +1869,12 @@ def _run_with_stable_baseline(args) -> dict:
                         "inputSHA256": sqlite_inspection["candidate"].sources[provider].archive.sha256,
                     } for provider in scoped_providers
                 }
+                for provider, update in scoped_source_updates.items():
+                    previous = sqlite_inspection["baseline"].sources[provider]
+                    current = sqlite_inspection["candidate"].sources[provider]
+                    if previous.components or current.components:
+                        update["previousComponents"] = {key: value.sha256 for key, value in previous.components.items()}
+                        update["inputComponents"] = {key: value.sha256 for key, value in current.components.items()}
             workspace_bytes = allocated_bytes(work_root)
             available_now = free_bytes(data_root)
             # Include persistent cache growth from this run without charging
@@ -1984,6 +2030,8 @@ def parse_args(argv=None):
     parser.add_argument("--result", type=Path, required=True)
     parser.add_argument("--diagnostics-directory", type=Path)
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--offline-inputs", type=Path)
+    parser.add_argument("--reference-date", type=date.fromisoformat)
     parser.add_argument("--incremental-releases-root", type=Path)
     return parser.parse_args(argv)
 
@@ -1999,6 +2047,14 @@ def persist_final_outcome(args, report: dict) -> None:
 
 def main() -> int:
     args = parse_args()
+    if args.offline_inputs is not None or args.reference_date is not None:
+        root = args.data_root.resolve(strict=True)
+        if (root == Path("/data") or root.is_relative_to(Path("/data"))
+                or root == Path("/srv/haltewecker/data") or root.is_relative_to(Path("/srv/haltewecker/data"))
+                or root.is_relative_to(Path("/srv/haltewecker"))):
+            raise SystemExit("offline input and reference-date overrides are forbidden for production")
+        if args.offline_inputs is None or not args.offline_inputs.resolve(strict=True).is_relative_to(root.parent):
+            raise SystemExit("offline inputs must be below the isolated data root's parent")
     if args.window_days < 1:
         raise SystemExit("window days must be positive")
     if args.minimum_free_gib < 25:

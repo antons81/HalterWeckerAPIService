@@ -243,6 +243,27 @@ class UnifiedOperationBudgetTests(unittest.TestCase):
                     )
                     self.assertIn("busy", child.stdout)
 
+    def test_child_proves_inherited_lock_ownership_and_independent_child_is_blocked(self):
+        with TemporaryDirectory(prefix="haltewecker-inherited-lock-") as temporary:
+            root = Path(temporary)
+            locks = [root / f"lock-{index}" for index in range(3)]
+            environment = {"HALTEWECKER_INCREMENTAL_LOCK_PATHS": os.pathsep.join(map(str, locks))}
+            code = "from scripts.disk_budget import operation_context; from pathlib import Path; import sys;\nwith operation_context(Path(sys.argv[1])): print('acquired')"
+            with patch.dict(os.environ, environment):
+                with operation_context(root) as budget:
+                    inherited = os.environ | {"HALTEWECKER_INCREMENTAL_INHERITED_LOCK_FDS": ",".join(map(str, budget.lock_fds))}
+                    result = subprocess.run([sys.executable, "-B", "-c", code, str(root)],
+                                            env=inherited, pass_fds=budget.lock_fds, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("acquired", result.stdout)
+                    independent = subprocess.run([sys.executable, "-B", "-c", code, str(root)],
+                                                 env=os.environ.copy(), capture_output=True, text=True)
+                    self.assertNotEqual(independent.returncode, 0)
+                    self.assertIn("already active", independent.stderr)
+                    spoof = subprocess.run([sys.executable, "-B", "-c", code, str(root)],
+                                           env=inherited, capture_output=True, text=True)
+                    self.assertNotEqual(spoof.returncode, 0)
+
     def test_test_lock_override_cannot_replace_production_lock_set(self):
         configured = os.pathsep.join(("/tmp/lock-a", "/tmp/lock-b", "/tmp/lock-c"))
         with patch.dict(os.environ, {"HALTEWECKER_INCREMENTAL_LOCK_PATHS": configured}):

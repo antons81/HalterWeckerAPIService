@@ -242,6 +242,14 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.assertEqual(package_builder.call_count, 1)
             self.assertEqual(departure_builder.call_count, 0)
 
+            # A failed publication must leave stop-only output reusable before a full cache exists.
+            retried = prepare_sqlite_memberships(
+                stage.REPO, payload, plan, self.root, processed_cache,
+            )
+            self.assertEqual(retried, first)
+            self.assertEqual(package_builder.call_count, 1)
+            self.assertEqual(departure_builder.call_count, 0)
+
             # Seed the existing full artifact cache as a previous completed build would.
             from scripts.external_build_cache import (
                 FEATURE_GATE, PROVIDER_ALLOWLIST, TRANSFORMED_FEATURE_GATE,
