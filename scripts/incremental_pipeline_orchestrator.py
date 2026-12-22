@@ -1458,6 +1458,50 @@ def _native_scoped_safe(plan: dict, inspected: dict, release_manifest: dict,
     return True, "verified-scoped-inputs-and-reusable-artifacts"
 
 
+def preserve_failed_native_inputs(payload: dict, failures: dict, inventory: set[str]) -> None:
+    """Keep the published input for failed providers and their atomic peers."""
+    sources = payload["sources"]
+    skipped = payload.setdefault("skippedSources", {})
+    affected = set(failures)
+    while True:
+        expanded = set(affected)
+        for provider in affected:
+            raw = sources[provider]
+            expanded.update(raw.get("mergeGroupMembers", []))
+            group = raw.get("artifactGroup")
+            if group:
+                expanded.update(key for key, entry in sources.items() if entry.get("artifactGroup") == group)
+        expanded.intersection_update(sources)
+        if expanded == affected:
+            break
+        affected = expanded
+    for provider in sorted(affected):
+        raw = sources.pop(provider)
+        detail = failures.get(provider, "atomic peer input unavailable")
+        reason = "native-input-unavailable: " + safe_exception_detail(ValueError(detail))[:350]
+        skipped[provider] = {
+            key: raw[key] for key in ("sourceRole", "mergeGroup", "mergeGroupMembers", "artifactAdapter", "artifactDependencies")
+            if key in raw
+        } | {
+            "sourceID": provider, "status": "skipped-unavailable",
+            "classification": "preserved" if provider in inventory else "optional",
+            "validation": "unavailable", "reason": reason,
+        }
+        emit_event("PROGRESS", operation="preserve-native-input", stage="incremental-preflight",
+                   provider_id=provider, details={"reason": reason, "publishedInputPresent": provider in inventory})
+
+
+def native_inspection_options(plan: dict, baseline_state: dict, recovered_baseline) -> dict:
+    options = {
+        "preserved_artifact_groups": frozenset(plan.get("preservedArtifactGroups", [])),
+        "preserved_artifact_sources": frozenset(plan.get("preservedArtifactSources", [])),
+    }
+    if recovered_baseline is not None or baseline_state.get("verifiedBaseline"):
+        options["recovered_baseline"] = baseline_state["baseline"]
+        options["expected_metadata_record"] = baseline_state["metadataRecord"]
+    return options
+
+
 def _run_with_stable_baseline(args) -> dict:
     repository = args.repository.resolve(strict=True)
     data_root = args.data_root.resolve(strict=True)
@@ -1543,7 +1587,35 @@ def _run_with_stable_baseline(args) -> dict:
             payload,
             args.external_geometry_contract,
         )
-        operation = plan.get("operation")
+        archive_inspection = None
+        early_error = None
+        inspection_options = {}
+        while eligible_for_scoped_update(plan)[0] or eligible_for_calendar_only(plan)[0]:
+            inspection_options = native_inspection_options(plan, baseline_state, recovered_baseline)
+            try:
+                emit_event("START", operation="inspect-native-inputs", stage="incremental-preflight")
+                archive_inspection = inspect_sqlite_plan(
+                    data_root, inputs_path, require_memberships=False, collect_input_failures=True,
+                    **inspection_options,
+                )
+            except Exception as error:
+                early_error = error
+                break
+            failures = archive_inspection.get("inputFailures", {})
+            if not failures:
+                emit_event("PASS", operation="inspect-native-inputs", stage="incremental-preflight")
+                break
+            preserve_failed_native_inputs(payload, failures, baseline_state["inventory"])
+            inputs_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+            archive_inspection = None
+            if not payload["sources"]:
+                plan = {"operation": Operation.NOOP, "sqliteOperation": Operation.NOOP,
+                        "artifactOperation": "PRESERVED_STALE", "sources": {},
+                        "skippedSources": {key: {"operation": Operation.SKIPPED_UNAVAILABLE,
+                                                 "reason": entry["reason"]}
+                                           for key, entry in payload["skippedSources"].items()}}
+                break
+            plan = plan_candidate(repository, active_release, baseline_state, payload, args.external_geometry_contract)
         plan["cachePersistence"] = cache_persistence
         diagnostics = plan_diagnostics(plan, payload, baseline_state["inventory"])
         diagnostics_directory = getattr(args, "diagnostics_directory", None)
@@ -1558,6 +1630,10 @@ def _run_with_stable_baseline(args) -> dict:
                 "fullRebuildReasons": diagnostics["fullRebuildReasons"],
                 "geometryBlockers": diagnostics["geometryBlockers"],
             }, sort_keys=True), flush=True)
+        if early_error is not None:
+            return result("FULL_FALLBACK", f"native-writer-preflight-failed:{type(early_error).__name__}:"
+                          f"{safe_exception_detail(early_error)}", plan=plan,
+                          errorDiagnostics=safe_exception_diagnostics(early_error), cachePersistence=cache_persistence)
         if getattr(args, "plan_only", False):
             return result("PLAN_ONLY", "planning-completed-without-execution", plan=plan)
         if plan.get("operation") == Operation.NOOP and not plan.get("artifactOnly"):
@@ -1613,28 +1689,13 @@ def _run_with_stable_baseline(args) -> dict:
         ):
             native_preflight_diagnostics = None
             try:
-                inspection_options = {}
-                groups = frozenset(plan.get("preservedArtifactGroups", []))
-                if groups:
-                    inspection_options["preserved_artifact_groups"] = groups
-                preserved_sources = frozenset(plan.get("preservedArtifactSources", []))
-                if preserved_sources:
-                    inspection_options["preserved_artifact_sources"] = preserved_sources
-                if recovered_baseline is not None or baseline_state.get("verifiedBaseline"):
-                    inspection_options["recovered_baseline"] = baseline_state["baseline"]
-                    inspection_options["expected_metadata_record"] = baseline_state["metadataRecord"]
                 if operation == Operation.SCOPED_UPDATE:
-                    emit_event("START", operation="inspect-native-inputs", stage="incremental-preflight")
-                    archive_inspection = inspect_sqlite_plan(
-                        data_root, inputs_path, require_memberships=False, **inspection_options,
-                    )
                     native_safe, native_reason = _native_scoped_safe(
                         plan, archive_inspection, baseline_state.get("releaseManifest", {}),
                         baseline_state.get("legacyFreshness") if baseline_state.get("adopted") else None,
                     )
                     if not native_safe:
                         return result("FULL_FALLBACK", native_reason, plan=plan, cachePersistence=cache_persistence)
-                    emit_event("PASS", operation="inspect-native-inputs", stage="incremental-preflight")
                     membership_plan = {"sources": {
                         provider: {"effectiveWork": work}
                         for provider, work in archive_inspection["work"].items()
@@ -1646,7 +1707,8 @@ def _run_with_stable_baseline(args) -> dict:
                     if membership_totals["providers"]:
                         inputs_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
                         plan["sqliteMembershipPreparation"] = membership_totals
-                sqlite_inspection = inspect_sqlite_plan(data_root, inputs_path, **inspection_options)
+                sqlite_inspection = (archive_inspection if operation == Operation.CALENDAR_ONLY else
+                                     inspect_sqlite_plan(data_root, inputs_path, **inspection_options))
                 if operation == Operation.CALENDAR_ONLY:
                     native_safe, native_reason = _native_calendar_only_safe(plan, sqlite_inspection)
                 else:

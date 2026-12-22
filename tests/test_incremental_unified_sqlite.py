@@ -658,6 +658,26 @@ class UnifiedSQLiteTests(unittest.TestCase):
         with self.assertRaisesRegex(stage.BuildBlocked, "pinned input path required"):
             stage.inspect_plan(self.data, self.input)
 
+    def test_archive_preflight_preserves_bad_provider_and_replans_independent_update(self):
+        from scripts.incremental_pipeline_orchestrator import preserve_failed_native_inputs
+
+        self.set_feed("cta-chicago", count=3)
+        self.set_feed("stm-montreal", count=3)
+        self.write_inputs()
+        payload = json.loads(self.input.read_text(encoding="utf-8"))
+        payload["sources"]["cta-chicago"]["path"] = "missing-archive.zip"
+        self.input.write_text(json.dumps(payload), encoding="utf-8")
+        inspected = stage.inspect_plan(self.data, self.input, require_memberships=False,
+                                       collect_input_failures=True)
+        self.assertEqual(set(inspected["inputFailures"]), {"cta-chicago"})
+        self.assertIn("stm-montreal", inspected["adapters"])
+        preserve_failed_native_inputs(payload, inspected["inputFailures"], inspected["inventory"])
+        self.assertEqual(payload["skippedSources"]["cta-chicago"]["classification"], "preserved")
+        self.input.write_text(json.dumps(payload), encoding="utf-8")
+        replanned = stage.inspect_plan(self.data, self.input)
+        self.assertNotIn("cta-chicago", replanned["work"])
+        self.assertEqual(replanned["work"]["stm-montreal"], stage.Operation.SCOPED_UPDATE)
+
     def test_native_copy_on_write_keeps_open_reader_and_baseline_unchanged(self):
         source = self.root / "clone-source.sqlite"
         target = self.root / "clone-target.sqlite"

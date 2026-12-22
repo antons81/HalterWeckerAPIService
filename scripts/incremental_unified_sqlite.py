@@ -1260,49 +1260,57 @@ def preparation(
     source_root: Path,
     decisions: dict | None = None,
     *, require_memberships: bool = True,
+    input_failures: dict | None = None,
 ) -> tuple[dict, dict, dict, dict]:
     registry = source_registry(REPO)
     adapters, calendar_adapters, windows, calendar_evidence = {}, {}, {}, {}
     decisions = decisions or {}
     for provider, operation in work.items():
-        if operation == Operation.REMOVE_SOURCE:
-            if provider not in registry:
-                raise BuildBlocked(f"{provider}: removal ownership adapter is unknown")
-            continue
-        source = payload["sources"][provider]
-        configured = registry.get(provider)
-        if operation not in (Operation.CALENDAR_ONLY, Operation.REUSE) and not configured:
-            raise BuildBlocked(f"{provider}: unknown provider requires a full rebuild")
-        if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
-            if configured is None or (configured["kind"] == "external" and not configured["sqlEnabled"]):
-                raise BuildBlocked(f"{provider}: no supported SQLite adapter")
-            if source.get("requiredWindow") is None:
-                raise BuildBlocked(f"{provider}: verified calendar window is required")
-            windows[provider] = source["requiredWindow"]
-            evidence = source.get("calendarEvidence")
-            if evidence is not None:
-                calendar_evidence[provider] = evidence | {"expectedRawSHA256": candidate.sources[provider].archive.sha256}
-        if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
-            from scripts.bootstrap_incremental_baseline import source_role
+        try:
+            if operation == Operation.REMOVE_SOURCE:
+                if provider not in registry:
+                    raise BuildBlocked(f"{provider}: removal ownership adapter is unknown")
+                continue
+            source = payload["sources"][provider]
+            configured = registry.get(provider)
+            if operation not in (Operation.CALENDAR_ONLY, Operation.REUSE) and not configured:
+                raise BuildBlocked(f"{provider}: unknown provider requires a full rebuild")
+            if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
+                if configured is None or (configured["kind"] == "external" and not configured["sqlEnabled"]):
+                    raise BuildBlocked(f"{provider}: no supported SQLite adapter")
+                if source.get("requiredWindow") is None:
+                    raise BuildBlocked(f"{provider}: verified calendar window is required")
+                windows[provider] = source["requiredWindow"]
+                evidence = source.get("calendarEvidence")
+                if evidence is not None:
+                    calendar_evidence[provider] = evidence | {"expectedRawSHA256": candidate.sources[provider].archive.sha256}
+            if operation in (Operation.CALENDAR_ONLY, Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
+                from scripts.bootstrap_incremental_baseline import source_role
 
-            configured_role, _expects_sql = source_role(provider, configured)
-            capability = classify_sql_adapter(configured, configured_role)
-            if capability["implementationSupported"] is not True:
-                raise BuildBlocked(
-                    f"{provider}: unsupported incremental importer family "
-                    f"{capability['importerFamily']}: {', '.join(capability['reasons'])}"
+                configured_role, _expects_sql = source_role(provider, configured)
+                capability = classify_sql_adapter(configured, configured_role)
+                if capability["implementationSupported"] is not True:
+                    raise BuildBlocked(
+                        f"{provider}: unsupported incremental importer family "
+                        f"{capability['importerFamily']}: {', '.join(capability['reasons'])}"
+                    )
+            if operation in (Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
+                adapters[provider] = adapter_inputs(
+                    provider, configured, source, source_root, candidate.sources[provider],
+                    require_memberships=require_memberships,
                 )
-        if operation in (Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
-            adapters[provider] = adapter_inputs(
-                provider, configured, source, source_root, candidate.sources[provider],
-                require_memberships=require_memberships,
-            )
-        elif operation == Operation.CALENDAR_ONLY and "calendar" in decisions.get(provider, {}).get(
-            "changedDependencyGroups", (),
-        ):
-            if source.get("calendarEvidence") is None:
-                raise BuildBlocked(f"{provider}: verified calendar evidence is required for a calendar update")
-            calendar_adapters[provider] = calendar_adapter_inputs(provider, configured, source, source_root)
+            elif operation == Operation.CALENDAR_ONLY and "calendar" in decisions.get(provider, {}).get(
+                "changedDependencyGroups", (),
+            ):
+                if source.get("calendarEvidence") is None:
+                    raise BuildBlocked(f"{provider}: verified calendar evidence is required for a calendar update")
+                calendar_adapters[provider] = calendar_adapter_inputs(provider, configured, source, source_root)
+        except (ValueError, FileNotFoundError, KeyError, TypeError) as error:
+            if input_failures is None or operation not in {Operation.SCOPED_UPDATE, Operation.CALENDAR_ONLY, Operation.ADD_SOURCE}:
+                raise
+            input_failures[provider] = f"{type(error).__name__}: {error}"
+            for prepared in (adapters, calendar_adapters, windows, calendar_evidence):
+                prepared.pop(provider, None)
     return adapters, calendar_adapters, windows, calendar_evidence
 
 
@@ -1345,7 +1353,8 @@ def inspect_plan(data_root: Path, inputs: Path, *, preserved_artifact_groups: fr
                  preserved_artifact_sources: frozenset[str] = frozenset(),
                  recovered_baseline: Manifest | None = None,
                  expected_metadata_record: dict | None = None,
-                 require_memberships: bool = True) -> dict:
+                 require_memberships: bool = True,
+                 collect_input_failures: bool = False) -> dict:
     root = data_root.resolve(strict=True)
     pointer = root / "current-release"
     release = pointer.resolve(strict=True)
@@ -1400,9 +1409,12 @@ def inspect_plan(data_root: Path, inputs: Path, *, preserved_artifact_groups: fr
             previous = baseline.sources[provider].window
             if (current is None) == (previous is None):
                 work[provider] = Operation.CALENDAR_ONLY if current and not previous.covers(current) else Operation.REUSE
+    if collect_input_failures and require_memberships:
+        raise ValueError("input failure collection is limited to archive preflight")
+    input_failures = {} if collect_input_failures else None
     adapters, calendar_adapters, windows, calendar_evidence = preparation(
         payload, work, baseline, candidate, inputs.resolve().parent, plan["sources"],
-        require_memberships=require_memberships,
+        require_memberships=require_memberships, input_failures=input_failures,
     )
     if plan.get("artifactOnly") and any(value != Operation.REUSE for value in work.values()):
         raise BuildBlocked("artifact-only plan contains SQLite provider work")
@@ -1414,6 +1426,7 @@ def inspect_plan(data_root: Path, inputs: Path, *, preserved_artifact_groups: fr
         "payload": payload, "candidate": candidate, "plan": plan, "work": work,
         "adapters": adapters, "calendarAdapters": calendar_adapters,
         "windows": windows, "calendarEvidence": calendar_evidence,
+        "inputFailures": input_failures or {},
     }
 
 

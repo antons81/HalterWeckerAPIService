@@ -99,6 +99,18 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside its owned workspace"):
             orchestrator.attach_input_paths(payload, {"provider": {"path": str(outside)}}, root)
 
+    def test_native_input_failure_preserves_atomic_peers(self):
+        payload = {"sources": {
+            "one": {"mergeGroupMembers": ["one", "two"]},
+            "two": {"mergeGroupMembers": ["one", "two"], "artifactGroup": "shared"},
+            "three": {"artifactGroup": "shared"},
+            "independent": {},
+        }, "skippedSources": {}}
+        orchestrator.preserve_failed_native_inputs(payload, {"one": "bad archive"}, {"one", "two", "three"})
+        self.assertEqual(set(payload["sources"]), {"independent"})
+        self.assertEqual(set(payload["skippedSources"]), {"one", "two", "three"})
+        self.assertTrue(all(entry["classification"] == "preserved" for entry in payload["skippedSources"].values()))
+
     def test_writer_preflight_runs_before_artifact_generation(self):
         from scripts.incremental_artifacts import BuildBlocked
 
