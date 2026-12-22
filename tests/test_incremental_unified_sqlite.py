@@ -594,6 +594,42 @@ class UnifiedSQLiteTests(unittest.TestCase):
                 baseline_database=self.db,
             )
 
+    def test_austrian_annual_components_use_prepared_bundle_and_remain_pinned(self):
+        from scripts.incremental_unified_sqlite import adapter_inputs
+
+        bundle_path = self.root / self.sources["vor"]["path"]
+        component_paths = [
+            self.root / "vor-2026-component.zip",
+            self.root / "vor-2027-component.zip",
+        ]
+        for index, path in enumerate(component_paths):
+            make_feed(path, f"vor component {index}", count=2, native_prefix="austrian-")
+        raw = dict(self.sources["vor"])
+        raw["components"] = {
+            str(year): {
+                "path": path.name,
+                "sha256": content(path),
+                "size": path.stat().st_size,
+                "status": "verified",
+            }
+            for year, path in zip((2026, 2027), component_paths)
+        }
+
+        prepared = adapter_inputs(
+            "vor", self.registry["vor"], raw, self.root, None,
+        )
+
+        self.assertEqual(
+            [Path(path).resolve() for path in prepared["archives"]],
+            [bundle_path.resolve()],
+        )
+        pinned_paths = {Path(path).resolve() for path in prepared["pinnedInputs"]}
+        self.assertEqual(
+            pinned_paths,
+            {bundle_path.resolve(), *(path.resolve() for path in component_paths),
+             (self.root / raw["sqliteMemberships"]["path"]).resolve()},
+        )
+
     def test_native_copy_on_write_keeps_open_reader_and_baseline_unchanged(self):
         source = self.root / "clone-source.sqlite"
         target = self.root / "clone-target.sqlite"

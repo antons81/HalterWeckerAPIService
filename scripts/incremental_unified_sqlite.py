@@ -269,8 +269,11 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
             raise BuildBlocked(f"{source_id}: compound plus agency-filtered input needs a bounded adapter")
         adapter = adapter | {"cityIDs": sorted(str(item["id"]) for item in load_external_cities(adapter["source"], REPO))}
     components = raw.get("components", {})
+    if not isinstance(components, dict):
+        raise BuildBlocked(f"{source_id}: component provenance must be an object")
     order = adapter.get("components", [])
-    if set(order) != set(components):
+    austrian_annual_components = adapter["kind"] == "austria" and bool(components)
+    if set(order) != set(components) and not austrian_annual_components:
         raise BuildBlocked(f"{source_id}: incomplete compound feed evidence")
     archive = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
     city_path = verified_input(root, raw.get("sqliteMemberships", {}))
@@ -283,6 +286,10 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source)
         raise BuildBlocked(f"{source_id}: incomplete pinned stop memberships")
     normalized = None
     pinned = [*archive, city_path]
+    if austrian_annual_components:
+        pinned.extend(
+            verified_input(root, components[key]) for key in sorted(components)
+        )
     if "phase2Receipt" in raw and (adapter.get("source") or {}).get("routeTypes") is None:
         if adapter["kind"] != "external" or adapter["agencyID"] or len(archive) != 1:
             raise BuildBlocked(f"{source_id}: Phase 2 normalization does not cover this adapter")
