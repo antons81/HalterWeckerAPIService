@@ -1625,10 +1625,22 @@ def _run_with_stable_baseline(args) -> dict:
                     inspection_options["expected_metadata_record"] = baseline_state["metadataRecord"]
                 if operation == Operation.SCOPED_UPDATE:
                     emit_event("START", operation="inspect-native-inputs", stage="incremental-preflight")
-                    inspect_sqlite_plan(data_root, inputs_path, require_memberships=False, **inspection_options)
+                    archive_inspection = inspect_sqlite_plan(
+                        data_root, inputs_path, require_memberships=False, **inspection_options,
+                    )
+                    native_safe, native_reason = _native_scoped_safe(
+                        plan, archive_inspection, baseline_state.get("releaseManifest", {}),
+                        baseline_state.get("legacyFreshness") if baseline_state.get("adopted") else None,
+                    )
+                    if not native_safe:
+                        return result("FULL_FALLBACK", native_reason, plan=plan, cachePersistence=cache_persistence)
                     emit_event("PASS", operation="inspect-native-inputs", stage="incremental-preflight")
+                    membership_plan = {"sources": {
+                        provider: {"effectiveWork": work}
+                        for provider, work in archive_inspection["work"].items()
+                    }}
                     membership_totals = prepare_sqlite_memberships(
-                        repository, payload, plan, work_root, args.seed_cache,
+                        repository, payload, membership_plan, work_root, args.seed_cache,
                         baseline_database=active_release / "departures.sqlite",
                     )
                     if membership_totals["providers"]:
