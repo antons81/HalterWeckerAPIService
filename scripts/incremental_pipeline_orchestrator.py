@@ -20,7 +20,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from scripts.disk_budget import free_bytes
+from scripts.disk_budget import MAX_INCREMENTAL_ADDITIONAL_BYTES, free_bytes
 from scripts.incremental_build_planner import (
     Manifest,
     Operation,
@@ -136,6 +136,8 @@ def plan_diagnostics(plan: dict, payload: dict, inventory: set[str]) -> dict:
         "geometryOperation": plan.get("geometryOperation"),
         "candidateReadiness": plan.get("candidateReadiness"),
         "cachePersistence": plan.get("cachePersistence"),
+        "nativeDiskBudget": plan.get("nativeDiskBudget"),
+        "nativeArtifactTargets": plan.get("nativeArtifactTargets", []),
         "preservedArtifactGroups": plan.get("preservedArtifactGroups", []),
         "preservedArtifactSources": plan.get("preservedArtifactSources", []),
         "deferredArtifactBlockers": plan.get("deferredArtifactBlockers", []),
@@ -149,7 +151,8 @@ def plan_diagnostics(plan: dict, payload: dict, inventory: set[str]) -> dict:
     }
 
 
-def persist_plan_diagnostics(directory: Path, release_id: str, report: dict, *, outcome: bool = False) -> Path:
+def persist_plan_diagnostics(directory: Path, release_id: str, report: dict, *,
+                             outcome: bool = False, update: bool = False) -> Path:
     from scripts.incremental_build_planner import identifier
 
     identifier(release_id, "release ID")
@@ -166,7 +169,7 @@ def persist_plan_diagnostics(directory: Path, release_id: str, report: dict, *, 
             previous["outcome"] = report
             write_json_atomic(path, previous, replace_existing=True)
         else:
-            write_json_atomic(path, report)
+            write_json_atomic(path, report, replace_existing=update)
         descriptor = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(descriptor)
@@ -1505,6 +1508,7 @@ def native_inspection_options(plan: dict, baseline_state: dict, recovered_baseli
 def _run_with_stable_baseline(args) -> dict:
     repository = args.repository.resolve(strict=True)
     data_root = args.data_root.resolve(strict=True)
+    operation_start_available = free_bytes(data_root)
     pointer = args.baseline
     active_release, baseline_state, baseline_status = baseline_compatibility(
         data_root, pointer, repository,
@@ -1772,35 +1776,6 @@ def _run_with_stable_baseline(args) -> dict:
             journal_estimate = (30 * 1024**3 if scoped_providers else
                                 _native_calendar_journal_estimate(len(calendar_providers))
                                 if calendar_providers else 16 * 1024**2)
-            workspace_bytes = allocated_bytes(work_root)
-            artifact_staging_bytes = sum(
-                replacement.source.stat().st_blocks * 512
-                for replacement in replacements if replacement.source.is_file()
-            )
-            native_estimates = {
-                "sqliteJournalBytes": journal_estimate,
-                "artifactsBytes": artifact_staging_bytes,
-                "workspaceBytes": workspace_bytes,
-                "beforeCloneWorkspaceBytes": 0,
-            }
-            native_budget = disk_plan(
-                plan,
-                native_estimates,
-                ((sqlite_inspection["database"].stat().st_blocks * 512)
-                 if sqlite_inspection is not None else
-                 (active_release / "departures.sqlite").stat().st_blocks * 512),
-                free_bytes(data_root) + workspace_bytes,
-                args.minimum_free_gib,
-                native_writer=True,
-            )
-            if native_budget.get("status") != "PASS":
-                return result(
-                    "FULL_FALLBACK",
-                    "incremental-native-disk-budget-" + str(native_budget.get("status")),
-                    plan=plan,
-                    disk=native_budget,
-                )
-
             source_checksums = {} if artifact_only else {
                 provider: sqlite_inspection["candidate"].sources[provider].archive.sha256
                 for provider in calendar_providers
@@ -1854,6 +1829,54 @@ def _run_with_stable_baseline(args) -> dict:
                         "inputSHA256": sqlite_inspection["candidate"].sources[provider].archive.sha256,
                     } for provider in scoped_providers
                 }
+            workspace_bytes = allocated_bytes(work_root)
+            available_now = free_bytes(data_root)
+            # Include persistent cache growth from this run without charging
+            # the already allocated workspace a second time.
+            preparation_bytes = max(workspace_bytes, operation_start_available - available_now)
+            artifact_staging_bytes = sum(
+                max(replacement.source.stat().st_size, replacement.source.stat().st_blocks * 512)
+                for replacement in replacements if replacement.source.is_file()
+            )
+            native_estimates = {
+                "sqliteJournalBytes": journal_estimate,
+                "artifactsBytes": artifact_staging_bytes,
+                "workspaceBytes": preparation_bytes,
+                "beforeCloneWorkspaceBytes": 0,
+            }
+            native_budget = disk_plan(
+                plan,
+                native_estimates,
+                ((sqlite_inspection["database"].stat().st_blocks * 512)
+                 if sqlite_inspection is not None else
+                 (active_release / "departures.sqlite").stat().st_blocks * 512),
+                available_now + preparation_bytes,
+                args.minimum_free_gib,
+                native_writer=True,
+            )
+            maximum_staging_bytes = max(0, MAX_INCREMENTAL_ADDITIONAL_BYTES - preparation_bytes)
+            plan["nativeDiskBudget"] = native_budget
+            plan["nativeArtifactTargets"] = [
+                {"target": replacement.target_relative_path, "logicalBytes": replacement.source.stat().st_size}
+                for replacement in replacements
+            ]
+            if diagnostics_directory is not None:
+                persist_plan_diagnostics(diagnostics_directory, args.release_id,
+                                         plan_diagnostics(plan, payload, baseline_state["inventory"]), update=True)
+            emit_event("PROGRESS", operation="native-staging-budget", stage="incremental-preflight",
+                       details={"journalEstimateBytes": journal_estimate, "stagingCopyEstimateBytes": artifact_staging_bytes,
+                                "workspaceBytes": workspace_bytes, "preparationAllocatedBytes": preparation_bytes,
+                                "maximumStagingBytes": maximum_staging_bytes,
+                                "targetCount": len(replacements), "availableBytes": available_now})
+
+            if native_budget.get("status") != "PASS":
+                return result(
+                    "FULL_FALLBACK",
+                    "incremental-native-disk-budget-" + str(native_budget.get("status")),
+                    plan=plan,
+                    disk=native_budget,
+                )
+
             reseal_evidence = {
                 "calendarProviders": calendar_providers,
                 "expectedInputSHA256": source_checksums,
@@ -1878,6 +1901,7 @@ def _run_with_stable_baseline(args) -> dict:
                     "journal": str(apply_active_update(
                         data_root, active_release, "artifact-" + uuid.uuid4().hex, [], replacements,
                         estimated_journal_bytes=journal_estimate,
+                        maximum_staging_bytes=maximum_staging_bytes,
                         apply_rows=lambda _connection: None,
                         scoped_validation=True,
                         reseal_evidence=reseal_evidence,
@@ -1896,6 +1920,7 @@ def _run_with_stable_baseline(args) -> dict:
                     "databaseVersion": uuid.uuid4().hex,
                     "databaseWindow": required_window,
                     "estimatedJournalBytes": journal_estimate,
+                    "maximumStagingBytes": maximum_staging_bytes,
                     "work": sqlite_inspection["work"],
                     "adapters": sqlite_inspection["adapters"],
                     "calendarAdapters": sqlite_inspection["calendarAdapters"],

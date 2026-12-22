@@ -742,6 +742,41 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
 
         self.assertEqual(self.row_value(), "old")
 
+    def test_scoped_estimate_plus_artifacts_fits_shared_dynamic_budget(self):
+        available = type("StatVFS", (), {"f_bavail": 80, "f_frsize": native.GIB})()
+        with mock.patch.object(native.os, "statvfs", return_value=available):
+            directory = native.apply_candidate_update(
+                self.root, self.candidate, "scope-budget", [self.mutation()],
+                [native.ArtifactReplacement(self.replacement, "stop-data/katowice.json")],
+                estimated_journal_bytes=30 * native.GIB,
+                maximum_staging_bytes=60 * native.GIB,
+            )
+        self.assertEqual(self.row_value(), "new")
+        native.rollback_candidate_update(self.root, directory)
+        self.assertEqual(self.row_value(), "old")
+
+    def test_identical_replacement_keeps_target_inode_without_staged_copy(self):
+        self.replacement.write_bytes(self.artifact.read_bytes())
+        original = self.artifact.stat().st_ino
+        directory = self.apply()
+        journal = native._read_journal(directory)
+        self.assertTrue(journal["artifacts"][0]["unchanged"])
+        self.assertEqual(list((directory / "staged").iterdir()), [])
+        self.assertEqual(self.artifact.stat().st_ino, original)
+        native.rollback_candidate_update(self.root, directory)
+        self.assertEqual(self.artifact.stat().st_ino, original)
+
+    def test_free_space_guard_counts_only_future_bytes_against_free_space(self):
+        available = type("StatVFS", (), {"f_bavail": 61, "f_frsize": native.GIB})()
+        with mock.patch.object(native.os, "statvfs", return_value=available):
+            native._guard_free_space(self.root, 30 * native.GIB, 25 * native.GIB,
+                                     retained_journal_bytes=8 * native.GIB, maximum_staging_bytes=62 * native.GIB)
+            with self.assertRaisesRegex(native.NativeTransactionError, "effective disk budget"):
+                native._guard_free_space(self.root, 32 * native.GIB, 25 * native.GIB)
+            with self.assertRaisesRegex(native.NativeTransactionError, "remaining shared disk budget"):
+                native._guard_free_space(self.root, 30 * native.GIB, 25 * native.GIB,
+                                         retained_journal_bytes=40 * native.GIB, maximum_staging_bytes=69 * native.GIB)
+
     def test_runtime_budget_keeps_reserve_and_five_gib_buffer(self):
         constrained = type("StatVFS", (), {"f_bavail": 29, "f_frsize": native.GIB})()
         with (

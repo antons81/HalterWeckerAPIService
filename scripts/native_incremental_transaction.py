@@ -21,7 +21,6 @@ from datetime import date
 from pathlib import Path
 
 GIB = 1024**3
-MAX_STAGING_BYTES = 30 * GIB
 MIN_FREE_BYTES = 25 * GIB
 RUNTIME_BUFFER_BYTES = 5 * GIB
 TRANSACTION_ROOT = ".native-incremental-transactions"
@@ -579,21 +578,32 @@ def _set_metadata(connection: sqlite3.Connection, key: str, value: str | None) -
         )
 
 
+def _shared_staging_limit() -> int:
+    # Reader-only containers need no disk-budget module.
+    from scripts.disk_budget import MAX_INCREMENTAL_ADDITIONAL_BYTES
+    return MAX_INCREMENTAL_ADDITIONAL_BYTES
+
+
 def _guard_free_space(
     root: Path,
     maximum_additional_bytes: int,
     minimum_free_bytes: int,
     *,
     retained_journal_bytes: int = 0,
+    maximum_staging_bytes: int | None = None,
 ) -> None:
-    available = os.statvfs(root).f_bavail * os.statvfs(root).f_frsize
+    if maximum_staging_bytes is None:
+        maximum_staging_bytes = _shared_staging_limit()
+    fs = os.statvfs(root)
+    available = fs.f_bavail * fs.f_frsize
     if available < minimum_free_bytes + RUNTIME_BUFFER_BYTES:
         raise NativeTransactionError(
             "free-space reserve and runtime safety buffer are not available"
         )
-    if retained_journal_bytes + maximum_additional_bytes > MAX_STAGING_BYTES:
+    if retained_journal_bytes + maximum_additional_bytes > maximum_staging_bytes:
         raise NativeTransactionError(
-            "native staging exceeds the 30 GiB incremental limit"
+            f"native staging exceeds the remaining shared disk budget: "
+            f"allocated={retained_journal_bytes} requested={maximum_additional_bytes} limit={maximum_staging_bytes}"
         )
     if maximum_additional_bytes > max(
         0, available - minimum_free_bytes - RUNTIME_BUFFER_BYTES
@@ -612,6 +622,8 @@ def _copy_staged_artifacts(
     minimum_free_bytes: int,
     retained_journal_bytes: int,
     index_offset: int = 0,
+    maximum_staging_bytes: int | None = None,
+    skip_unchanged: bool = True,
 ) -> list[dict[str, object]]:
     if estimated_journal_bytes < 0:
         raise NativeTransactionError("estimated SQLite journal size cannot be negative")
@@ -620,7 +632,7 @@ def _copy_staged_artifacts(
     staged_root.mkdir(exist_ok=True)
     backup_root.mkdir(exist_ok=True)
     entries = []
-    total = estimated_journal_bytes
+    allocated = retained_journal_bytes
     seen_targets: set[str] = set()
     for index, replacement in enumerate(replacements, start=index_offset):
         source = Path(replacement.source)
@@ -649,45 +661,41 @@ def _copy_staged_artifacts(
         else:
             old_sha, old_size = None, 0
         staged = staged_root / f"{index:04d}.bin"
+        unchanged = bool(skip_unchanged and old_sha is not None and old_size == source_stat.st_size
+                         and _sha256(source)[0] == old_sha)
         digest = hashlib.sha256()
         size = 0
-        _guard_free_space(candidate, total + source_stat.st_size, minimum_free_bytes,
-                          retained_journal_bytes=retained_journal_bytes)
-        with source.open("rb") as reader, staged.open("xb") as writer:
-            while block := reader.read(1024 * 1024):
-                _guard_free_space(candidate, len(block), minimum_free_bytes)
-                writer.write(block)
-                digest.update(block)
-                size += len(block)
-                if size > source_stat.st_size:
-                    raise NativeTransactionError(
-                        "artifact source changed while staging"
-                    )
-            writer.flush()
-            os.fsync(writer.fileno())
-        staged_stat = staged.stat()
+        if unchanged:
+            size = source_stat.st_size
+            new_sha = old_sha
+        else:
+            _guard_free_space(candidate, estimated_journal_bytes + source_stat.st_size, minimum_free_bytes,
+                              retained_journal_bytes=allocated, maximum_staging_bytes=maximum_staging_bytes)
+            with source.open("rb") as reader, staged.open("xb") as writer:
+                while block := reader.read(1024 * 1024):
+                    _guard_free_space(candidate, estimated_journal_bytes + len(block), minimum_free_bytes,
+                                      retained_journal_bytes=allocated + size,
+                                      maximum_staging_bytes=maximum_staging_bytes)
+                    writer.write(block)
+                    digest.update(block)
+                    size += len(block)
+                    if size > source_stat.st_size:
+                        raise NativeTransactionError("artifact source changed while staging")
+                writer.flush()
+                os.fsync(writer.fileno())
+            new_sha = digest.hexdigest()
+            allocated += _allocated_bytes(staged)
         source_after = source.stat()
         if size != source_stat.st_size or (
-            source_stat.st_dev,
-            source_stat.st_ino,
-            source_stat.st_size,
-            source_stat.st_mtime_ns,
-            source_stat.st_ctime_ns,
+            source_stat.st_dev, source_stat.st_ino, source_stat.st_size,
+            source_stat.st_mtime_ns, source_stat.st_ctime_ns,
         ) != (
-            source_after.st_dev,
-            source_after.st_ino,
-            source_after.st_size,
-            source_after.st_mtime_ns,
-            source_after.st_ctime_ns,
+            source_after.st_dev, source_after.st_ino, source_after.st_size,
+            source_after.st_mtime_ns, source_after.st_ctime_ns,
         ):
             raise NativeTransactionError("artifact source changed while staging")
-        total += staged_stat.st_blocks * 512
-        _guard_free_space(
-            candidate,
-            total,
-            minimum_free_bytes,
-            retained_journal_bytes=retained_journal_bytes,
-        )
+        _guard_free_space(candidate, estimated_journal_bytes, minimum_free_bytes,
+                          retained_journal_bytes=allocated, maximum_staging_bytes=maximum_staging_bytes)
         backup = backup_root / f"{index:04d}.bin"
         entries.append(
             {
@@ -696,17 +704,19 @@ def _copy_staged_artifacts(
                 "backupPath": str(backup.relative_to(transaction_dir)),
                 "oldSHA256": old_sha,
                 "oldSize": old_size,
-                "newSHA256": digest.hexdigest(),
+                "newSHA256": new_sha,
                 "newSize": size,
+                "unchanged": unchanged,
                 "originalExists": old_sha is not None,
                 "published": False,
             }
         )
     _guard_free_space(
         candidate,
-        total,
+        estimated_journal_bytes,
         minimum_free_bytes,
-        retained_journal_bytes=retained_journal_bytes,
+        retained_journal_bytes=allocated,
+        maximum_staging_bytes=maximum_staging_bytes,
     )
     return entries
 
@@ -728,6 +738,8 @@ def _publish_artifacts(
             entry["published"] = True
             _write_journal(transaction_dir, journal)
             continue
+        if entry.get("unchanged"):
+            raise NativeTransactionError("unchanged artifact no longer matches before publication")
         if entry["originalExists"] and not backup.exists() and target.exists():
             if _sha256(target)[0] != entry["oldSHA256"]:
                 raise NativeTransactionError(
@@ -1024,20 +1036,32 @@ def _reseal_active_release(
     dynamic_root.mkdir(exist_ok=True)
 
     def publish_json(relative_path: str, payload: dict[str, object], stage_name: str) -> None:
-        retained_journal_bytes = _transaction_tree_allocated_bytes(root / TRANSACTION_ROOT)
         source = dynamic_root / f"{len(journal['artifacts']):04d}.json"
         with source.open("xb") as stream:
             stream.write(_json_bytes(payload))
             stream.flush()
             os.fsync(stream.fileno())
+        # Old artifacts moved into backup already occupied filesystem blocks
+        # before this update; only net new use counts toward the operation cap.
+        if "availableAtStartBytes" in journal:
+            fs = os.statvfs(root)
+            available = fs.f_bavail * fs.f_frsize
+            retained_journal_bytes = int(journal["retainedJournalBytes"]) + max(
+                0, int(journal["availableAtStartBytes"]) - available,
+            )
+        else:
+            # Older recovery journals lack an initial filesystem observation.
+            retained_journal_bytes = _transaction_tree_allocated_bytes(root / TRANSACTION_ROOT)
         entries = _copy_staged_artifacts(
             transaction_dir,
             release,
             [ArtifactReplacement(source, relative_path)],
-            estimated_journal_bytes=_allocated_bytes(source),
+            estimated_journal_bytes=0,
             minimum_free_bytes=minimum_free_bytes,
             retained_journal_bytes=retained_journal_bytes,
             index_offset=len(journal["artifacts"]),
+            maximum_staging_bytes=journal.get("maximumStagingBytes"),
+            skip_unchanged=False,
         )
         _replace_journal_artifact(journal, entries)
         journal["state"] = "RESEALING"
@@ -1252,7 +1276,7 @@ def _capture_changes(db, directory, apply, guard):
             data = json.dumps([key, [_encode_value(x) for x in values]],
                               allow_nan=False, separators=(",", ":")).encode()
             frame = data + len(data).to_bytes(8, "big")
-            if stream.tell() + len(frame) > MAX_STAGING_BYTES or guard():
+            if guard():
                 raise NativeTransactionError("undo budget exhausted")
             stream.write(frame)
             digest.update(frame)
@@ -1347,6 +1371,7 @@ def apply_candidate_update(
     apply_rows: Callable[[sqlite3.Connection], None] | None = None,
     scoped_validation: bool = False,
     minimum_free_bytes: int = MIN_FREE_BYTES,
+    maximum_staging_bytes: int | None = None,
     fault_hook: Callable[[str], None] | None = None,
     _allow_active: bool = False,
     reseal_release: bool = False,
@@ -1404,18 +1429,24 @@ def apply_candidate_update(
         raise NativeTransactionError("native update has no SQLite mutations")
     if scoped_validation and apply_rows is None:
         raise NativeTransactionError("scoped validation requires a provider-scoped writer")
+    if maximum_staging_bytes is None:
+        maximum_staging_bytes = _shared_staging_limit()
+    if not 0 <= maximum_staging_bytes <= _shared_staging_limit():
+        raise NativeTransactionError("native staging budget is outside the shared disk contract")
     retained_journal_bytes = _transaction_tree_allocated_bytes(transaction_root)
     _guard_free_space(
         root,
         estimated_journal_bytes,
         minimum_free_bytes,
         retained_journal_bytes=retained_journal_bytes,
+        maximum_staging_bytes=maximum_staging_bytes,
     )
     started_available = os.statvfs(root).f_bavail * os.statvfs(root).f_frsize
     maximum_runtime_bytes = min(
-        max(0, MAX_STAGING_BYTES - retained_journal_bytes),
+        max(0, maximum_staging_bytes - retained_journal_bytes),
         max(0, started_available - minimum_free_bytes - RUNTIME_BUFFER_BYTES),
     )
+    original_database_bytes = _allocated_bytes(database)
     transaction_dir.mkdir(mode=0o700)
     try:
         owner = {
@@ -1433,6 +1464,9 @@ def apply_candidate_update(
             "databasePath": str(database),
             "markerKey": MARKER_PREFIX + operation_id,
             "state": "PREPARING",
+            "maximumStagingBytes": maximum_staging_bytes,
+            "availableAtStartBytes": started_available,
+            "retainedJournalBytes": retained_journal_bytes,
             "resealRequired": bool(_allow_active),
             "scopedValidation": scoped_validation,
             "sealVerified": False,
@@ -1449,6 +1483,7 @@ def apply_candidate_update(
             estimated_journal_bytes=estimated_journal_bytes,
             minimum_free_bytes=minimum_free_bytes,
             retained_journal_bytes=retained_journal_bytes,
+            maximum_staging_bytes=maximum_staging_bytes,
         )
         journal["artifacts"] = artifacts
         journal["state"] = "PREPARED"
@@ -1542,7 +1577,15 @@ def apply_candidate_update(
                     allow_recovery_journal=True,
                     allow_active=_allow_active,
                 )
+                # The forward rollback journal is released at commit. Reserve extra
+                # space for newly allocated database pages that an inverse update may touch.
+                growth = max(0, _allocated_bytes(database) - original_database_bytes)
+                available = os.statvfs(root).f_bavail * os.statvfs(root).f_frsize
+                if (available - growth < minimum_free_bytes + RUNTIME_BUFFER_BYTES
+                        or started_available - available + growth > maximum_runtime_bytes):
+                    raise NativeTransactionError("insufficient additional space for native rollback")
                 if metrics is not None:
+                    metrics["rollbackGrowthReserveBytes"] = growth
                     metrics["preCommitSidecarBytes"] = {
                         suffix: path.stat().st_size if path.exists() else 0
                         for suffix in ("-journal", "-wal", "-shm")
@@ -1619,6 +1662,7 @@ def apply_active_update(
     apply_rows: Callable[[sqlite3.Connection], None] | None = None,
     scoped_validation: bool = False,
     minimum_free_bytes: int = MIN_FREE_BYTES,
+    maximum_staging_bytes: int | None = None,
     fault_hook: Callable[[str], None] | None = None,
     reseal_evidence: dict[str, object] | None = None,
     expected_active_baseline: dict[str, object] | None = None,
@@ -1636,6 +1680,7 @@ def apply_active_update(
         apply_rows=apply_rows,
         scoped_validation=scoped_validation,
         minimum_free_bytes=minimum_free_bytes,
+        maximum_staging_bytes=maximum_staging_bytes,
         fault_hook=fault_hook,
         _allow_active=True,
         reseal_release=True,
@@ -1996,4 +2041,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     raise SystemExit(main())

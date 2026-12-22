@@ -1192,6 +1192,7 @@ def execute_native_candidate(
         journal = apply_active_update(
             root, candidate, operation_id, [], replacements,
             estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
+            maximum_staging_bytes=job.get("maximumStagingBytes"),
             scoped_validation=True, metrics=metrics, reseal_evidence=job.get("resealEvidence"),
             expected_active_baseline=expected,
         )
@@ -1200,6 +1201,7 @@ def execute_native_candidate(
     journal = apply_candidate_update(
         root, candidate, operation_id, [], replacements,
         estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
+        maximum_staging_bytes=job.get("maximumStagingBytes"),
         scoped_validation=True, metrics=metrics,
     )
     return {"status": "CANDIDATE_UPDATED", "journal": str(journal), "metrics": metrics}

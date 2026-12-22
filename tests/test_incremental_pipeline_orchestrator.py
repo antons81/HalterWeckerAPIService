@@ -99,6 +99,15 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside its owned workspace"):
             orchestrator.attach_input_paths(payload, {"provider": {"path": str(outside)}}, root)
 
+    def test_diagnostics_can_refresh_native_budget_before_writer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = orchestrator.persist_plan_diagnostics(directory, "candidate", {"schemaVersion": 1})
+            orchestrator.persist_plan_diagnostics(directory, "candidate", {
+                "schemaVersion": 1, "nativeDiskBudget": {"status": "PASS"},
+            }, update=True)
+            self.assertEqual(json.loads(path.read_text())["nativeDiskBudget"]["status"], "PASS")
+
     def test_native_input_failure_preserves_atomic_peers(self):
         payload = {"sources": {
             "one": {"mergeGroupMembers": ["one", "two"]},
