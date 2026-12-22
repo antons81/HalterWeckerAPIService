@@ -403,7 +403,7 @@ class Manifest:
                 # provider ownership is enforced by the SQLite importer.
         skipped = {}
         for key, entry in object_value(payload.get("skippedSources", {}), "skipped sources").items():
-            source_id = identifier(key, "skipped source ID")
+            source_id = identifier(key, "source ID")
             evidence = object_value(entry, "source outage evidence")
             reason = evidence.get("reason")
             if (source_id in sources or evidence.get("status") != "skipped-unavailable"

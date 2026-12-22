@@ -111,6 +111,20 @@ def evidence(sources, **options):
 
 
 class IncrementalBuildPlannerTests(unittest.TestCase):
+    def test_supplemental_source_can_be_preserved_when_unavailable(self):
+        catalog = "kyiv:supplemental-stop-catalog"
+        previous = Manifest.parse(evidence({
+            "independent": source(baseline=True),
+            catalog: source(baseline=True, expectsSqlTripOwnership=False),
+        }), baseline=True)
+        current = Manifest.parse(evidence({"independent": source()}, skippedSources={
+            catalog: {"status": "skipped-unavailable", "classification": "preserved",
+                      "reason": "cached catalog unavailable"},
+        }), baseline=False)
+        plan = build_plan(current, previous, set(previous.sources), set())
+        self.assertEqual(plan["operation"], Operation.NOOP)
+        self.assertEqual(plan["skippedSources"][catalog]["operation"], Operation.SKIPPED_UNAVAILABLE)
+
     def test_artifact_only_namespace_change_does_not_require_sqlite_rebuild(self):
         previous = source(baseline=True, expectsSqlTripOwnership=False)
         current = source(expectsSqlTripOwnership=False)
