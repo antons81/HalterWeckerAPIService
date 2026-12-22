@@ -1541,27 +1541,6 @@ def _run_with_stable_baseline(args) -> dict:
             args.external_geometry_contract,
         )
         operation = plan.get("operation")
-        membership_totals = {"providers": 0, "cities": 0, "stops": 0}
-        if (operation == Operation.SCOPED_UPDATE
-                and eligible_for_scoped_update(plan)[0]):
-            try:
-                membership_totals = prepare_sqlite_memberships(
-                    repository, payload, plan, work_root, args.seed_cache,
-                    baseline_database=active_release / "departures.sqlite",
-                )
-            except Exception as error:
-                return result(
-                    "BLOCKED",
-                    "sqlite-stop-membership-preparation-failed:" + type(error).__name__,
-                    plan=plan,
-                    errorDiagnostics=safe_exception_diagnostics(error),
-                    cachePersistence=cache_persistence,
-                )
-        if membership_totals["providers"]:
-            inputs_path.write_text(
-                json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8",
-            )
-            plan["sqliteMembershipPreparation"] = membership_totals
         plan["cachePersistence"] = cache_persistence
         diagnostics = plan_diagnostics(plan, payload, baseline_state["inventory"])
         diagnostics_directory = getattr(args, "diagnostics_directory", None)
@@ -1641,6 +1620,17 @@ def _run_with_stable_baseline(args) -> dict:
                 if recovered_baseline is not None or baseline_state.get("verifiedBaseline"):
                     inspection_options["recovered_baseline"] = baseline_state["baseline"]
                     inspection_options["expected_metadata_record"] = baseline_state["metadataRecord"]
+                if operation == Operation.SCOPED_UPDATE:
+                    emit_event("START", operation="inspect-native-inputs", stage="incremental-preflight")
+                    inspect_sqlite_plan(data_root, inputs_path, require_memberships=False, **inspection_options)
+                    emit_event("PASS", operation="inspect-native-inputs", stage="incremental-preflight")
+                    membership_totals = prepare_sqlite_memberships(
+                        repository, payload, plan, work_root, args.seed_cache,
+                        baseline_database=active_release / "departures.sqlite",
+                    )
+                    if membership_totals["providers"]:
+                        inputs_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+                        plan["sqliteMembershipPreparation"] = membership_totals
                 sqlite_inspection = inspect_sqlite_plan(data_root, inputs_path, **inspection_options)
                 if operation == Operation.CALENDAR_ONLY:
                     native_safe, native_reason = _native_calendar_only_safe(plan, sqlite_inspection)

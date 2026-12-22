@@ -618,6 +618,11 @@ class UnifiedSQLiteTests(unittest.TestCase):
         prepared = adapter_inputs(
             "vor", self.registry["vor"], raw, self.root, None,
         )
+        calendar = stage.calendar_adapter_inputs("vor", self.registry["vor"], raw, self.root)
+        self.assertEqual(calendar["archives"], prepared["archives"])
+        self.assertEqual(set(calendar["pinnedInputs"]),
+                         {str(bundle_path), *(str(path) for path in component_paths)})
+
 
         self.assertEqual(
             [Path(path).resolve() for path in prepared["archives"]],
@@ -629,6 +634,17 @@ class UnifiedSQLiteTests(unittest.TestCase):
             {bundle_path.resolve(), *(path.resolve() for path in component_paths),
              (self.root / raw["sqliteMemberships"]["path"]).resolve()},
         )
+
+    def test_archive_preflight_does_not_require_generated_memberships(self):
+        self.set_feed("cta-chicago", count=3)
+        self.write_inputs()
+        payload = json.loads(self.input.read_text(encoding="utf-8"))
+        del payload["sources"]["cta-chicago"]["sqliteMemberships"]
+        self.input.write_text(json.dumps(payload), encoding="utf-8")
+        inspected = stage.inspect_plan(self.data, self.input, require_memberships=False)
+        self.assertIn("cta-chicago", inspected["adapters"])
+        with self.assertRaisesRegex(stage.BuildBlocked, "pinned input path required"):
+            stage.inspect_plan(self.data, self.input)
 
     def test_native_copy_on_write_keeps_open_reader_and_baseline_unchanged(self):
         source = self.root / "clone-source.sqlite"

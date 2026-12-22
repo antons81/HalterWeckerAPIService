@@ -261,35 +261,43 @@ def verified_input(root: Path, evidence: dict) -> Path:
     return path
 
 
-def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source) -> dict:
+def adapter_archives(source_id: str, adapter: dict, raw: dict, root: Path) -> tuple[list[Path], list[Path]]:
+    components = raw.get("components", {})
+    if not isinstance(components, dict):
+        raise BuildBlocked(f"{source_id}: component provenance must be an object")
+    order = adapter.get("components", [])
+    annual = adapter["kind"] == "austria" and bool(components)
+    if set(order) != set(components) and not annual:
+        raise BuildBlocked(f"{source_id}: incomplete compound feed evidence")
+    archives = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
+    pinned = list(archives)
+    if annual:
+        pinned.extend(verified_input(root, components[key]) for key in sorted(components))
+    return archives, pinned
+
+
+def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source, *,
+                   require_memberships: bool = True) -> dict:
     if adapter["kind"] == "external":
         if not adapter["sqlEnabled"]:
             raise BuildBlocked(f"{source_id}: package-only source requires a full rebuild")
         if adapter["agencyID"] and adapter["components"]:
             raise BuildBlocked(f"{source_id}: compound plus agency-filtered input needs a bounded adapter")
         adapter = adapter | {"cityIDs": sorted(str(item["id"]) for item in load_external_cities(adapter["source"], REPO))}
-    components = raw.get("components", {})
-    if not isinstance(components, dict):
-        raise BuildBlocked(f"{source_id}: component provenance must be an object")
+    archive, pinned = adapter_archives(source_id, adapter, raw, root)
     order = adapter.get("components", [])
-    austrian_annual_components = adapter["kind"] == "austria" and bool(components)
-    if set(order) != set(components) and not austrian_annual_components:
-        raise BuildBlocked(f"{source_id}: incomplete compound feed evidence")
-    archive = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
-    city_path = verified_input(root, raw.get("sqliteMemberships", {}))
-    cities = read_object(city_path)
-    if "cityIDs" in adapter and list(sorted(cities)) != adapter["cityIDs"]:
-        raise BuildBlocked(f"{source_id}: membership cities differ from adapter configuration")
-    if not cities or any(not isinstance(stops, list) or not stops
-                         or any(not isinstance(stop, str) or not stop for stop in stops)
-                         for stops in cities.values()):
-        raise BuildBlocked(f"{source_id}: incomplete pinned stop memberships")
+    cities = None
+    if require_memberships:
+        city_path = verified_input(root, raw.get("sqliteMemberships", {}))
+        cities = read_object(city_path)
+        if "cityIDs" in adapter and list(sorted(cities)) != adapter["cityIDs"]:
+            raise BuildBlocked(f"{source_id}: membership cities differ from adapter configuration")
+        if not cities or any(not isinstance(stops, list) or not stops
+                             or any(not isinstance(stop, str) or not stop for stop in stops)
+                             for stops in cities.values()):
+            raise BuildBlocked(f"{source_id}: incomplete pinned stop memberships")
+        pinned.append(city_path)
     normalized = None
-    pinned = [*archive, city_path]
-    if austrian_annual_components:
-        pinned.extend(
-            verified_input(root, components[key]) for key in sorted(components)
-        )
     if "phase2Receipt" in raw and (adapter.get("source") or {}).get("routeTypes") is None:
         if adapter["kind"] != "external" or adapter["agencyID"] or len(archive) != 1:
             raise BuildBlocked(f"{source_id}: Phase 2 normalization does not cover this adapter")
@@ -334,18 +342,14 @@ def calendar_adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path
     )
     if not supported:
         raise BuildBlocked(f"{source_id}: calendar-only importer is unsupported")
-    order = adapter.get("components", [])
-    components = raw.get("components", {})
-    if set(order) != set(components):
-        raise BuildBlocked(f"{source_id}: incomplete calendar input component evidence")
-    archives = [verified_input(root, components[key]) for key in order] if order else [verified_input(root, raw)]
+    archives, pinned = adapter_archives(source_id, adapter, raw, root)
     fields = ("identifierPrefix", "agencyID")
     result = {name: adapter[name] for name in fields if name in adapter} | {
         "source": {key: adapter["source"][key] for key in ("agencyID", "routeTypes", "stopIDFromCode", "omitUntimedNonRevenueTrips")
                    if key in (adapter.get("source") or {})},
         "kind": adapter.get("kind"),
         "archives": [str(path) for path in archives],
-        "pinnedInputs": {str(path): identity(path) for path in archives},
+        "pinnedInputs": {str(path): identity(path) for path in pinned},
     }
     if adapter.get("kind") == "external":
         result["sqlEnabled"] = adapter.get("sqlEnabled") is True
@@ -1255,6 +1259,7 @@ def preparation(
     candidate: Manifest,
     source_root: Path,
     decisions: dict | None = None,
+    *, require_memberships: bool = True,
 ) -> tuple[dict, dict, dict, dict]:
     registry = source_registry(REPO)
     adapters, calendar_adapters, windows, calendar_evidence = {}, {}, {}, {}
@@ -1288,7 +1293,10 @@ def preparation(
                     f"{capability['importerFamily']}: {', '.join(capability['reasons'])}"
                 )
         if operation in (Operation.SCOPED_UPDATE, Operation.ADD_SOURCE):
-            adapters[provider] = adapter_inputs(provider, configured, source, source_root, candidate.sources[provider])
+            adapters[provider] = adapter_inputs(
+                provider, configured, source, source_root, candidate.sources[provider],
+                require_memberships=require_memberships,
+            )
         elif operation == Operation.CALENDAR_ONLY and "calendar" in decisions.get(provider, {}).get(
             "changedDependencyGroups", (),
         ):
@@ -1336,7 +1344,8 @@ def sync_directory(path: Path) -> None:
 def inspect_plan(data_root: Path, inputs: Path, *, preserved_artifact_groups: frozenset[str] = frozenset(),
                  preserved_artifact_sources: frozenset[str] = frozenset(),
                  recovered_baseline: Manifest | None = None,
-                 expected_metadata_record: dict | None = None) -> dict:
+                 expected_metadata_record: dict | None = None,
+                 require_memberships: bool = True) -> dict:
     root = data_root.resolve(strict=True)
     pointer = root / "current-release"
     release = pointer.resolve(strict=True)
@@ -1393,6 +1402,7 @@ def inspect_plan(data_root: Path, inputs: Path, *, preserved_artifact_groups: fr
                 work[provider] = Operation.CALENDAR_ONLY if current and not previous.covers(current) else Operation.REUSE
     adapters, calendar_adapters, windows, calendar_evidence = preparation(
         payload, work, baseline, candidate, inputs.resolve().parent, plan["sources"],
+        require_memberships=require_memberships,
     )
     if plan.get("artifactOnly") and any(value != Operation.REUSE for value in work.values()):
         raise BuildBlocked("artifact-only plan contains SQLite provider work")

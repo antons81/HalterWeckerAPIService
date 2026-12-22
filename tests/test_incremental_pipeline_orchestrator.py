@@ -111,7 +111,7 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
             side_effect=BuildBlocked("invalid artifact path"),
         ), mock.patch.object(
             orchestrator, "prepare_sqlite_memberships",
-            return_value={"providers": 0, "cities": 0, "stops": 0},
+            side_effect=AssertionError("membership generation ran before native preflight"),
         ), mock.patch(
             "scripts.incremental_artifact_rebuild.prepare_artifact_rebuilds",
             side_effect=AssertionError("artifact generation ran before native preflight"),
