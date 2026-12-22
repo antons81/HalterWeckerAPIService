@@ -239,23 +239,37 @@ class UnifiedSQLiteTests(unittest.TestCase):
             first = prepare_sqlite_memberships(
                 stage.REPO, payload, plan, self.root, processed_cache,
             )
-            first_package_calls = package_builder.call_count
-            first_departure_calls = departure_builder.call_count
-            self.assertGreater(first_package_calls, 0)
-            self.assertEqual(first_departure_calls, 1)
+            self.assertEqual(package_builder.call_count, 1)
+            self.assertEqual(departure_builder.call_count, 0)
 
+            # Seed the existing full artifact cache as a previous completed build would.
+            from scripts.external_build_cache import (
+                FEATURE_GATE, PROVIDER_ALLOWLIST, TRANSFORMED_FEATURE_GATE,
+            )
+            from scripts.gtfs_source_cache import GTFSArtifactCache
+            external_gtfs.process_external_gtfs_sources(
+                repository_root=stage.REPO,
+                sources_path=stage.REPO / "config/external-gtfs-sources.json",
+                url_by_provider={provider: str(archive_path)},
+                output=self.root / "seed-packages",
+                load_gtfs_archive=lambda path, headers=None: zipfile.ZipFile(path),
+                environ={FEATURE_GATE: "1", TRANSFORMED_FEATURE_GATE: "1", PROVIDER_ALLOWLIST: provider},
+                selected_source_ids={provider}, gtfs_cache=GTFSArtifactCache(processed_cache),
+            )
+            previous_package_calls = package_builder.call_count
+            previous_departure_calls = departure_builder.call_count
             second = prepare_sqlite_memberships(
                 stage.REPO, payload, plan, self.root, processed_cache,
             )
-            self.assertEqual(package_builder.call_count, first_package_calls)
-            self.assertEqual(departure_builder.call_count, first_departure_calls)
+            self.assertEqual(package_builder.call_count, previous_package_calls)
+            self.assertEqual(departure_builder.call_count, previous_departure_calls)
 
             FixedDateTime.current += timedelta(days=1)
             shifted = prepare_sqlite_memberships(
                 stage.REPO, payload, plan, self.root, processed_cache,
             )
-            self.assertEqual(package_builder.call_count, first_package_calls)
-            self.assertEqual(departure_builder.call_count, first_departure_calls + 1)
+            self.assertEqual(package_builder.call_count, previous_package_calls)
+            self.assertEqual(departure_builder.call_count, previous_departure_calls)
 
         self.assertEqual(first["providers"], 1)
         self.assertEqual(second, first)
@@ -265,8 +279,6 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.assertEqual(content(membership_path), membership["sha256"])
         cache_root = processed_cache / "external-build" / provider
         self.assertTrue(any(cache_root.glob("*/manifest.json")))
-        departure_cache_root = processed_cache / "external-departure-partitions" / provider
-        self.assertEqual(len(list(departure_cache_root.rglob("manifest.json"))), 4)
 
         self.input.write_text(json.dumps(payload), encoding="utf-8")
         inspected = stage.inspect_plan(self.data, self.input)

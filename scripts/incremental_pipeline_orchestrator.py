@@ -626,19 +626,13 @@ def prepare_sqlite_memberships(
         return {"providers": 0, "cities": 0, "stops": 0}
 
     from scripts.external_build_cache import (
-        DEPARTURE_CACHE_FEATURE_GATE,
-        DEPARTURE_CACHE_PROVIDER_ALLOWLIST,
-        FEATURE_GATE,
-        PROVIDER_ALLOWLIST,
-        TRANSFORMED_CACHE_PROVIDER_IDS,
-        TRANSFORMED_FEATURE_GATE,
+        ExternalBuildCache, cache_key, canonical_merge_group_members,
     )
     from scripts.external_gtfs import (
-        load_external_cities,
-        load_external_gtfs_sources,
-        process_external_gtfs_sources,
+        _external_cache_is_eligible, build_external_stop_packages,
+        load_external_cities, load_external_gtfs_sources,
     )
-    from scripts.gtfs_source_cache import GTFSArtifactCache
+    from scripts.gtfs_agency import agency_scoped_archive, source_scoped_archive
     from scripts.incremental_unified_sqlite import source_registry
 
     config_root = (
@@ -717,41 +711,14 @@ def prepare_sqlite_memberships(
                 raise ValueError(f"{provider_id}: verified source archive changed")
         archive_paths[provider_id] = str(archive_path)
 
-    cacheable = sorted(external_affected & TRANSFORMED_CACHE_PROVIDER_IDS)
-    environment = dict(os.environ)
-    environment.pop("HALTEWECKER_PREPARED_GTFS_MANIFEST", None)
-    if cacheable:
-        environment[FEATURE_GATE] = "1"
-        environment[TRANSFORMED_FEATURE_GATE] = "1"
-        environment[PROVIDER_ALLOWLIST] = ",".join(cacheable)
-        environment[DEPARTURE_CACHE_FEATURE_GATE] = "1"
-        environment[DEPARTURE_CACHE_PROVIDER_ALLOWLIST] = ",".join(cacheable)
-        environment["HALTEWECKER_EXTERNAL_DEPARTURES_V3_PROVIDERS"] = ",".join(cacheable)
-
     output = workspace_root / ("prepared-sqlite-packages-" + uuid.uuid4().hex)
     output.mkdir()
-
-    def open_verified_archive(path: str, headers: dict | None = None):
-        del headers
-        return zipfile.ZipFile(path)
 
     membership_root = workspace_root / ("prepared-sqlite-memberships-" + uuid.uuid4().hex)
     membership_root.mkdir()
     totals = {"providers": 0, "cities": 0, "stops": 0}
     completed = False
     try:
-        if external_affected:
-            process_external_gtfs_sources(
-                repository_root=config_root,
-                sources_path=config_root / "config/external-gtfs-sources.json",
-                url_by_provider={key: archive_paths[key] for key in external_affected},
-                output=output,
-                load_gtfs_archive=open_verified_archive,
-                environ=environment,
-                selected_source_ids=external_affected,
-                gtfs_cache=GTFSArtifactCache(processed_cache_root),
-                preserve_namespaced_outputs=True,
-            )
         for provider_id in sorted(external_affected):
             source = external_sources[provider_id]
             city_list = load_external_cities(source, config_root)
@@ -761,16 +728,52 @@ def prepare_sqlite_memberships(
                 or namespace
                 or source.get("identifierPrefix", "")
             )
-            namespaced_output = output / ".external-namespaces" / provider_id
-            provider_output = (
-                namespaced_output
-                if namespaced_output.is_dir()
-                else output
-            )
+            provider_output = output / provider_id
+            provider_output.mkdir()
+            cache_status = "MISS"
+            package_root = provider_output
+            eligible, _, city_id = _external_cache_is_eligible(source, city_list)
+            if eligible and city_id is not None:
+                try:
+                    city_ids = tuple(str(city["id"]) for city in city_list)
+                    cache = ExternalBuildCache(
+                        processed_cache_root / "external-build", provider_id=provider_id,
+                        city_id=city_id, city_ids=city_ids,
+                        include_trip_index=bool(source.get("buildTripIndex", True)),
+                    )
+                    key = cache_key(
+                        repository_root=config_root, provider_id=provider_id,
+                        raw_sha256=sources[provider_id]["sha256"], source=source,
+                        city_id=city_id, city_ids=city_ids,
+                        merge_group_members=canonical_merge_group_members(source, external_sources),
+                    )
+                    lookup = cache.probe(key, allow_compatible=True)
+                    if lookup.status in {"HIT", "HIT_COMPATIBLE"} and lookup.directory is not None:
+                        package_root = lookup.directory
+                        cache_status = lookup.status
+                except (OSError, ValueError, TypeError) as error:
+                    emit_event("PROGRESS", operation="prepare-sqlite-memberships", stage="incremental-preflight",
+                               provider_id=provider_id, details={"processedCache": "MISS", "errorType": type(error).__name__})
+            if package_root == provider_output:
+                if source.get("supplementalStopCatalog"):
+                    raise ValueError(f"{provider_id}: supplemental catalog requires its verified adapter")
+                with zipfile.ZipFile(archive_paths[provider_id]) as archive:
+                    scoped_archive = (source_scoped_archive(archive, source) if source.get("routeTypes") is not None
+                                      else agency_scoped_archive(archive, source.get("agencyID")))
+                    try:
+                        build_external_stop_packages(
+                            scoped_archive, city_list, provider_output,
+                            stop_id_mode=str(source.get("stopIDMode", "exact")), namespace=namespace,
+                            publish_passenger_stop_ids=bool(source.get("publishPassengerStopIDs", False)),
+                            exclusive_city_partition=bool(source.get("exclusiveCityPartition", False)),
+                        )
+                    finally:
+                        if scoped_archive is not archive:
+                            scoped_archive.close()
             city_memberships: dict[str, list[str]] = {}
             for city in city_list:
                 city_id = str(city["id"])
-                package_path = provider_output / "stops" / f"{city_id}.json"
+                package_path = package_root / "stops" / f"{city_id}.json"
                 if package_path.is_symlink() or not package_path.is_file():
                     raise ValueError(
                         f"{provider_id}: stop-package output is missing for city {city_id}"
@@ -824,7 +827,7 @@ def prepare_sqlite_memberships(
                 details={
                     "cities": len(city_memberships),
                     "stops": sum(len(items) for items in city_memberships.values()),
-                    "processedCache": "enabled" if provider_id in cacheable else "not-supported",
+                    "processedCache": cache_status,
                 },
             )
 
@@ -1006,7 +1009,7 @@ def prepare_sqlite_memberships(
         completed = True
         return totals
     finally:
-        shutil.rmtree(output / ".external-namespaces", ignore_errors=True)
+        shutil.rmtree(output, ignore_errors=True)
         if not completed:
             shutil.rmtree(membership_root, ignore_errors=True)
 
