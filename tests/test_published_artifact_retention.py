@@ -837,6 +837,31 @@ class PublishedArtifactRetentionTests(unittest.TestCase):
         self.retain(apply=True)
         self.assertTrue(all(entry.exists() for entry in entries))
 
+    def test_superseded_future_partition_generations_expire_after_ttl(self):
+        def generation(name, age):
+            path = self.entry(name=name * 64, age=age, day="20990101")
+            manifest = path / "manifest.json"
+            payload = json.loads(manifest.read_text())
+            payload.update(cityID="city", key=path.name)
+            manifest.write_text(json.dumps(payload))
+            os.utime(manifest, (self.now - age * 3600, self.now - age * 3600))
+            return path
+
+        old = generation("a", 48)
+        protected = generation("b", 24)
+        fresh = generation("c", 6)
+        report = Retention(self.data, self.cache, now=self.now, processes=Processes(),
+                           runtime_paths=(protected,)).run()
+        self.assertEqual(self.row(report, old)["reason"], "superseded-unreferenced-partition")
+        self.assertEqual(self.row(report, protected)["decision"], "KEEP")
+        self.assertEqual(self.row(report, fresh)["decision"], "KEEP")
+        # Without a runtime reference, the superseded generation is eligible too.
+        applied = self.retain(apply=True)
+        self.assertFalse(old.exists())
+        self.assertFalse(protected.exists())
+        self.assertTrue(fresh.exists())
+        self.assertEqual(applied["applied"]["skipped"], [])
+
     def test_daily_partition_growth_plateaus_with_fixed_future_horizon_and_ttl(self):
         start = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
         retained_counts = []

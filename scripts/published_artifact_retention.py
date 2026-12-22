@@ -953,6 +953,25 @@ class Retention:
                     entry.candidate = True
                     entry.candidate_reason = "superseded-unreferenced-static"
                     entry.reason = entry.candidate_reason
+        # A cache key identifies one immutable generation, not a second service day.
+        # Keep the newest complete generation for each provider/city/date. Older
+        # future-day variants are disposable cache entries after the existing TTL.
+        generations: dict[Path, list[Entry]] = collections.defaultdict(list)
+        for entry in self.entries:
+            if (entry.kind == "cache" and entry.complete
+                    and entry.manifest.get("serviceDate") == entry.path.parent.name
+                    and entry.manifest.get("cityID") == entry.path.parent.parent.name
+                    and entry.manifest.get("key") == entry.path.name
+                    and re.fullmatch(r"[a-f0-9]{64}", entry.path.name)):
+                generations[entry.path.parent].append(entry)
+        for entries in generations.values():
+            latest = max(entries, key=lambda entry: (entry.published, str(entry.path)))
+            for entry in entries:
+                if (entry is not latest and entry.reason == "current-or-future-service-date"
+                        and self.now - entry.published >= self.ttl):
+                    entry.candidate = True
+                    entry.candidate_reason = "superseded-unreferenced-partition"
+                    entry.reason = entry.candidate_reason
         for provider in {e.provider for e in self.entries if e.kind == "static"}:
             candidates = [e for e in self.entries
                           if e.kind == "static" and e.provider == provider and e.candidate and e.complete]
