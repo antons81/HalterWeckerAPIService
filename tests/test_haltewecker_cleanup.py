@@ -421,6 +421,30 @@ class HalteWeckerCleanupTests(unittest.TestCase):
                 self.assertTrue(current.is_dir())
                 self.assertTrue(all(link.is_symlink() for link in aliases.iterdir()))
 
+    def test_year_scoped_austrian_cache_aliases_do_not_block_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = root / "data"
+            old = data / "releases/incremental/20261109T233503Z-old"
+            current = data / "releases/incremental/20261111T003503CET-current"
+            self.make_incremental_release(old, old.name)
+            self.make_incremental_release(current, current.name)
+            (data / "current-release").symlink_to(current)
+            alias = data / "austria/ooevv-2027.zip"
+            alias.parent.mkdir()
+            alias.symlink_to(root / "cache/gtfs/austria/ooevv-2027" / ("a" * 64 + ".zip"))
+
+            result = self.run_cleaner(
+                root, data, dry_run=True, pipeline_repo=self.make_summary_helper(root),
+            )
+            output = result.stdout + result.stderr
+
+            self.assertEqual(result.returncode, 0, output)
+            self.assertNotIn("CLEANUP_SKIPPED reason=dependency-graph-unresolved", output)
+            self.assertEqual(output.count("reason=missing-provenance-source"), 2)
+            self.assertTrue(alias.is_symlink())
+            self.assertTrue(current.is_dir())
+
     def test_missing_explicit_runtime_dependency_through_input_alias_blocks_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -531,15 +531,18 @@ emit_unresolved_dependency_keeps() {
 
 is_austrian_gtfs_input_alias() {
     local path="$1"
-    local name source_id target expected_directory
+    local name source_id year target expected_directory legacy_directory
     [[ "$(dirname "$path")" == "$DATA/austria" ]] || return 1
     name="${path##*/}"
-    [[ "$name" =~ ^([[:alnum:]][[:alnum:]_-]*)-[0-9]{4}\.zip$ ]] || return 1
+    [[ "$name" =~ ^([[:alnum:]][[:alnum:]_-]*)-([0-9]{4})\.zip$ ]] || return 1
     source_id="${BASH_REMATCH[1]}"
+    year="${BASH_REMATCH[2]}"
     target="$(readlink -m -- "$path" 2>/dev/null || true)"
-    expected_directory="$(readlink -m -- "$GTFS_CACHE_ROOT/austria/$source_id" 2>/dev/null || true)"
+    expected_directory="$(readlink -m -- "$GTFS_CACHE_ROOT/austria/$source_id-$year" 2>/dev/null || true)"
+    legacy_directory="$(readlink -m -- "$GTFS_CACHE_ROOT/austria/$source_id" 2>/dev/null || true)"
     [[ -n "$target" && -n "$expected_directory" &&
-       "$(dirname "$target")" == "$expected_directory" &&
+       ( "$(dirname "$target")" == "$expected_directory" ||
+         "$(dirname "$target")" == "$legacy_directory" ) &&
        "${target##*/}" =~ ^[0-9a-f]{64}\.zip$ ]]
 }
 
