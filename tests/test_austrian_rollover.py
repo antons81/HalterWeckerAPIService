@@ -1100,6 +1100,48 @@ class AustrianRolloverTests(unittest.TestCase):
         file.write_text("invalid")
         self.assertFalse(expired_annual_inputs(self.root, cache))
 
+    def test_annual_input_retirement_uses_current_date_not_year_start(self):
+        import json
+        from scripts.published_artifact_retention import expired_annual_inputs, schedule_inventory
+
+        cache = self.root / "cache/gtfs"
+        folder = cache / "austria/linz-ag-2025"
+        folder.mkdir(parents=True)
+        (folder / ".lock").touch()
+        archive = folder / "current.zip"
+        archive.write_bytes(self.archive("linz-2025", "20250101", "20260103").read_bytes())
+        (folder / "state.json").write_text(json.dumps({
+            "sourceID": folder.name,
+            "artifact": "current.zip",
+            "size": archive.stat().st_size,
+            "sourceVersion": {"year": 2025, "datasetId": 69},
+            "validated": True,
+            "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        }))
+
+        release = self.root / "releases/active"
+        release.mkdir(parents=True)
+        (self.root / "current-release").symlink_to(release)
+        (self.root / "austria").mkdir()
+        rows = [
+            {"source": item["id"], "datasetId": item["datasetId"], "year": 2027}
+            for item in downloader.load_austrian_sources()
+        ]
+        for manifest in (self.root / "austria/artifacts.json", release / "austrian-artifacts.json"):
+            manifest.write_text(json.dumps({"sources": rows}))
+
+        jan_first = date(2026, 1, 1)
+        after_expiry = date(2026, 1, 4)
+        resolved_folder = folder.resolve()
+        self.assertEqual(schedule_inventory(cache.resolve(), jan_first)[resolved_folder], "protected")
+        self.assertFalse(expired_annual_inputs(
+            self.root, cache, inventory=schedule_inventory(cache.resolve(), jan_first), current_date=jan_first,
+        ))
+        self.assertEqual(schedule_inventory(cache.resolve(), after_expiry)[resolved_folder], "expired")
+        self.assertEqual(expired_annual_inputs(
+            self.root, cache, inventory=schedule_inventory(cache.resolve(), after_expiry), current_date=after_expiry,
+        ), {"annual:austria:linz-ag-2025"})
+
     def test_downloader_publishes_year_components_with_independent_provenance(self):
         superseded = self.archive("2025", "20250101", "20261231", departure="25:30:00")
         old = self.archive("2026", "20261101", "20261212", departure="25:30:00")

@@ -32,7 +32,7 @@ Inode = tuple[int, int]
 
 
 def expired_schedule(path: Path, cutoff: date) -> bool:
-    """Prove that even the latest service plus overnight offsets predates January 1."""
+    """Prove that all service dates and overnight trips predate the cutoff."""
     with zipfile.ZipFile(path) as archive:
         members = {}
         for name in archive.namelist():
@@ -103,6 +103,11 @@ def expired_schedule(path: Path, cutoff: date) -> bool:
         return found
 
 
+def schedule_cutoff_date() -> date:
+    """Return today's date in the same timezone used for published schedules."""
+    return datetime.now(ZoneInfo("Europe/Berlin")).date()
+
+
 def schedule_inventory(cache: Path, cutoff: date) -> dict[Path, str]:
     inventory = {}
     for archive in sorted(cache.rglob("current.zip")):
@@ -124,10 +129,16 @@ def schedule_inventory(cache: Path, cutoff: date) -> dict[Path, str]:
             inventory[path] = "unverified"
     return inventory
 
-def expired_annual_inputs(data: Path, cache: Path, *, inventory=None) -> frozenset[str]:
+def expired_annual_inputs(
+    data: Path,
+    cache: Path,
+    *,
+    inventory=None,
+    current_date: date | None = None,
+) -> frozenset[str]:
     """Retire only superseded annual components with complete release evidence."""
     data, cache = data.resolve(), cache.resolve()
-    cutoff = date(datetime.now(ZoneInfo("Europe/Berlin")).year, 1, 1)
+    cutoff = current_date or schedule_cutoff_date()
     if inventory is None:
         inventory = schedule_inventory(cache, cutoff)
     result = set()
@@ -1298,20 +1309,24 @@ def main() -> None:
         except (OSError, ValueError) as error:
             parser.error(f"retired-provider cleanup requires held pipeline locks: {error}")
     repository = Path(__file__).resolve().parents[1]
+    cutoff = schedule_cutoff_date() if args.expired_schedules else None
 
     def recheck_retirement(providers: frozenset[str]) -> frozenset[str]:
         ordinary = providers & requested
         confirmed = retirement_configuration(repository, ordinary) if ordinary else frozenset()
         if args.expired_schedules:
-            confirmed |= providers & expired_annual_inputs(args.data_root.resolve(), cache.parent.resolve())
+            confirmed |= providers & expired_annual_inputs(
+                args.data_root.resolve(), cache.parent.resolve(), current_date=cutoff,
+            )
         return confirmed
 
     retired = recheck_retirement(requested) if requested else requested
     inventory = {}
     if args.expired_schedules:
-        cutoff = date(datetime.now(ZoneInfo("Europe/Berlin")).year, 1, 1)
         inventory = schedule_inventory(cache.parent.resolve(), cutoff)
-        retired |= expired_annual_inputs(args.data_root, cache.parent, inventory=inventory)
+        retired |= expired_annual_inputs(
+            args.data_root, cache.parent, inventory=inventory, current_date=cutoff,
+        )
         print("[ScheduleRetention] " + json.dumps(dict(
             cutoff=cutoff.isoformat(), counts=dict(collections.Counter(inventory.values())),
             expired=[str(path) for path, status in inventory.items() if status == "expired"],
