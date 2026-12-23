@@ -14,6 +14,7 @@ import stat
 import sys
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ HEAD_KEY = "nativeIncrementalHead"
 MARKER_PREFIX = "nativeIncrementalOperation:"
 JOURNAL_VERSION = 1
 BLOCKING_READER_STATES = frozenset({"PUBLISHING", "RESEALING", "ROLLING_BACK", "RECOVERY_REQUIRED"})
+UNDO_CHUNK_BYTES = 1024 * 1024
+UNDO_FORMAT = "zlib-chunks-v1"
 
 
 class NativeTransactionError(RuntimeError):
@@ -1278,21 +1281,92 @@ def _reseal_active_release(
 
 def _capture_changes(db, directory, apply, guard):
     """Stream before-images to a synced undo file, without retaining rows in RAM."""
+    from scripts.pipeline_observability import emit_event
+
     undo = directory / "undo.bin"
     templates = {}
     counts = {}
     triggers = []
     digest = hashlib.sha256()
+    database_path = Path(db.execute("PRAGMA database_list").fetchone()[2])
+    rollback_journal = database_path.with_name(database_path.name + "-journal")
+    started_at = time.monotonic()
+    last_progress_at = started_at
+    last_progress_rows = 0
+    captured_rows = 0
+    raw_undo_bytes = 0
+    last_mutation = None
+    chunk = bytearray()
+
+    def allocated_size(path: Path) -> int:
+        try:
+            return path.stat().st_blocks * 512
+        except FileNotFoundError:
+            return 0
+
+    def flush_chunk(stream) -> None:
+        if not chunk:
+            return
+        raw_length = len(chunk)
+        compressed = zlib.compress(chunk, level=1)
+        frame = raw_length.to_bytes(8, "big") + compressed + len(compressed).to_bytes(8, "big")
+        stream.write(frame)
+        digest.update(frame)
+        chunk.clear()
+
+    emit_event(
+        "START",
+        operation="sqlite-undo-capture",
+        stage="native-write",
+        details={"databaseBytes": database_path.stat().st_size},
+    )
     with undo.open("xb") as stream:
         def record(key, *values):
+            nonlocal captured_rows, raw_undo_bytes, last_mutation, last_progress_at, last_progress_rows
             data = json.dumps([key, [_encode_value(x) for x in values]],
                               allow_nan=False, separators=(",", ":")).encode()
             frame = data + len(data).to_bytes(8, "big")
             if guard():
                 raise NativeTransactionError("undo budget exhausted")
-            stream.write(frame)
-            digest.update(frame)
+            chunk.extend(frame)
+            raw_undo_bytes += len(frame)
+            if len(chunk) >= UNDO_CHUNK_BYTES:
+                flush_chunk(stream)
             counts[key] = counts.get(key, 0) + 1
+            captured_rows += 1
+            last_mutation = key
+            now = time.monotonic()
+            total_rows = captured_rows
+            if now - last_progress_at >= 45:
+                flush_chunk(stream)
+                stream.flush()
+                interval = max(now - last_progress_at, 0.001)
+                journal_stat = rollback_journal.stat() if rollback_journal.exists() else None
+                filesystem = os.statvfs(database_path.parent)
+                emit_event(
+                    "PROGRESS",
+                    operation="sqlite-undo-capture",
+                    stage="native-write",
+                    elapsed_seconds=now - started_at,
+                    details={
+                        "table": key.rsplit("_", 1)[0],
+                        "mutation": key.rsplit("_", 1)[-1],
+                        "capturedRows": total_rows,
+                        "undoUncompressedBytes": raw_undo_bytes,
+                        "rowsPerSecond": round((total_rows - last_progress_rows) / interval, 1),
+                        "undoLogicalBytes": stream.tell(),
+                        "undoAllocatedBytes": allocated_size(undo),
+                        "rollbackJournalLogicalBytes": journal_stat.st_size if journal_stat else 0,
+                        "rollbackJournalAllocatedBytes": (
+                            journal_stat.st_blocks * 512 if journal_stat else 0
+                        ),
+                        "databaseLogicalBytes": database_path.stat().st_size,
+                        "databaseAllocatedBytes": allocated_size(database_path),
+                        "freeBytes": filesystem.f_bavail * filesystem.f_frsize,
+                    },
+                )
+                last_progress_at = now
+                last_progress_rows = total_rows
             return 0
 
         db.create_function("capture_row", -1, record)
@@ -1334,15 +1408,46 @@ def _capture_changes(db, directory, apply, guard):
         db.set_authorizer(authorize)
         try:
             apply(db)
+        except BaseException as error:
+            emit_event(
+                "FAIL",
+                operation="sqlite-undo-capture",
+                stage="native-write",
+                elapsed_seconds=time.monotonic() - started_at,
+                details={
+                    "errorType": type(error).__name__,
+                    "lastMutation": last_mutation,
+                    "capturedRows": captured_rows,
+                    "undoLogicalBytes": stream.tell(),
+                },
+            )
+            raise
         finally:
             db.set_authorizer(None)
+        flush_chunk(stream)
         for trigger in triggers:
             db.execute(f'DROP TRIGGER temp."{trigger}"')
         stream.flush()
         os.fsync(stream.fileno())
     _fsync_directory(directory)
+    emit_event(
+        "PASS",
+        operation="sqlite-undo-capture",
+        stage="native-write",
+        elapsed_seconds=time.monotonic() - started_at,
+        details={
+            "capturedRows": sum(counts.values()),
+            "undoUncompressedBytes": raw_undo_bytes,
+            "undoLogicalBytes": undo.stat().st_size,
+            "undoAllocatedBytes": allocated_size(undo),
+            "rollbackJournalLogicalBytes": rollback_journal.stat().st_size
+            if rollback_journal.exists()
+            else 0,
+            "rollbackJournalAllocatedBytes": allocated_size(rollback_journal),
+        },
+    )
     return {"sha256": digest.hexdigest(), "templates": templates, "counts": counts,
-            "bytes": undo.stat().st_size}
+            "bytes": undo.stat().st_size, "rawBytes": raw_undo_bytes, "format": UNDO_FORMAT}
 
 
 def _undo_changes(db, directory, journal):
@@ -1351,24 +1456,80 @@ def _undo_changes(db, directory, journal):
         path = directory / "undo.bin"
         if path.is_symlink() or _sha256(path) != (evidence["sha256"], evidence["bytes"]):
             raise NativeTransactionError("undo integrity mismatch")
-        with path.open("rb") as stream:
-            pos = evidence["bytes"]
-            while pos:
-                stream.seek(pos - 8)
-                length = int.from_bytes(stream.read(8), "big")
-                pos -= length + 8
-                if pos < 0:
-                    raise NativeTransactionError("invalid undo frame")
-                stream.seek(pos)
-                key, values = json.loads(stream.read(length))
-                cursor = db.execute(evidence["templates"][key], tuple(map(_decode_value, values)))
-                if cursor.rowcount != 1:
-                    raise NativeTransactionError("undo did not restore exactly one row")
+        undo_format = evidence.get("format")
+        if undo_format == UNDO_FORMAT:
+            _undo_compressed_changes(db, path, evidence)
+        elif undo_format is None:
+            with path.open("rb") as stream:
+                pos = evidence["bytes"]
+                while pos:
+                    stream.seek(pos - 8)
+                    length = int.from_bytes(stream.read(8), "big")
+                    pos -= length + 8
+                    if pos < 0:
+                        raise NativeTransactionError("invalid undo frame")
+                    stream.seek(pos)
+                    _undo_raw_frame(db, stream.read(length), evidence["templates"])
+        else:
+            raise NativeTransactionError("undo format is unsupported")
     for raw in reversed(journal["mutations"]):
         mutation = _mutation_from_payload(raw)
         db.execute(mutation.reverse, mutation.reverse_parameters)
     if db.execute("PRAGMA foreign_key_check").fetchone() or db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
         raise NativeTransactionError("rollback failed database validation")
+
+
+def _undo_compressed_changes(db: sqlite3.Connection, path: Path, evidence: dict) -> None:
+    with path.open("rb") as stream:
+        pos = evidence["bytes"]
+        while pos:
+            if pos < 16:
+                raise NativeTransactionError("invalid compressed undo frame")
+            stream.seek(pos - 8)
+            compressed_length = int.from_bytes(stream.read(8), "big")
+            compressed_start = pos - 8 - compressed_length
+            raw_length_position = compressed_start - 8
+            if compressed_length <= 0 or raw_length_position < 0:
+                raise NativeTransactionError("invalid compressed undo frame")
+            stream.seek(raw_length_position)
+            raw_length = int.from_bytes(stream.read(8), "big")
+            if raw_length <= 0 or raw_length > UNDO_CHUNK_BYTES + 16 * 1024 * 1024:
+                raise NativeTransactionError("compressed undo frame exceeds its size limit")
+            stream.seek(compressed_start)
+            compressed = stream.read(compressed_length)
+            if len(compressed) != compressed_length:
+                raise NativeTransactionError("truncated compressed undo frame")
+            decompressor = zlib.decompressobj()
+            raw = decompressor.decompress(compressed, raw_length + 1)
+            if (len(raw) != raw_length or not decompressor.eof
+                    or decompressor.unconsumed_tail or decompressor.unused_data):
+                raise NativeTransactionError("compressed undo frame is invalid")
+            _undo_raw_frame_block(db, raw, evidence["templates"])
+            pos = raw_length_position
+
+
+def _undo_raw_frame_block(db: sqlite3.Connection, payload: bytes, templates: dict) -> None:
+    position = len(payload)
+    while position:
+        if position < 8:
+            raise NativeTransactionError("invalid undo frame")
+        length = int.from_bytes(payload[position - 8:position], "big")
+        frame_start = position - 8 - length
+        if length <= 0 or frame_start < 0:
+            raise NativeTransactionError("invalid undo frame")
+        _undo_raw_frame(db, payload[frame_start:position - 8], templates)
+        position = frame_start
+
+
+def _undo_raw_frame(db: sqlite3.Connection, payload: bytes, templates: dict) -> None:
+    try:
+        key, values = json.loads(payload)
+        template = templates[key]
+    except (ValueError, TypeError, KeyError) as error:
+        raise NativeTransactionError("undo frame is invalid") from error
+    cursor = db.execute(template, tuple(map(_decode_value, values)))
+    if cursor.rowcount != 1:
+        raise NativeTransactionError("undo did not restore exactly one row")
 
 
 def apply_candidate_update(

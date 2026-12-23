@@ -55,6 +55,31 @@ from scripts.verified_upstream_manifest import (
 )
 
 
+def external_stop_package_dependency_fingerprint(archive) -> str:
+    """Fingerprint stop-package inputs without binding the cache to schedules."""
+    from scripts.external_gtfs import _source_iter_table
+
+    names = set(archive.namelist())
+    if "stops.txt" not in names or "stop_times.txt" not in names:
+        raise ValueError("GTFS input is missing stops.txt or stop_times.txt")
+    digest = hashlib.sha256(b"external-stop-package-input-v2\0")
+    with archive.open("stops.txt") as stop_file:
+        stop_bytes = stop_file.read()
+    digest.update(len(stop_bytes).to_bytes(8, "big"))
+    digest.update(stop_bytes)
+    served_stop_ids = sorted({
+        str(row.get("stop_id", "") or "").strip()
+        for row in _source_iter_table(archive, "stop_times.txt", None)
+        if str(row.get("stop_id", "") or "").strip()
+    })
+    digest.update(len(served_stop_ids).to_bytes(8, "big"))
+    for stop_id in served_stop_ids:
+        encoded = stop_id.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
 def allocated_bytes(path: Path) -> int:
     """Return allocated blocks, counting each inode once."""
     total = 0
@@ -767,9 +792,9 @@ def prepare_sqlite_memberships(
                 try:
                     code_root = Path(__file__).resolve().parents[1]
                     key_data = {
-                        "kind": "external-stop-package-memberships-v1",
+                        "kind": "external-stop-package-memberships-v2",
                         "provider": provider_id,
-                        "input": sources[provider_id]["sha256"],
+                        "input": None,
                         "cities": city_list,
                         "configuration": {key: source.get(key) for key in (
                             "agencyID", "routeTypes", "namespace", "stopIDMode",
@@ -778,13 +803,49 @@ def prepare_sqlite_memberships(
                         "builder": code_fingerprint(code_root),
                         "archiveFilter": hashlib.sha256((code_root / "scripts/gtfs_agency.py").read_bytes()).hexdigest(),
                     }
+                    with zipfile.ZipFile(archive_paths[provider_id]) as raw_archive:
+                        selected_archive = (
+                            source_scoped_archive(raw_archive, source)
+                            if source.get("routeTypes") is not None
+                            else agency_scoped_archive(raw_archive, source.get("agencyID"))
+                        )
+                        try:
+                            key_data["input"] = external_stop_package_dependency_fingerprint(
+                                selected_archive
+                            )
+                        finally:
+                            if selected_archive is not raw_archive:
+                                selected_archive.close()
                     stop_cache_key = hashlib.sha256(json.dumps(
                         key_data, sort_keys=True, ensure_ascii=False, separators=(",", ":")
                     ).encode()).hexdigest()
                     stop_cache = GermanStopPackageCache(processed_cache_root, stop_cache_key)
-                    cached, _ = stop_cache.load(stop_cache_key, provider_output)
+                    cached, cache_reason = stop_cache.load(stop_cache_key, provider_output)
                     if cached is not None:
                         cache_status = "HIT"
+                    else:
+                        legacy_key_data = key_data | {
+                            "kind": "external-stop-package-memberships-v1",
+                            "input": sources[provider_id]["sha256"],
+                        }
+                        legacy_key = hashlib.sha256(json.dumps(
+                            legacy_key_data, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+                        ).encode()).hexdigest()
+                        legacy_cache = GermanStopPackageCache(processed_cache_root, legacy_key)
+                        legacy_value, legacy_reason = legacy_cache.load(legacy_key, provider_output)
+                        if legacy_value is not None:
+                            manifest, skipped_count, package_stops = legacy_value
+                            stop_cache.store(
+                                stop_cache_key, provider_output, manifest, skipped_count, package_stops,
+                            )
+                            cache_status = "HIT_LEGACY"
+                        else:
+                            emit_event(
+                                "PROGRESS", operation="stop-package-cache-lookup",
+                                stage="incremental-preflight", provider_id=provider_id,
+                                details={"status": "MISS", "reason": cache_reason,
+                                         "legacyReason": legacy_reason},
+                            )
                 except (OSError, ValueError, TypeError) as error:
                     emit_event("PROGRESS", operation="prepare-sqlite-memberships", stage="incremental-preflight",
                                provider_id=provider_id, details={"processedCache": "MISS", "errorType": type(error).__name__})
@@ -1967,6 +2028,7 @@ def _run_with_stable_baseline(args) -> dict:
                     "databaseWindow": required_window,
                     "estimatedJournalBytes": journal_estimate,
                     "maximumStagingBytes": maximum_staging_bytes,
+                    "preparationWorkspace": str(work_root),
                     "work": sqlite_inspection["work"],
                     "adapters": sqlite_inspection["adapters"],
                     "calendarAdapters": sqlite_inspection["calendarAdapters"],

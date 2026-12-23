@@ -121,6 +121,43 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.baseline_sha = content(self.db)
         self.write_inputs()
 
+    def test_prepared_ownership_preflight_finds_shared_delta_keys(self):
+        destination = self.root / "ownership-preflight-destination.sqlite"
+        prepared = self.root / "ownership-preflight-provider.sqlite"
+        with sqlite3.connect(destination) as connection:
+            connection.execute("""CREATE TABLE provider_entities (
+                entity_type TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                key_1 TEXT NOT NULL,
+                key_2 TEXT NOT NULL DEFAULT '',
+                key_3 TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(entity_type, provider_id, key_1, key_2, key_3)
+            ) WITHOUT ROWID""")
+            connection.executemany(
+                "INSERT INTO provider_entities VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("raw_stops", "cta-chicago", "shared-stop", "", ""),
+                    ("raw_stops", "germany", "shared-stop", "", ""),
+                    ("trips", "cta-chicago", "private-trip", "", ""),
+                ],
+            )
+        with sqlite3.connect(prepared) as connection:
+            connection.execute("CREATE TABLE provider_entities (provider_id TEXT)")
+
+        shared = stage._validate_prepared_provider_collisions(
+            destination,
+            {"cta-chicago": prepared},
+            scoped_delta_providers={"cta-chicago"},
+        )
+        self.assertEqual(shared, {"cta-chicago"})
+
+        unshared = stage._validate_prepared_provider_collisions(
+            destination,
+            {"cta-chicago": prepared},
+            scoped_delta_providers=set(),
+        )
+        self.assertEqual(unshared, set())
+
     def test_native_calendar_and_scoped_cycles(self):
         from scripts.native_incremental_transaction import rollback_candidate_update
 
@@ -137,7 +174,12 @@ class UnifiedSQLiteTests(unittest.TestCase):
             inspected = stage.inspect_plan(self.data, self.input)
             job = {name: inspected[name] for name in (
                 "work", "adapters", "windows", "calendarEvidence", "calendarAdapters")}
-            job.update(releaseID="private", databaseVersion="fixture", estimatedJournalBytes=1048576)
+            job.update(
+                releaseID="private",
+                databaseVersion="fixture",
+                estimatedJournalBytes=1048576,
+                databaseWindow=window("2026-12-01", "2026-12-16"),
+            )
             with patch.object(stage, "validate_candidate", wraps=stage.validate_candidate) as validation:
                 report = stage.execute_native_candidate(self.data, candidate, job, key)
             if report["status"] != "NOOP":
@@ -148,8 +190,83 @@ class UnifiedSQLiteTests(unittest.TestCase):
         self.sources["cta-chicago"]["requiredWindow"] = window("2026-12-01", "2026-12-16")
         self.set_calendar_evidence("cta-chicago", self.sources["cta-chicago"]["requiredWindow"])
         first = cycle("calendar")
-        self.set_feed("stm-montreal", count=3)
+        self.set_feed("stm-montreal", count=3, label="stm-revised")
+        provider_archive = self.root / self.sources["stm-montreal"]["path"]
+        with zipfile.ZipFile(provider_archive) as source_archive:
+            provider_members = {name: source_archive.read(name) for name in source_archive.namelist()}
+        optional_archive = self.root / "stm-montreal-optional-tables.zip"
+        provider_members["transfers.txt"] = (
+            b"from_stop_id,to_stop_id,transfer_type,min_transfer_time\n"
+            b"s1,s2,2,300\n"
+        )
+        provider_members["pathways.txt"] = (
+            b"pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional\n"
+            b"p1,s1,s2,1,0\n"
+        )
+        with zipfile.ZipFile(optional_archive, "w", compression=zipfile.ZIP_DEFLATED) as updated:
+            for name, contents in provider_members.items():
+                updated.writestr(name, contents)
+        self.sources["stm-montreal"] |= {
+            "path": optional_archive.name,
+            "sha256": content(optional_archive),
+        }
+        self.sources["stm-montreal"]["requiredWindow"] = window(
+            "2026-12-01", "2026-12-16",
+        )
+        self.apply_stop_time_fixture_delta("stm-montreal")
+        self.set_calendar_evidence(
+            "stm-montreal", self.sources["stm-montreal"]["requiredWindow"],
+        )
         second = cycle("scope")
+        delta = second["metrics"]["rows"]["stop_times_delta"]["stm-montreal"]
+        self.assertEqual(delta["rowsRead"], 9)
+        self.assertEqual(delta["rowsUnchanged"], 2)
+        self.assertEqual(delta["rowsInserted"], 2)
+        self.assertEqual(delta["rowsUpdated"], 1)
+        self.assertEqual(delta["rowsDeleted"], 1)
+        self.assertEqual(second["metrics"]["rows"]["provider_stop_times_before"], 4)
+        self.assertEqual(second["metrics"]["rows"]["provider_stop_times_after_delete"], 4)
+        self.assertEqual(second["metrics"]["rows"]["provider_stop_times_after_import"], 5)
+        self.assertEqual(second["metrics"]["rows"]["deleted_stop_times"], 1)
+        table_changes = second["metrics"]["providerTableChanges"]["stm-montreal"]
+        for table in ("agencies", "raw_stops", "trips", "transfers", "pathways"):
+            self.assertGreater(table_changes[table]["rowsReadBeforeWrite"], 0, table)
+            self.assertGreaterEqual(table_changes[table]["rowsComparedBeforeWrite"], 0, table)
+        self.assertEqual(table_changes["agencies"]["rowsChanged"], 1)
+        self.assertEqual(table_changes["raw_stops"]["rowsChanged"], 1)
+        self.assertEqual(table_changes["trips"]["rowsChanged"], 1)
+        self.assertEqual(table_changes["routes"]["rowsChanged"], 0)
+        self.assertEqual(table_changes["transfers"]["rowsChanged"], 1)
+        self.assertEqual(table_changes["pathways"]["rowsChanged"], 1)
+        ownership_changes = table_changes["ownership"]
+        self.assertEqual(
+            set(ownership_changes),
+            {"provider_entities", "provider_city_stops", "provider_city_modes"},
+        )
+        self.assertGreater(
+            ownership_changes["provider_entities"]["rowsReadBeforeWrite"], 0,
+        )
+        self.assertIn(
+            "stm-montreal",
+            second["metrics"]["preparedOwnershipTableDeltaCounts"],
+        )
+        calendar_update = second["metrics"]["calendarUpdates"]["stm-montreal"]
+        self.assertEqual(calendar_update["processedDates"], 0)
+        self.assertEqual(calendar_update["activeServiceRowsDeleted"], 1)
+        self.assertEqual(calendar_update["activeServiceRowsInserted"], 0)
+        self.set_feed("stm-montreal", count=4)
+        self.apply_stop_time_fixture_delta("stm-montreal")
+        third = cycle("scope-again")
+        third_delta = third["metrics"]["rows"]["stop_times_delta"]["stm-montreal"]
+        self.assertEqual(third_delta["rowsInserted"], 2)
+        self.assertEqual(third_delta["rowsUnchanged"], 5)
+        self.assertEqual(third_delta["rowsUpdated"], 0)
+        self.assertEqual(third_delta["rowsDeleted"], 0)
+        self.assertEqual(
+            third["metrics"]["staleProviderRowsRemoved"],
+            {"transfers": 1, "pathways": 1, "trips": 0, "routes": 0,
+             "calendar_dates": 0, "calendar": 0, "raw_stops": 0},
+        )
         reference = self.root / "reference.sqlite"
         self.make_full(reference, self.sources)
         with closing(sqlite3.connect(db)) as conn, closing(sqlite3.connect(reference)) as full:
@@ -157,13 +274,76 @@ class UnifiedSQLiteTests(unittest.TestCase):
                 query = f"SELECT * FROM {table}"
                 self.assertCountEqual(conn.execute(query).fetchall(), full.execute(query).fetchall(), table)
         self.assertEqual(original, db.stat().st_ino)
-        for report in (second, first):
+        for report in (third, second, first):
             rollback_candidate_update(self.data, report["journal"])
         with closing(sqlite3.connect(db)) as conn, closing(sqlite3.connect(self.db)) as active:
             for table in ("trips", "stop_times", "raw_stops", "routes", "calendar"):
                 query = f"SELECT * FROM {table}"
                 self.assertCountEqual(conn.execute(query).fetchall(), active.execute(query).fetchall())
         self.assertEqual(content(self.db), self.baseline_sha)
+
+    def test_terminal_stop_recompute_can_be_scoped_to_changed_trips(self):
+        database = self.root / "terminal-stop-scope.sqlite"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.executescript("""
+                CREATE TABLE trips(trip_id TEXT PRIMARY KEY, terminal_stop_id TEXT NOT NULL);
+                CREATE TABLE stop_times(
+                    trip_id TEXT NOT NULL, raw_stop_id TEXT NOT NULL,
+                    stop_sequence INTEGER NOT NULL
+                );
+                CREATE TABLE provider_entities(
+                    provider_id TEXT NOT NULL, entity_type TEXT NOT NULL,
+                    key_1 TEXT NOT NULL
+                );
+                CREATE INDEX stop_times_by_trip ON stop_times(trip_id, stop_sequence);
+                INSERT INTO trips VALUES('changed-trip', ''), ('untouched-trip', 'keep');
+                INSERT INTO stop_times VALUES
+                    ('changed-trip', 'stop-a', 1), ('changed-trip', 'stop-b', 2),
+                    ('untouched-trip', 'stop-c', 1), ('untouched-trip', 'stop-d', 2);
+            """)
+            statements = []
+            connection.set_trace_callback(statements.append)
+            update_terminal_stops(connection, trip_ids=("changed-trip",), commit=False)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT trip_id,terminal_stop_id FROM trips ORDER BY trip_id"
+                ).fetchall(),
+                [("changed-trip", "stop-b"), ("untouched-trip", "keep")],
+            )
+            self.assertTrue(
+                any("terminal_trip_scope" in statement for statement in statements)
+            )
+
+    def test_stop_time_delta_emits_completion_progress(self):
+        destination = self.root / "germany-delta-destination.sqlite"
+        prepared = self.root / "germany-delta-prepared.sqlite"
+        self.make_full(destination, {"germany": self.sources["germany"]})
+        self.make_full(prepared, {"germany": self.sources["germany"]})
+        delta = self.root / "germany-stop-time-delta.sqlite"
+
+        with patch.object(stage, "emit_event") as emit_event:
+            metrics = stage._prepare_stop_times_delta(
+                destination,
+                {"germany": prepared},
+                ("germany",),
+                delta,
+                data_root=self.root,
+                reserved_staging_bytes=0,
+                maximum_staging_bytes=1024 * 1024 * 1024,
+                minimum_free_bytes=0,
+            )
+
+        completed = [
+            call for call in emit_event.call_args_list
+            if call.kwargs.get("operation") == "stop-time-delta-preparation"
+            and call.kwargs.get("details", {}).get("state") == "completed"
+        ]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0].kwargs["details"]["rowsRead"], metrics["rowsRead"])
+        self.assertEqual(
+            sum(metrics[name] for name in ("rowsUpdated", "rowsInserted", "rowsDeleted")),
+            0,
+        )
 
     def test_native_preflight_accepts_absolute_upstream_records_after_workspace_binding(self):
         from scripts.incremental_pipeline_orchestrator import attach_input_paths
@@ -726,6 +906,116 @@ class UnifiedSQLiteTests(unittest.TestCase):
             "path": members.name, "sha256": content(members),
         })
 
+    def apply_stop_time_fixture_delta(self, provider):
+        source_path = self.root / self.sources[provider]["path"]
+        with zipfile.ZipFile(source_path) as source_archive:
+            members = {name: source_archive.read(name) for name in source_archive.namelist()}
+        stop_times = members["stop_times.txt"].decode("utf-8")
+        stop_times = stop_times.replace("t0,s1,1,24:10:00", "t0,s1,1,24:11:00")
+        stop_times = stop_times.replace("t1,s2,2,24:20:00\n", "")
+        members["stop_times.txt"] = stop_times.encode("utf-8")
+        updated_path = self.root / f"{provider}-delta.zip"
+        with zipfile.ZipFile(updated_path, "w", compression=zipfile.ZIP_DEFLATED) as updated:
+            for name, contents in members.items():
+                updated.writestr(name, contents)
+        self.sources[provider] = self.sources[provider] | {
+            "path": updated_path.name,
+            "sha256": content(updated_path),
+        }
+
+    def test_calendar_window_shift_changes_only_new_and_expired_dates(self):
+        provider = "stm-montreal"
+        previous = window("2026-12-01", "2026-12-16")
+        requested = window("2026-12-02", "2026-12-17")
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            stage.update_window(connection, provider, previous)
+            connection.executescript("""
+                CREATE TEMP TABLE active_service_audit(action TEXT, service_date TEXT);
+                CREATE TEMP TRIGGER audit_active_service_insert AFTER INSERT ON active_services
+                BEGIN INSERT INTO active_service_audit VALUES ('INSERT', NEW.service_date); END;
+                CREATE TEMP TRIGGER audit_active_service_delete AFTER DELETE ON active_services
+                BEGIN INSERT INTO active_service_audit VALUES ('DELETE', OLD.service_date); END;
+            """)
+            metrics = {}
+            stage.update_window(
+                connection,
+                provider,
+                requested,
+                previous_window=previous,
+                update_metrics=metrics,
+            )
+            changes = connection.execute(
+                "SELECT action, service_date FROM active_service_audit ORDER BY action"
+            ).fetchall()
+            self.assertEqual(
+                changes,
+                [("DELETE", "20261129"), ("INSERT", "20261217")],
+            )
+            self.assertEqual(metrics["mode"], "window-delta")
+            self.assertEqual(metrics["processedDates"], 1)
+            self.assertEqual(metrics["activeServiceRowsDeleted"], 1)
+            self.assertEqual(metrics["activeServiceRowsInserted"], 1)
+
+            connection.execute("DELETE FROM active_service_audit")
+            unchanged_metrics = {}
+            stage.update_window(
+                connection,
+                provider,
+                requested,
+                previous_window=requested,
+                update_metrics=unchanged_metrics,
+            )
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM active_service_audit"
+            ).fetchone(), (0,))
+            self.assertEqual(unchanged_metrics["processedDates"], 0)
+            self.assertEqual(unchanged_metrics["activeServiceRowsDeleted"], 0)
+            self.assertEqual(unchanged_metrics["activeServiceRowsInserted"], 0)
+
+    def test_calendar_only_reuses_same_calendar_rows_when_window_moves(self):
+        provider = "cta-chicago"
+        previous = window("2026-12-01", "2026-12-16")
+        requested = window("2026-12-02", "2026-12-17")
+        archive = self.root / self.sources[provider]["path"]
+        adapter = self.registry[provider] | {
+            "archives": [str(archive)],
+            "pinnedInputs": {str(archive): stage.identity(archive)},
+        }
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            stage.update_window(connection, provider, previous)
+            connection.executescript("""
+                CREATE TEMP TABLE calendar_update_audit(table_name TEXT, action TEXT);
+                CREATE TEMP TRIGGER audit_calendar_update AFTER UPDATE ON calendar
+                BEGIN INSERT INTO calendar_update_audit VALUES ('calendar', 'UPDATE'); END;
+                CREATE TEMP TRIGGER audit_calendar_dates_update AFTER UPDATE ON calendar_dates
+                BEGIN INSERT INTO calendar_update_audit VALUES ('calendar_dates', 'UPDATE'); END;
+                CREATE TEMP TRIGGER audit_active_service_insert AFTER INSERT ON active_services
+                BEGIN INSERT INTO calendar_update_audit VALUES ('active_services', 'INSERT'); END;
+                CREATE TEMP TRIGGER audit_active_service_delete AFTER DELETE ON active_services
+                BEGIN INSERT INTO calendar_update_audit VALUES ('active_services', 'DELETE'); END;
+            """)
+            changed_services = stage.import_provider_calendar(connection, provider, adapter)
+            self.assertEqual(changed_services, set())
+            metrics = {}
+            stage.update_window(
+                connection,
+                provider,
+                requested,
+                previous_window=previous,
+                reprocess_existing_dates=bool(changed_services),
+                update_metrics=metrics,
+            )
+            self.assertEqual(metrics["mode"], "window-delta")
+            self.assertEqual(metrics["processedDates"], 1)
+            self.assertEqual(metrics["activeServiceRowsDeleted"], 1)
+            self.assertEqual(metrics["activeServiceRowsInserted"], 1)
+            self.assertEqual(connection.execute(
+                "SELECT table_name, action FROM calendar_update_audit ORDER BY table_name, action"
+            ).fetchall(), [
+                ("active_services", "DELETE"),
+                ("active_services", "INSERT"),
+            ])
+
     def set_calendar_evidence(self, provider, required):
         archive = self.root / self.sources[provider]["path"]
         first = date.fromisoformat(required["validFrom"])
@@ -937,7 +1227,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
             {key: report["metrics"]["rows"][key] for key in (
                 "deleted_stop_times", "inserted_stop_times",
             )},
-            {"deleted_stop_times": 8, "inserted_stop_times": 5006},
+            {"deleted_stop_times": 0, "inserted_stop_times": 5006},
         )
         detached = self.output / stage.DATABASE
         self.assertEqual(detached.stat().st_nlink, 1)
@@ -1187,7 +1477,15 @@ class UnifiedSQLiteTests(unittest.TestCase):
                                      sorted(canonical.execute(f"SELECT * FROM {table}")))
             self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
-        self.assertEqual(metrics["rows"]["deleted_stop_times"], 8)
+        self.assertGreater(metrics["rows"]["deleted_stop_times"], 0)
+        self.assertEqual(metrics["rows"]["stop_times_delta"], {})
+        self.assertEqual(
+            metrics["deltaFallbackReasons"],
+            {
+                "cta-chicago": "atomic-merge-group-requires-cross-provider-row-comparison",
+                "stm-montreal": "atomic-merge-group-requires-cross-provider-row-comparison",
+            },
+        )
 
         # A failed second participant must roll back the entire staged group.
         baseline_sha = content(self.db)
@@ -1260,16 +1558,64 @@ class UnifiedSQLiteTests(unittest.TestCase):
 
         self.set_feed("ttc-surface", 3, "ttc-surface-group-update")
         self.write_inputs()
-        report = self.build()
-        self.assertEqual(report["plan"]["operation"], stage.Operation.SCOPED_UPDATE)
+        inspected = stage.inspect_plan(self.data, self.input)
         for provider in providers:
             self.assertEqual(
-                report["sqliteWork"][provider], stage.Operation.SCOPED_UPDATE,
+                inspected["work"][provider], stage.Operation.SCOPED_UPDATE,
             )
+
+        candidate = self.data / "releases" / "private-ttc-group"
+        candidate.mkdir()
+        shutil.copyfile(self.db, candidate / stage.DATABASE)
+        with sqlite3.connect(candidate / stage.DATABASE) as connection:
+            connection.execute(
+                "INSERT INTO metadata(key, value) VALUES('releaseID', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (candidate.name,),
+            )
+            connection.commit()
+        job = {
+            key: inspected[key]
+            for key in (
+                "work", "adapters", "windows", "calendarEvidence", "calendarAdapters",
+            )
+        }
+        job.update(
+            releaseID=candidate.name,
+            databaseVersion="ttc-group-delta-fixture",
+            estimatedJournalBytes=16 * 1024 * 1024,
+        )
+        report = stage.execute_native_candidate(
+            self.data, candidate, job, "ttc-group-delta-fixture",
+        )
+        self.assertEqual(report["status"], "CANDIDATE_UPDATED")
+        self.assertIn(
+            "ttc-subway|ttc-surface",
+            report["metrics"]["rows"]["stop_times_delta"],
+            str(report["metrics"]["deltaFallbackReasons"]),
+        )
+        self.assertEqual(report["metrics"]["preparedDeltaProviders"], sorted(providers))
+        staged_group = report["metrics"]["preparedProviderTableDeltaCounts"][
+            "ttc-subway|ttc-surface"
+        ]
+        self.assertIn("trips", staged_group)
+        self.assertIn("raw_stops", staged_group)
+        group_delta = report["metrics"]["rows"]["stop_times_delta"]["ttc-subway|ttc-surface"]
+        self.assertGreater(group_delta["rowsComparedBeforeWrite"], 0)
+        self.assertEqual(group_delta["rowsChanged"], 2)
+        self.assertEqual(report["metrics"]["deltaFallbackReasons"], {})
+        self.assertEqual(
+            sorted(report["metrics"]["mergeGroupTableChanges"]["ttc-subway|ttc-surface"]["members"]),
+            ["ttc-subway", "ttc-surface"],
+        )
+        self.assertEqual(
+            set(report["metrics"]["mergeGroupTableChanges"]["ttc-subway|ttc-surface"]["ownership"]),
+            {"provider_entities", "provider_city_stops", "provider_city_modes"},
+        )
 
         full = self.root / "shared-group-execute-full.sqlite"
         self.make_full(full, self.sources)
-        with closing(stage.open_readonly(self.output / stage.DATABASE)) as scoped, \
+        with closing(stage.open_readonly(candidate / stage.DATABASE)) as scoped, \
                 closing(stage.open_readonly(full)) as canonical:
             for table in ("raw_stops", "routes", "trips", "stop_times", "calendar", "calendar_dates",
                           "active_services", "city_stops", "provider_entities", "city_departure_modes", "agencies"):
@@ -1479,7 +1825,8 @@ class UnifiedSQLiteTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db, db:
             before = {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
                       for table in structure_tables}
-            stage.import_provider_calendar(db, provider, adapter)
+            changed_services = stage.import_provider_calendar(db, provider, adapter)
+            self.assertEqual(changed_services, {"cta-chicago:svc"})
             stage.update_window(db, provider, window("2026-12-07", "2026-12-09"))
             after = {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
                      for table in structure_tables}
@@ -1712,8 +2059,8 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.build()
         self.assert_discarded()
 
-    def test_sql_errors_during_delete_and_insert_discard_candidate(self):
-        for operation in ("DELETE", "INSERT"):
+    def test_sql_errors_during_stop_time_insert_discard_candidate_and_skip_full_delete(self):
+        for operation in ("INSERT", "DELETE"):
             with self.subTest(operation=operation):
                 with closing(sqlite3.connect(self.db)) as db, db:
                     db.execute("DROP TRIGGER IF EXISTS injected_abort")
@@ -1722,9 +2069,17 @@ class UnifiedSQLiteTests(unittest.TestCase):
                 self.baseline_sha = content(self.db)
                 self.set_feed("cta-chicago", 3, "fault-" + operation)
                 self.write_inputs()
-                with self.assertRaisesRegex(stage.BuildBlocked, "worker failed"):
-                    self.build()
-                self.assert_discarded()
+                if operation == "INSERT":
+                    with self.assertRaisesRegex(stage.BuildBlocked, "worker failed"):
+                        self.build()
+                    self.assert_discarded()
+                else:
+                    report = self.build()
+                    self.assertEqual(report["status"], "DETACHED_READY")
+                    self.assertEqual(
+                        report["metrics"]["rows"]["stop_times_delta"]["cta-chicago"]["rowsInserted"],
+                        2,
+                    )
 
     def test_phase2_receipt_opens_normalized_input_without_copying_it(self):
         self.set_feed("cta-chicago", 8, "normalized")

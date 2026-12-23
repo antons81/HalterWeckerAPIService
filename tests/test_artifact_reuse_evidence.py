@@ -382,6 +382,81 @@ class ArtifactReuseEvidenceTests(unittest.TestCase):
         (root / "transit/vbb/berlin/20261203-08.json").unlink()
         self.assertIsNone(reuse.vbb_window(root, self.release, required))
 
+    def test_vbb_overlapping_service_day_outputs_remain_byte_stable(self):
+        from datetime import date
+
+        from scripts.build_stop_packages import build_vbb_city_network_index
+
+        root = self.release / "stop-data"
+        stop_ids = [f"stop-{index:02d}" for index in range(15)]
+        stops = {
+            stop_id: {"stop_lat": "52.5", "stop_lon": "13.4"}
+            for stop_id in stop_ids
+        }
+        stop_times = [{
+            "trip_id": "trip-1",
+            "stop_id": stop_id,
+            "stop_sequence": str(index),
+            "arrival_time": "08:00:00",
+            "departure_time": "08:00:00",
+        } for index, stop_id in enumerate(stop_ids, start=1)]
+        routes = {"route-1": {"route_type": "3", "route_short_name": "1"}}
+        trips = [{"trip_id": "trip-1", "route_id": "route-1", "service_id": "service-1"}]
+        calendars = [{
+            "service_id": "service-1",
+            "start_date": "20261201",
+            "end_date": "20261210",
+            "monday": "1",
+            "tuesday": "1",
+            "wednesday": "1",
+            "thursday": "1",
+            "friday": "1",
+            "saturday": "1",
+            "sunday": "1",
+        }]
+        region = {
+            "minimumLatitude": 50,
+            "maximumLatitude": 55,
+            "minimumLongitude": 10,
+            "maximumLongitude": 15,
+        }
+
+        def fixed_date(day):
+            class FixedDate(date):
+                @classmethod
+                def today(cls):
+                    return cls.fromisoformat(day)
+
+            return FixedDate
+
+        def build(day):
+            with patch("scripts.build_stop_packages.date", fixed_date(day)):
+                build_vbb_city_network_index(
+                    stops=stops,
+                    stop_times=stop_times,
+                    routes=routes,
+                    trips=trips,
+                    calendar_date_rows=[],
+                    calendar_rows=calendars,
+                    output=root,
+                    city_id="berlin",
+                    region=region,
+                )
+
+        build("2026-12-03")
+        overlapping_path = root / "transit/vbb/berlin/20261204-08.json"
+        original_bytes = overlapping_path.read_bytes()
+        payload = json.loads(original_bytes)
+        self.assertEqual(payload["version"], "2026-12-04")
+        self.assertEqual(
+            [stop["id"] for stop in payload["stops"]],
+            sorted(stop_ids),
+        )
+
+        build("2026-12-04")
+        self.assertEqual(overlapping_path.read_bytes(), original_bytes)
+        self.assertTrue((root / "transit/vbb/berlin/20261206-08.json").is_file())
+
     def test_rnv_static_proof_requires_linked_trips_and_published_cities(self):
         root = self.release / "stop-data"
         path = root / "transit/rnv/network.json"

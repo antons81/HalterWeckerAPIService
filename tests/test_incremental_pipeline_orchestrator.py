@@ -38,6 +38,49 @@ class IncrementalPipelineOrchestratorTests(unittest.TestCase):
 
         self.assertEqual(args.window_days, orchestrator.DEFAULT_WINDOW_DAYS)
 
+    def test_external_stop_package_fingerprint_ignores_schedule_only_changes(self):
+        import zipfile
+
+        stops = "stop_id,stop_name,stop_lat,stop_lon\nA,Alpha,48.1,16.1\nB,Beta,48.2,16.2\n"
+        stop_times = (
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "T1,08:00:00,08:00:00,A,1\nT1,08:10:00,08:10:00,B,2\n"
+        )
+
+        def write_feed(path, *, feed_stops=stops, routes=None, trips=None, feed_times=stop_times):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("stops.txt", feed_stops)
+                archive.writestr("stop_times.txt", feed_times)
+                if routes is not None:
+                    archive.writestr("routes.txt", routes)
+                if trips is not None:
+                    archive.writestr("trips.txt", trips)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline_path = root / "baseline.zip"
+            schedule_path = root / "schedule.zip"
+            stop_changed_path = root / "stop-change.zip"
+            served_changed_path = root / "served-change.zip"
+            write_feed(baseline_path)
+            write_feed(
+                schedule_path,
+                routes="route_id,route_type\nR2,3\n",
+                trips="route_id,service_id,trip_id,trip_headsign\nR2,S2,T2,Later\n",
+                feed_times=stop_times.replace("08:00:00", "09:00:00"),
+            )
+            write_feed(stop_changed_path, feed_stops=stops.replace("Alpha", "Alpha Central"))
+            write_feed(served_changed_path, feed_times=stop_times.replace(",B,2", ",C,2"))
+
+            def fingerprint(path):
+                with zipfile.ZipFile(path) as archive:
+                    return orchestrator.external_stop_package_dependency_fingerprint(archive)
+
+            original = fingerprint(baseline_path)
+            self.assertEqual(fingerprint(schedule_path), original)
+            self.assertNotEqual(fingerprint(stop_changed_path), original)
+            self.assertNotEqual(fingerprint(served_changed_path), original)
+
     def test_failure_diagnostic_includes_detail_without_urls_or_credentials(self):
         detail = orchestrator.safe_exception_detail(ValueError(
             "invalid response https://example.test/feed?token=hidden X-API-Key: secret-value"

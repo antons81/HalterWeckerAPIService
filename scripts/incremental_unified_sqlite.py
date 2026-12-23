@@ -10,12 +10,14 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import heapq
 import json
 import os
 import resource
 import signal
 import sqlite3
 import sys
+import tempfile
 import time
 import uuid
 import zipfile
@@ -24,7 +26,13 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from scripts.austrian_sources import load_austrian_sources
-from scripts.build_german_departure_index import gtfs_rows, populate_active_services, populate_gtfs, update_terminal_stops
+from scripts.build_german_departure_index import (
+    connect as connect_provider_staging,
+    gtfs_rows,
+    populate_active_services,
+    populate_gtfs,
+    update_terminal_stops,
+)
 from scripts.disk_budget import (
     GIB, MINIMUM_FREE_GIB, current_operation, free_bytes, manifest_input_paths,
     operation_context, run_guarded, supervised_worker,
@@ -360,8 +368,8 @@ def import_provider_calendar(
     connection: sqlite3.Connection,
     provider: str,
     adapter: dict,
-) -> None:
-    """Replace calendar rows owned by one provider inside the candidate transaction."""
+) -> set[str]:
+    """Apply provider calendar changes and return service IDs whose dates changed."""
     if adapter.get("kind") not in {"external", "germany", "austria"}:
         raise BuildBlocked(f"{provider}: calendar-only importer is unsupported")
     if adapter.get("kind") == "external" and adapter.get("sqlEnabled") is not True:
@@ -374,7 +382,7 @@ def import_provider_calendar(
         raise BuildBlocked(f"{provider}: Austrian annual sources require window-aware calendar preparation")
 
     names = ("phase3_calendar_new", "phase3_calendar_dates_new", "phase3_calendar_services_new",
-             "phase3_calendar_services_old")
+             "phase3_calendar_services_old", "phase3_calendar_services_changed")
     connection.execute("""CREATE TEMP TABLE phase3_calendar_new (
         service_id TEXT PRIMARY KEY, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
         monday INTEGER NOT NULL, tuesday INTEGER NOT NULL, wednesday INTEGER NOT NULL,
@@ -386,6 +394,8 @@ def import_provider_calendar(
     connection.execute("""CREATE TEMP TABLE phase3_calendar_services_new (
         service_id TEXT PRIMARY KEY) WITHOUT ROWID""")
     connection.execute("""CREATE TEMP TABLE phase3_calendar_services_old (
+        service_id TEXT PRIMARY KEY) WITHOUT ROWID""")
+    connection.execute("""CREATE TEMP TABLE phase3_calendar_services_changed (
         service_id TEXT PRIMARY KEY) WITHOUT ROWID""")
 
     try:
@@ -482,6 +492,24 @@ def import_provider_calendar(
         if shared_old_service or incoming_service_collision:
             raise BuildBlocked(f"{provider}: shared service IDs require a full rebuild")
 
+        unowned_calendar_collision = connection.execute("""SELECT 1
+            FROM phase3_calendar_new incoming JOIN calendar existing
+              ON existing.service_id=incoming.service_id
+            WHERE NOT EXISTS (SELECT 1 FROM provider_entities owner
+                WHERE owner.provider_id=? AND owner.entity_type='calendar'
+                  AND owner.key_1=incoming.service_id) LIMIT 1""", (provider,)).fetchone()
+        unowned_calendar_date_collision = connection.execute("""SELECT 1
+            FROM phase3_calendar_dates_new incoming JOIN calendar_dates existing
+              ON existing.service_id=incoming.service_id
+             AND existing.service_date=incoming.service_date
+            WHERE NOT EXISTS (SELECT 1 FROM provider_entities owner
+                WHERE owner.provider_id=? AND owner.entity_type='calendar_dates'
+                  AND owner.key_1=incoming.service_id AND owner.key_2=incoming.service_date) LIMIT 1""",
+            (provider,),
+        ).fetchone()
+        if unowned_calendar_collision or unowned_calendar_date_collision:
+            raise BuildBlocked(f"{provider}: calendar rows have unverified ownership")
+
         uncovered_trip_service = connection.execute("""SELECT 1 FROM trips trip
             JOIN provider_entities owner ON owner.provider_id=? AND owner.entity_type='trips'
              AND owner.key_1=trip.trip_id
@@ -492,33 +520,141 @@ def import_provider_calendar(
         if uncovered_trip_service:
             raise BuildBlocked(f"{provider}: candidate calendar does not cover every owned trip service")
 
-        connection.execute("""DELETE FROM active_services WHERE service_id IN
-            (SELECT service_id FROM phase3_calendar_services_old)""")
-        connection.execute("""DELETE FROM calendar WHERE service_id IN
-            (SELECT service_id FROM phase3_calendar_services_old)""")
-        connection.execute("""DELETE FROM calendar_dates WHERE EXISTS (
-            SELECT 1 FROM provider_entities owner JOIN phase3_calendar_services_old old
-              ON old.service_id=owner.key_1
+        connection.execute("""INSERT OR IGNORE INTO phase3_calendar_services_changed
+            SELECT owner.key_1 FROM provider_entities owner JOIN calendar current
+              ON current.service_id=owner.key_1
+            WHERE owner.provider_id=? AND owner.entity_type='calendar'
+              AND NOT EXISTS (
+                  SELECT 1 FROM phase3_calendar_new incoming
+                  WHERE incoming.service_id=current.service_id
+                    AND incoming.start_date IS current.start_date
+                    AND incoming.end_date IS current.end_date
+                    AND incoming.monday=current.monday AND incoming.tuesday=current.tuesday
+                    AND incoming.wednesday=current.wednesday AND incoming.thursday=current.thursday
+                    AND incoming.friday=current.friday AND incoming.saturday=current.saturday
+                    AND incoming.sunday=current.sunday
+              )
+            UNION
+            SELECT incoming.service_id FROM phase3_calendar_new incoming
+            WHERE NOT EXISTS (
+                SELECT 1 FROM provider_entities owner JOIN calendar current
+                  ON current.service_id=owner.key_1
+                WHERE owner.provider_id=? AND owner.entity_type='calendar'
+                  AND current.service_id=incoming.service_id
+                  AND current.start_date IS incoming.start_date
+                  AND current.end_date IS incoming.end_date
+                  AND current.monday=incoming.monday AND current.tuesday=incoming.tuesday
+                  AND current.wednesday=incoming.wednesday AND current.thursday=incoming.thursday
+                  AND current.friday=incoming.friday AND current.saturday=incoming.saturday
+                  AND current.sunday=incoming.sunday
+            )
+            UNION
+            SELECT owner.key_1 FROM provider_entities owner
             WHERE owner.provider_id=? AND owner.entity_type='calendar_dates'
-              AND owner.key_1=calendar_dates.service_id AND owner.key_2=calendar_dates.service_date)""",
-            (provider,),
-        )
-        connection.execute("""DELETE FROM provider_entities WHERE provider_id=?
-            AND entity_type IN ('calendar','calendar_dates')""", (provider,))
+              AND NOT EXISTS (
+                  SELECT 1 FROM phase3_calendar_dates_new incoming
+                  WHERE incoming.service_id=owner.key_1 AND incoming.service_date=owner.key_2
+                    AND CAST(incoming.exception_type AS TEXT)=owner.key_3
+              )
+            UNION
+            SELECT incoming.service_id FROM phase3_calendar_dates_new incoming
+            WHERE NOT EXISTS (
+                SELECT 1 FROM provider_entities owner
+                WHERE owner.provider_id=? AND owner.entity_type='calendar_dates'
+                  AND owner.key_1=incoming.service_id AND owner.key_2=incoming.service_date
+                  AND owner.key_3=CAST(incoming.exception_type AS TEXT)
+            )""", (provider, provider, provider, provider))
+
+        connection.execute("""DELETE FROM active_services
+            WHERE service_id IN (SELECT service_id FROM phase3_calendar_services_changed)""")
+        connection.execute("""DELETE FROM calendar
+            WHERE service_id IN (SELECT key_1 FROM provider_entities
+                WHERE provider_id=? AND entity_type='calendar')
+              AND NOT EXISTS (SELECT 1 FROM phase3_calendar_new incoming
+                WHERE incoming.service_id=calendar.service_id)""", (provider,))
+        connection.execute("""UPDATE calendar AS current
+            SET start_date=(SELECT incoming.start_date FROM phase3_calendar_new incoming
+                            WHERE incoming.service_id=current.service_id),
+                end_date=(SELECT incoming.end_date FROM phase3_calendar_new incoming
+                          WHERE incoming.service_id=current.service_id),
+                monday=(SELECT incoming.monday FROM phase3_calendar_new incoming
+                        WHERE incoming.service_id=current.service_id),
+                tuesday=(SELECT incoming.tuesday FROM phase3_calendar_new incoming
+                         WHERE incoming.service_id=current.service_id),
+                wednesday=(SELECT incoming.wednesday FROM phase3_calendar_new incoming
+                           WHERE incoming.service_id=current.service_id),
+                thursday=(SELECT incoming.thursday FROM phase3_calendar_new incoming
+                          WHERE incoming.service_id=current.service_id),
+                friday=(SELECT incoming.friday FROM phase3_calendar_new incoming
+                        WHERE incoming.service_id=current.service_id),
+                saturday=(SELECT incoming.saturday FROM phase3_calendar_new incoming
+                          WHERE incoming.service_id=current.service_id),
+                sunday=(SELECT incoming.sunday FROM phase3_calendar_new incoming
+                        WHERE incoming.service_id=current.service_id)
+            WHERE EXISTS (SELECT 1 FROM phase3_calendar_new incoming
+                WHERE incoming.service_id=current.service_id
+                  AND (incoming.start_date IS NOT current.start_date
+                    OR incoming.end_date IS NOT current.end_date
+                    OR incoming.monday<>current.monday OR incoming.tuesday<>current.tuesday
+                    OR incoming.wednesday<>current.wednesday OR incoming.thursday<>current.thursday
+                    OR incoming.friday<>current.friday OR incoming.saturday<>current.saturday
+                    OR incoming.sunday<>current.sunday))""")
         connection.execute("""INSERT INTO calendar
-            SELECT service_id,start_date,end_date,monday,tuesday,wednesday,thursday,friday,saturday,sunday
-            FROM phase3_calendar_new""")
+            SELECT incoming.service_id,incoming.start_date,incoming.end_date,incoming.monday,
+                   incoming.tuesday,incoming.wednesday,incoming.thursday,incoming.friday,
+                   incoming.saturday,incoming.sunday
+            FROM phase3_calendar_new incoming
+            WHERE NOT EXISTS (SELECT 1 FROM calendar current
+                              WHERE current.service_id=incoming.service_id)""")
+        connection.execute("""DELETE FROM calendar_dates
+            WHERE EXISTS (SELECT 1 FROM provider_entities owner
+                WHERE owner.provider_id=? AND owner.entity_type='calendar_dates'
+                  AND owner.key_1=calendar_dates.service_id AND owner.key_2=calendar_dates.service_date)
+              AND NOT EXISTS (SELECT 1 FROM phase3_calendar_dates_new incoming
+                WHERE incoming.service_id=calendar_dates.service_id
+                  AND incoming.service_date=calendar_dates.service_date)""", (provider,))
+        connection.execute("""UPDATE calendar_dates AS current
+            SET exception_type=(SELECT incoming.exception_type
+                FROM phase3_calendar_dates_new incoming
+                WHERE incoming.service_id=current.service_id
+                  AND incoming.service_date=current.service_date)
+            WHERE EXISTS (SELECT 1 FROM phase3_calendar_dates_new incoming
+                WHERE incoming.service_id=current.service_id
+                  AND incoming.service_date=current.service_date
+                  AND incoming.exception_type<>current.exception_type)""")
         connection.execute("""INSERT INTO calendar_dates
-            SELECT service_id,service_date,exception_type FROM phase3_calendar_dates_new""")
-        connection.execute("""INSERT INTO provider_entities(entity_type,provider_id,key_1,key_2,key_3)
+            SELECT incoming.service_id,incoming.service_date,incoming.exception_type
+            FROM phase3_calendar_dates_new incoming
+            WHERE NOT EXISTS (SELECT 1 FROM calendar_dates current
+                WHERE current.service_id=incoming.service_id
+                  AND current.service_date=incoming.service_date)""")
+        connection.execute("""DELETE FROM provider_entities
+            WHERE provider_id=? AND entity_type='calendar'
+              AND NOT EXISTS (SELECT 1 FROM phase3_calendar_new incoming
+                              WHERE incoming.service_id=provider_entities.key_1)""", (provider,))
+        connection.execute("""INSERT OR IGNORE INTO provider_entities(
+                entity_type,provider_id,key_1,key_2,key_3)
             SELECT 'calendar',?,service_id,'','' FROM phase3_calendar_new""", (provider,))
-        connection.execute("""INSERT INTO provider_entities(entity_type,provider_id,key_1,key_2,key_3)
+        connection.execute("""DELETE FROM provider_entities
+            WHERE provider_id=? AND entity_type='calendar_dates'
+              AND NOT EXISTS (SELECT 1 FROM phase3_calendar_dates_new incoming
+                  WHERE incoming.service_id=provider_entities.key_1
+                    AND incoming.service_date=provider_entities.key_2
+                    AND CAST(incoming.exception_type AS TEXT)=provider_entities.key_3)""", (provider,))
+        connection.execute("""INSERT OR IGNORE INTO provider_entities(
+                entity_type,provider_id,key_1,key_2,key_3)
             SELECT 'calendar_dates',?,service_id,service_date,CAST(exception_type AS TEXT)
             FROM phase3_calendar_dates_new""", (provider,))
 
         for path, expected in adapter["pinnedInputs"].items():
             if tuple(expected) != identity(Path(path)):
                 raise BuildBlocked(f"{provider}: pinned calendar input changed")
+        return {
+            str(service_id)
+            for (service_id,) in connection.execute(
+                "SELECT service_id FROM phase3_calendar_services_changed"
+            )
+        }
     finally:
         for name in names:
             connection.execute(f'DROP TABLE IF EXISTS temp."{name}"')
@@ -584,6 +720,9 @@ def update_window(
     calendar_evidence: dict | None = None,
     *,
     commit: bool = True,
+    previous_window: dict | None = None,
+    reprocess_existing_dates: bool = False,
+    update_metrics: dict | None = None,
 ) -> None:
     from scripts.incremental_build_planner import Window
 
@@ -638,11 +777,6 @@ def update_window(
              AND other.entity_type IN ('calendar','calendar_dates') LIMIT 1""", (provider,),
     ).fetchone():
         raise BuildBlocked(f"{provider}: shared service IDs require a full rebuild")
-    connection.execute(
-        """DELETE FROM active_services WHERE service_id IN (
-           SELECT key_1 FROM provider_entities WHERE provider_id=? AND entity_type IN ('calendar','calendar_dates'))""",
-        (provider,),
-    )
     requested = [dates.start + timedelta(days=offset) for offset in range((dates.end - dates.start).days + 1)]
     max_departure = connection.execute(
         """SELECT max(s.departure_seconds) FROM stop_times s WHERE s.trip_id IN (
@@ -650,8 +784,57 @@ def update_window(
         (provider,),
     ).fetchone()[0] or 0
     # Include overnight service and allow for the local DST transition.
-    lookback = [dates.start - timedelta(days=offset) for offset in range(max_departure // 86400 + 1, 0, -1)]
-    populate_active_services(connection, [*lookback, *requested], [provider], commit=False)
+    lookback_days = max_departure // 86400 + 1
+    target_start = dates.start - timedelta(days=lookback_days)
+    target_end = dates.end
+    target_dates = [
+        target_start + timedelta(days=offset)
+        for offset in range((target_end - target_start).days + 1)
+    ]
+    deleted_rows = 0
+    processed_dates = target_dates
+    update_mode = "window-rebuild"
+    if previous_window is not None:
+        previous = Window.parse(previous_window)
+        previous_start = previous.start - timedelta(days=lookback_days)
+        previous_end = previous.end
+        previous_dates = {
+            previous_start + timedelta(days=offset)
+            for offset in range((previous_end - previous_start).days + 1)
+        }
+        processed_dates = (
+            target_dates
+            if reprocess_existing_dates
+            else [day for day in target_dates if day not in previous_dates]
+        )
+        cursor = connection.execute(
+            """DELETE FROM active_services
+               WHERE service_id IN (
+                   SELECT key_1 FROM provider_entities
+                   WHERE provider_id=? AND entity_type IN ('calendar','calendar_dates')
+               ) AND (service_date<? OR service_date>?)""",
+            (provider, target_start.strftime("%Y%m%d"), target_end.strftime("%Y%m%d")),
+        )
+        deleted_rows = max(0, cursor.rowcount)
+        update_mode = "calendar-delta" if reprocess_existing_dates else "window-delta"
+    else:
+        connection.execute(
+            """DELETE FROM active_services WHERE service_id IN (
+               SELECT key_1 FROM provider_entities
+               WHERE provider_id=? AND entity_type IN ('calendar','calendar_dates'))""",
+            (provider,),
+        )
+    inserted_rows = populate_active_services(
+        connection, processed_dates, [provider], commit=False
+    )
+    if update_metrics is not None:
+        update_metrics.update({
+            "mode": update_mode,
+            "processedDates": len(processed_dates),
+            "targetDates": len(target_dates),
+            "activeServiceRowsDeleted": deleted_rows,
+            "activeServiceRowsInserted": inserted_rows,
+        })
     missing = uncovered_calendar_dates(connection, provider, requested)
     missing = [day for day in missing if day.isoformat() not in allowed_no_service]
     if missing:
@@ -681,9 +864,19 @@ class CanonicalTripsInput:
             yield from self.normalized.iter_table(filename)
 
 
-def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict, workspace: Path) -> None:
+def import_provider(
+    connection: sqlite3.Connection,
+    provider: str,
+    adapter: dict,
+    workspace: Path,
+    *,
+    delta_stop_times: bool = False,
+    stop_times_delta_metrics: dict[str, int] | None = None,
+) -> None:
     parameters = {"provider_id": provider, "identifier_prefix": adapter["identifierPrefix"],
-                  "stop_id_prefix": adapter["stopPrefix"]}
+                  "stop_id_prefix": adapter["stopPrefix"],
+                  "delta_stop_times": delta_stop_times,
+                  "stop_times_delta_metrics": stop_times_delta_metrics}
     if adapter["normalized"]:
         path = Path(adapter["normalized"])
         assert_sealed(path)
@@ -728,6 +921,1518 @@ def import_provider(connection: sqlite3.Connection, provider: str, adapter: dict
             register_city_mode(connection, provider, city, adapter["mode"], adapter["timezone"],
                                adapter["stopPrefix"] if adapter["kind"] == "external" else "",
                                adapter.get("publicIdentifierPrefix", ""))
+
+
+def prepare_provider_datasets(job: dict, workspace: Path) -> dict[str, Path]:
+    """Materialize changed providers before the active SQLite writer is acquired."""
+    workspace = workspace.resolve(strict=True)
+    if not workspace.is_dir() or workspace.is_symlink():
+        raise BuildBlocked("provider preparation workspace is not a real directory")
+    prepared_paths: dict[str, Path] = {}
+    try:
+        for provider, adapter in job["adapters"].items():
+            prepared_path = workspace / f"native-provider-inputs-{uuid.uuid4().hex}.sqlite"
+            prepared_paths[provider] = prepared_path
+            connection = connect_provider_staging(prepared_path)
+            started = time.monotonic()
+            try:
+                import_provider(connection, provider, adapter, workspace)
+                connection.commit()
+                if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise BuildBlocked(f"{provider}: prepared provider integrity_check failed")
+                if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise BuildBlocked(f"{provider}: prepared provider foreign_key_check failed")
+                connection.commit()
+            finally:
+                connection.close()
+            assert_sealed(prepared_path)
+            emit_event(
+                "PROGRESS",
+                operation="provider-input-preparation",
+                stage="incremental-preflight",
+                provider_id=provider,
+                elapsed_seconds=time.monotonic() - started,
+                details={"state": "completed", "allocatedBytes": prepared_path.stat().st_blocks * 512},
+            )
+    except BaseException:
+        for prepared_path in prepared_paths.values():
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                prepared_path.with_name(prepared_path.name + suffix).unlink(missing_ok=True)
+        raise
+    return prepared_paths
+
+
+_PREPARED_PROVIDER_TABLES = (
+    ("raw_stops", "raw_stops", ("stop_id",)),
+    ("routes", "routes", ("route_id",)),
+    ("trips", "trips", ("trip_id",)),
+    ("calendar", "calendar", ("service_id",)),
+    ("calendar_dates", "calendar_dates", ("service_id", "service_date")),
+    (
+        "transfers",
+        "transfers",
+        ("from_stop_id", "to_stop_id", "from_trip_id", "to_trip_id", "from_route_id", "to_route_id"),
+    ),
+    ("pathways", "pathways", ("pathway_id",)),
+)
+
+
+def _prepared_provider_query(table: str, columns: list[str] | None = None) -> str:
+    owner_join = {
+        "raw_stops": "p.entity_type='raw_stops' AND p.key_1=t.stop_id",
+        "routes": "p.entity_type='routes' AND p.key_1=t.route_id",
+        "trips": "p.entity_type='trips' AND p.key_1=t.trip_id",
+        "calendar": "p.entity_type='calendar' AND p.key_1=t.service_id",
+        "calendar_dates": (
+            "p.entity_type='calendar_dates' AND p.key_1=t.service_id "
+            "AND p.key_2=t.service_date"
+        ),
+        "transfers": (
+            "p.entity_type='transfers' AND p.key_1=(t.from_stop_id || char(31) || "
+            "t.to_stop_id || char(31) || t.from_trip_id || char(31) || t.to_trip_id || "
+            "char(31) || t.from_route_id || char(31) || t.to_route_id)"
+        ),
+        "pathways": (
+            "p.entity_type='pathways' AND p.key_1=t.pathway_id "
+            "AND p.key_2=t.from_stop_id AND p.key_3=t.to_stop_id"
+        ),
+    }
+    if table not in owner_join:
+        raise BuildBlocked(f"unsupported prepared provider table: {table}")
+    selection = "*" if columns is None else ",".join(f't."{column}"' for column in columns)
+    return f"SELECT {selection} FROM {table} AS t JOIN provider_entities AS p " \
+           f"ON p.provider_id=? AND {owner_join[table]}"
+
+
+def _prepared_provider_owner_clause(table: str) -> tuple[str, str]:
+    entity_type = {
+        "raw_stops": "raw_stops",
+        "routes": "routes",
+        "trips": "trips",
+        "calendar": "calendar",
+        "calendar_dates": "calendar_dates",
+        "transfers": "transfers",
+        "pathways": "pathways",
+    }.get(table)
+    owner_match = {
+        "raw_stops": "p.key_1=t.stop_id",
+        "routes": "p.key_1=t.route_id",
+        "trips": "p.key_1=t.trip_id",
+        "calendar": "p.key_1=t.service_id",
+        "calendar_dates": "p.key_1=t.service_id AND p.key_2=t.service_date",
+        "transfers": (
+            "p.key_1=(t.from_stop_id || char(31) || t.to_stop_id || char(31) || "
+            "t.from_trip_id || char(31) || t.to_trip_id || char(31) || "
+            "t.from_route_id || char(31) || t.to_route_id)"
+        ),
+        "pathways": (
+            "p.key_1=t.pathway_id AND p.key_2=t.from_stop_id AND p.key_3=t.to_stop_id"
+        ),
+    }.get(table)
+    if entity_type is None or owner_match is None:
+        raise BuildBlocked(f"unsupported prepared provider table: {table}")
+    return entity_type, owner_match
+
+
+def _prepared_table_rows(
+    prepared: sqlite3.Connection,
+    provider: str,
+    table: str,
+    columns: list[str],
+    key_columns: tuple[str, ...],
+):
+    if table == "agencies":
+        query = """SELECT DISTINCT a.agency_id,a.agency_name
+                   FROM agencies a JOIN routes r ON r.agency_id=a.agency_id
+                   JOIN provider_entities p ON p.provider_id=?
+                     AND p.entity_type='routes' AND p.key_1=r.route_id
+                   ORDER BY a.agency_id"""
+    else:
+        query = _prepared_provider_query(table, columns)
+        query += " ORDER BY " + ",".join(f't."{column}"' for column in key_columns)
+    return prepared.execute(query, (provider,))
+
+
+def _prepared_group_rows(
+    prepared_paths: dict[str, Path],
+    provider_scope: tuple[str, ...],
+    table: str,
+    columns: list[str],
+    key_columns: tuple[str, ...],
+):
+    """Merge ordered provider rows and keep the last imported row for each key."""
+    key_positions = tuple(columns.index(column) for column in key_columns)
+    connections: list[sqlite3.Connection] = []
+    try:
+        streams = []
+        for rank, provider in enumerate(provider_scope):
+            prepared = open_readonly(prepared_paths[provider])
+            connections.append(prepared)
+            cursor = _prepared_table_rows(prepared, provider, table, columns, key_columns)
+
+            def tagged_rows(cursor=cursor, rank=rank):
+                for row in cursor:
+                    values = tuple(row)
+                    key = tuple(values[position] for position in key_positions)
+                    yield key, rank, values
+
+            streams.append(tagged_rows())
+        merged = heapq.merge(*streams, key=lambda row: (row[0], row[1]))
+        current_key = None
+        current_row = None
+        for key, _rank, row in merged:
+            if current_key is not None and key != current_key:
+                yield current_row
+            current_key = key
+            current_row = row
+        if current_row is not None:
+            yield current_row
+    finally:
+        for prepared in connections:
+            prepared.close()
+
+
+def _prepare_structural_table_delta(
+    destination_path: Path,
+    prepared_paths: dict[str, Path],
+    provider_scope: tuple[str, ...],
+    delta: sqlite3.Connection,
+    *,
+    observe_staging,
+) -> dict[str, dict[str, int]]:
+    """Stage only changed structural rows before the active write transaction."""
+    destination = open_readonly(destination_path)
+    results: dict[str, dict[str, int]] = {}
+    try:
+        tables = (("agencies", "agencies", ("agency_id",)),) + _PREPARED_PROVIDER_TABLES
+        for table, entity_type, key_columns in tables:
+            destination_info = destination.execute(f'PRAGMA table_info("{table}")').fetchall()
+            prepared_info = None
+            for provider in provider_scope:
+                with closing(open_readonly(prepared_paths[provider])) as prepared:
+                    prepared_info = prepared.execute(
+                        f'PRAGMA table_info("{table}")'
+                    ).fetchall()
+                if prepared_info:
+                    break
+            if not destination_info or not prepared_info:
+                raise BuildBlocked(f"{provider_scope[0]}: prepared table is missing: {table}")
+            destination_columns = [str(row[1]) for row in destination_info]
+            prepared_columns = [str(row[1]) for row in prepared_info]
+            derived_columns = {"canonical_stop_id", "terminal_stop_id"}
+            columns = [column for column in prepared_columns
+                       if column in destination_columns and column not in derived_columns]
+            if not set(key_columns) <= set(columns):
+                raise BuildBlocked(f"{provider_scope[0]}: prepared key is missing for {table}")
+
+            delta_table = f"structural_delta_{table}"
+            delta_schema = []
+            for info in destination_info:
+                column = str(info[1])
+                if column in columns:
+                    declared_type = str(info[2] or "")
+                    delta_schema.append(f'"{column}" {declared_type}'.rstrip())
+            delta.execute(
+                f'CREATE TABLE "{delta_table}" '
+                f'(operation TEXT NOT NULL,{",".join(delta_schema)})'
+            )
+
+            if table == "agencies":
+                old_query = "SELECT agency_id,agency_name FROM agencies ORDER BY agency_id"
+            else:
+                owner_type, owner_match = _prepared_provider_owner_clause(table)
+                placeholders = ",".join("?" for _ in provider_scope)
+                selected_columns = ",".join(f't."{column}"' for column in columns)
+                ordered_keys = ",".join(f't."{column}"' for column in key_columns)
+                old_query = (
+                    f"SELECT {selected_columns} "
+                    f'FROM "{table}" t WHERE EXISTS (SELECT 1 FROM provider_entities p '
+                    f'WHERE p.entity_type=? AND p.provider_id IN ({placeholders}) AND {owner_match}) '
+                    f"ORDER BY {ordered_keys}"
+                )
+
+            if table == "agencies":
+                old_rows = iter(destination.execute(old_query))
+            else:
+                old_rows = iter(destination.execute(old_query, (entity_type, *provider_scope)))
+            incoming_rows = iter(_prepared_group_rows(
+                prepared_paths, provider_scope, table, columns, key_columns,
+            ))
+            old = next(old_rows, None)
+            incoming = next(incoming_rows, None)
+            key_positions = tuple(columns.index(column) for column in key_columns)
+            update_columns = [column for column in columns if column not in key_columns]
+            rows_read = rows_compared = rows_inserted = rows_updated = rows_unchanged = 0
+            staged: list[tuple] = []
+
+            def stage_rows() -> None:
+                if not staged:
+                    return
+                placeholders = ",".join("?" for _ in range(len(columns) + 1))
+                delta.executemany(
+                    f'INSERT INTO "{delta_table}" VALUES ({placeholders})', staged,
+                )
+                staged.clear()
+                observe_staging()
+                delta.commit()
+                observe_staging()
+
+            while old is not None or incoming is not None:
+                old_key = tuple(old[position] for position in key_positions) if old is not None else None
+                new_key = tuple(incoming[position] for position in key_positions) if incoming is not None else None
+                if incoming is None or (old is not None and old_key < new_key):
+                    rows_read += 1
+                    old = next(old_rows, None)
+                elif old is None or new_key < old_key:
+                    rows_read += 1
+                    staged.append(("insert", *incoming))
+                    rows_inserted += 1
+                    incoming = next(incoming_rows, None)
+                else:
+                    rows_read += 2
+                    rows_compared += 1
+                    if tuple(old[position] for position in range(len(columns))) != incoming:
+                        staged.append(("update", *incoming))
+                        rows_updated += 1
+                    else:
+                        rows_unchanged += 1
+                    old = next(old_rows, None)
+                    incoming = next(incoming_rows, None)
+                if len(staged) >= 5_000:
+                    stage_rows()
+            stage_rows()
+            results[table] = {
+                "rowsRead": rows_read,
+                "rowsComparedBeforeWrite": rows_compared,
+                "rowsInserted": rows_inserted,
+                "rowsUpdated": rows_updated,
+                "rowsDeleted": 0,
+                "rowsUnchanged": rows_unchanged,
+                "rowsChanged": rows_inserted + rows_updated,
+            }
+            emit_event(
+                "PROGRESS",
+                operation="structural-delta-preparation",
+                stage="incremental-preflight",
+                provider_id="|".join(provider_scope),
+                details={
+                    "table": table,
+                    "rowsRead": rows_read,
+                    "rowsChanged": rows_inserted + rows_updated,
+                },
+            )
+        return results
+    finally:
+        destination.close()
+
+
+def _prepare_ownership_table_delta(
+    destination_path: Path,
+    prepared_paths: dict[str, Path],
+    provider_scope: tuple[str, ...],
+    delta: sqlite3.Connection,
+    *,
+    observe_staging,
+) -> dict[str, dict[str, int]]:
+    """Stage provider-ownership changes before the writer lock is acquired."""
+    ownership_tables = (
+        ("provider_entities", ("entity_type", "provider_id", "key_1", "key_2", "key_3")),
+        ("provider_city_stops", ("provider_id", "city_id", "stop_id")),
+        ("provider_city_modes", ("provider_id", "city_id")),
+    )
+    destination = open_readonly(destination_path)
+    results: dict[str, dict[str, int]] = {}
+    try:
+        delta.execute(
+            'CREATE TABLE "ownership_old_routes" '
+            '(route_id TEXT PRIMARY KEY) WITHOUT ROWID'
+        )
+        delta.execute(
+            'CREATE TABLE "ownership_old_route_agencies" '
+            '(agency_id TEXT PRIMARY KEY) WITHOUT ROWID'
+        )
+        for provider in provider_scope:
+            rows = destination.execute(
+                "SELECT key_1 FROM provider_entities "
+                "WHERE provider_id=? AND entity_type='routes' ORDER BY key_1",
+                (provider,),
+            )
+            while batch := rows.fetchmany(5_000):
+                delta.executemany(
+                    'INSERT OR IGNORE INTO "ownership_old_routes" VALUES (?)', batch
+                )
+                observe_staging()
+                delta.commit()
+                observe_staging()
+            agency_rows = destination.execute(
+                """SELECT DISTINCT route.agency_id
+                   FROM routes route JOIN provider_entities owner
+                     ON owner.entity_type='routes' AND owner.key_1=route.route_id
+                   WHERE owner.provider_id=? AND route.agency_id<>''
+                   ORDER BY route.agency_id""",
+                (provider,),
+            )
+            while batch := agency_rows.fetchmany(5_000):
+                delta.executemany(
+                    'INSERT OR IGNORE INTO "ownership_old_route_agencies" VALUES (?)', batch
+                )
+                observe_staging()
+                delta.commit()
+                observe_staging()
+        for table, key_columns in ownership_tables:
+            info = destination.execute(f'PRAGMA table_info("{table}")').fetchall()
+            columns = [str(row[1]) for row in info]
+            if not set(key_columns) <= set(columns):
+                raise BuildBlocked(f"ownership schema is incomplete for {table}")
+            delta_table = f"ownership_delta_{table}"
+            schema_columns = []
+            for row in info:
+                name = str(row[1])
+                declared_type = str(row[2] or "")
+                schema_columns.append(f'"{name}" {declared_type}'.rstrip())
+            delta.execute(
+                f'CREATE TABLE "{delta_table}" '
+                f'(operation TEXT NOT NULL,{",".join(schema_columns)})'
+            )
+            placeholders = ",".join("?" for _ in columns)
+            insert_sql = f'INSERT INTO "{delta_table}" VALUES (?,{placeholders})'
+            key_positions = tuple(columns.index(column) for column in key_columns)
+            rows_read = rows_compared = rows_inserted = rows_updated = rows_deleted = rows_unchanged = 0
+            staged: list[tuple] = []
+
+            def flush() -> None:
+                if not staged:
+                    return
+                delta.executemany(insert_sql, staged)
+                staged.clear()
+                observe_staging()
+                delta.commit()
+                observe_staging()
+
+            for provider in provider_scope:
+                with closing(open_readonly(prepared_paths[provider])) as prepared:
+                    quoted_columns = ",".join(f'"{column}"' for column in columns)
+                    ordered_keys = ",".join(f'"{column}"' for column in key_columns)
+                    old_rows = iter(destination.execute(
+                        f'SELECT {quoted_columns} '
+                        f'FROM "{table}" WHERE provider_id=? ORDER BY '
+                        f'{ordered_keys}',
+                        (provider,),
+                    ))
+                    incoming_rows = iter(prepared.execute(
+                        f'SELECT {quoted_columns} '
+                        f'FROM "{table}" WHERE provider_id=? ORDER BY '
+                        f'{ordered_keys}',
+                        (provider,),
+                    ))
+                    old = next(old_rows, None)
+                    incoming = next(incoming_rows, None)
+                    while old is not None or incoming is not None:
+                        old_key = tuple(old[position] for position in key_positions) if old is not None else None
+                        new_key = tuple(incoming[position] for position in key_positions) if incoming is not None else None
+                        if incoming is None or (old is not None and old_key < new_key):
+                            staged.append(("delete", *old))
+                            rows_deleted += 1
+                            rows_read += 1
+                            old = next(old_rows, None)
+                        elif old is None or new_key < old_key:
+                            staged.append(("insert", *incoming))
+                            rows_inserted += 1
+                            rows_read += 1
+                            incoming = next(incoming_rows, None)
+                        else:
+                            rows_read += 2
+                            rows_compared += 1
+                            if tuple(old) != tuple(incoming):
+                                staged.append(("update", *incoming))
+                                rows_updated += 1
+                            else:
+                                rows_unchanged += 1
+                            old = next(old_rows, None)
+                            incoming = next(incoming_rows, None)
+                        if len(staged) >= 5_000:
+                            flush()
+            flush()
+            results[table] = {
+                "rowsRead": rows_read,
+                "rowsComparedBeforeWrite": rows_compared,
+                "rowsInserted": rows_inserted,
+                "rowsUpdated": rows_updated,
+                "rowsDeleted": rows_deleted,
+                "rowsUnchanged": rows_unchanged,
+                "rowsChanged": rows_inserted + rows_updated + rows_deleted,
+            }
+            emit_event(
+                "PROGRESS",
+                operation="ownership-delta-preparation",
+                stage="incremental-preflight",
+                provider_id="|".join(provider_scope),
+                details={
+                    "table": table,
+                    "rowsRead": rows_read,
+                    "rowsChanged": rows_inserted + rows_updated + rows_deleted,
+                },
+            )
+        unique_old_route_count = int(delta.execute(
+            'SELECT count(*) FROM "ownership_old_routes"'
+        ).fetchone()[0])
+        results["oldRouteIds"] = {
+            "rowsRead": unique_old_route_count,
+            "rowsChanged": unique_old_route_count,
+        }
+        old_route_agency_count = int(delta.execute(
+            'SELECT count(*) FROM "ownership_old_route_agencies"'
+        ).fetchone()[0])
+        results["oldRouteAgencyIds"] = {
+            "rowsRead": old_route_agency_count,
+            "rowsChanged": old_route_agency_count,
+        }
+        return results
+    finally:
+        destination.close()
+
+
+def _apply_prepared_structural_table_delta(
+    destination: sqlite3.Connection,
+    delta_path: Path,
+    table: str,
+    key_columns: tuple[str, ...],
+    prepared_metrics: dict[str, int],
+) -> dict[str, int]:
+    delta_table = f"structural_delta_{table}"
+    with closing(open_readonly(delta_path)) as delta:
+        delta_info = delta.execute(f'PRAGMA table_info("{delta_table}")').fetchall()
+        columns = [str(row[1]) for row in delta_info if str(row[1]) != "operation"]
+        if not columns or not set(key_columns) <= set(columns):
+            raise BuildBlocked(f"prepared structural delta is invalid: {table}")
+        update_columns = [column for column in columns if column not in key_columns]
+        placeholders = ",".join("?" for _ in columns)
+        quoted_columns = ",".join(f'"{column}"' for column in columns)
+        sql = f'INSERT INTO "{table}" ({quoted_columns}) VALUES ({placeholders})'
+        if update_columns:
+            conflict = ",".join(f'"{column}"' for column in key_columns)
+            assignments = ",".join(
+                f'"{column}"=excluded."{column}"' for column in update_columns
+            )
+            changed = " OR ".join(
+                f'"{table}"."{column}" IS NOT excluded."{column}"'
+                for column in update_columns
+            )
+            sql += f" ON CONFLICT({conflict}) DO UPDATE SET {assignments} WHERE {changed}"
+        else:
+            sql += " ON CONFLICT DO NOTHING"
+        rows = delta.execute(
+            f'SELECT {quoted_columns} FROM "{delta_table}" ORDER BY rowid'
+        )
+        changed_rows = 0
+        while batch := rows.fetchmany(5_000):
+            changed_rows += max(0, destination.executemany(sql, batch).rowcount)
+    expected = int(prepared_metrics.get("rowsChanged", -1))
+    if expected < 0 or changed_rows != expected:
+        raise BuildBlocked(f"prepared structural delta no longer matches the SQLite baseline: {table}")
+    return {
+        "rowsRead": int(prepared_metrics.get("rowsRead", 0)),
+        "rowsReadBeforeWrite": int(prepared_metrics.get("rowsRead", 0)),
+        "rowsComparedBeforeWrite": int(prepared_metrics.get("rowsComparedBeforeWrite", 0)),
+        "rowsChanged": changed_rows,
+        "rowsInserted": int(prepared_metrics.get("rowsInserted", 0)),
+        "rowsUpdated": int(prepared_metrics.get("rowsUpdated", 0)),
+        "rowsDeleted": int(prepared_metrics.get("rowsDeleted", 0)),
+        "rowsUnchanged": int(prepared_metrics.get("rowsUnchanged", 0)),
+    }
+
+
+def _apply_prepared_ownership_delta(
+    destination: sqlite3.Connection,
+    delta_path: Path,
+    prepared_metrics: dict[str, dict[str, int]],
+) -> dict[str, dict[str, int]]:
+    key_columns = {
+        "provider_entities": ("entity_type", "provider_id", "key_1", "key_2", "key_3"),
+        "provider_city_stops": ("provider_id", "city_id", "stop_id"),
+        "provider_city_modes": ("provider_id", "city_id"),
+    }
+    results: dict[str, dict[str, int]] = {}
+    with closing(open_readonly(delta_path)) as staged:
+        for table, keys in key_columns.items():
+            expected = prepared_metrics.get(table)
+            delta_table = f"ownership_delta_{table}"
+            columns = [
+                str(row[1]) for row in staged.execute(f'PRAGMA table_info("{delta_table}")')
+                if str(row[1]) != "operation"
+            ]
+            if not isinstance(expected, dict) or not set(keys) <= set(columns):
+                raise BuildBlocked(f"prepared ownership delta is invalid: {table}")
+            selected = ",".join(f'"{column}"' for column in columns)
+            placeholders = ",".join("?" for _ in columns)
+            key_match = " AND ".join(
+                f'target."{column}"=?' for column in keys
+            )
+            delete_sql = f'DELETE FROM "{table}" AS target WHERE {key_match}'
+            update_columns = [column for column in columns if column not in keys]
+            upsert_sql = f'INSERT INTO "{table}" ({selected}) VALUES ({placeholders})'
+            if update_columns:
+                conflict = ",".join(f'"{column}"' for column in keys)
+                assignments = ",".join(
+                    f'"{column}"=excluded."{column}"' for column in update_columns
+                )
+                changed = " OR ".join(
+                    f'"{table}"."{column}" IS NOT excluded."{column}"'
+                    for column in update_columns
+                )
+                upsert_sql += f" ON CONFLICT({conflict}) DO UPDATE SET {assignments} WHERE {changed}"
+            else:
+                upsert_sql += " ON CONFLICT DO NOTHING"
+            actual = {"delete": 0, "update": 0, "insert": 0}
+            for operation in ("delete", "update", "insert"):
+                rows = staged.execute(
+                    f'SELECT {selected} FROM "{delta_table}" '
+                    "WHERE operation=? ORDER BY rowid",
+                    (operation,),
+                )
+                while batch := rows.fetchmany(5_000):
+                    if operation == "delete":
+                        actual[operation] += max(0, destination.executemany(
+                            delete_sql,
+                            (tuple(row[columns.index(column)] for column in keys) for row in batch),
+                        ).rowcount)
+                    else:
+                        actual[operation] += max(0, destination.executemany(
+                            upsert_sql, batch,
+                        ).rowcount)
+            expected_counts = {
+                "delete": int(expected.get("rowsDeleted", -1)),
+                "update": int(expected.get("rowsUpdated", -1)),
+                "insert": int(expected.get("rowsInserted", -1)),
+            }
+            if actual != expected_counts:
+                raise BuildBlocked(f"prepared ownership delta no longer matches the SQLite baseline: {table}")
+            results[table] = {
+                "rowsRead": int(expected.get("rowsRead", 0)),
+                "rowsReadBeforeWrite": int(expected.get("rowsRead", 0)),
+                "rowsComparedBeforeWrite": int(expected.get("rowsComparedBeforeWrite", 0)),
+                "rowsChanged": sum(actual.values()),
+                "rowsInserted": actual["insert"],
+                "rowsUpdated": actual["update"],
+                "rowsDeleted": actual["delete"],
+                "rowsUnchanged": int(expected.get("rowsUnchanged", 0)),
+            }
+    return results
+
+
+def _table_columns(connection: sqlite3.Connection, table: str) -> list[str]:
+    return [str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')]
+
+
+def _apply_prepared_table(
+    destination: sqlite3.Connection,
+    prepared: sqlite3.Connection,
+    provider: str,
+    table: str,
+    key_columns: tuple[str, ...],
+    *,
+    delta: bool,
+) -> dict[str, int]:
+    destination_columns = _table_columns(destination, table)
+    prepared_columns = _table_columns(prepared, table)
+    if not destination_columns or not prepared_columns:
+        raise BuildBlocked(f"{provider}: prepared table is missing: {table}")
+    # Derived values are recalculated after all source rows have been applied.
+    derived_columns = {"canonical_stop_id", "terminal_stop_id"}
+    columns = [column for column in prepared_columns if column in destination_columns
+               and column not in derived_columns]
+    if not set(key_columns) <= set(columns):
+        raise BuildBlocked(f"{provider}: prepared key is missing for {table}")
+    query = _prepared_provider_query(table, columns)
+    placeholders = ",".join("?" for _ in columns)
+    quoted_columns = ",".join(f'"{column}"' for column in columns)
+    sql = f'INSERT INTO "{table}" ({quoted_columns}) VALUES ({placeholders})'
+    if delta:
+        update_columns = [column for column in columns if column not in key_columns]
+        if update_columns:
+            conflict = ",".join(f'"{column}"' for column in key_columns)
+            assignments = ",".join(
+                f'"{column}"=excluded."{column}"' for column in update_columns
+            )
+            changed = " OR ".join(
+                f'"{table}"."{column}" IS NOT excluded."{column}"'
+                for column in update_columns
+            )
+            sql += f" ON CONFLICT({conflict}) DO UPDATE SET {assignments} WHERE {changed}"
+        else:
+            sql += " ON CONFLICT DO NOTHING"
+    rows_read = 0
+    rows_changed = 0
+    cursor = prepared.execute(query, (provider,))
+    while batch := cursor.fetchmany(5_000):
+        rows_read += len(batch)
+        rows_changed += max(0, destination.executemany(sql, batch).rowcount)
+    return {"rowsRead": rows_read, "rowsChanged": rows_changed}
+
+
+def _apply_prepared_agencies(
+    destination: sqlite3.Connection,
+    prepared: sqlite3.Connection,
+    provider: str,
+    *,
+    delta: bool,
+) -> dict[str, int]:
+    rows_read = 0
+    rows_changed = 0
+    cursor = prepared.execute(
+        """SELECT DISTINCT a.agency_id, a.agency_name
+           FROM agencies a JOIN routes r ON r.agency_id=a.agency_id
+           JOIN provider_entities p ON p.provider_id=? AND p.entity_type='routes'
+                                      AND p.key_1=r.route_id
+           ORDER BY a.agency_id""",
+        (provider,),
+    )
+    sql = "INSERT INTO agencies(agency_id,agency_name) VALUES (?,?)"
+    if delta:
+        sql += " ON CONFLICT(agency_id) DO UPDATE SET agency_name=excluded.agency_name " \
+               "WHERE agencies.agency_name IS NOT excluded.agency_name"
+    else:
+        sql = "INSERT OR REPLACE INTO agencies(agency_id,agency_name) VALUES (?,?)"
+    while batch := cursor.fetchmany(5_000):
+        rows_read += len(batch)
+        rows_changed += max(0, destination.executemany(sql, batch).rowcount)
+    return {"rowsRead": rows_read, "rowsChanged": rows_changed}
+
+
+def _copy_prepared_ownership(
+    destination: sqlite3.Connection,
+    prepared: sqlite3.Connection,
+    provider: str,
+) -> dict[str, dict[str, int]]:
+    result: dict[str, dict[str, int]] = {}
+    for table, columns in (
+        ("provider_entities", "entity_type, provider_id, key_1, key_2, key_3"),
+        ("provider_city_stops", "provider_id, city_id, stop_id"),
+        ("provider_city_modes", "provider_id, city_id, mode, timezone, stop_id_prefix, identifier_prefix"),
+    ):
+        rows_read = 0
+        rows_changed = 0
+        rows = prepared.execute(
+            f"SELECT {columns} FROM {table} WHERE provider_id=?", (provider,)
+        )
+        while values := rows.fetchmany(5_000):
+            placeholders = ",".join("?" for _ in values[0])
+            rows_read += len(values)
+            if table == "provider_city_modes":
+                sql = f"""INSERT INTO {table}({columns}) VALUES ({placeholders})
+                    ON CONFLICT(provider_id,city_id) DO UPDATE SET
+                      mode=excluded.mode, timezone=excluded.timezone,
+                      stop_id_prefix=excluded.stop_id_prefix,
+                      identifier_prefix=excluded.identifier_prefix
+                    WHERE provider_city_modes.mode IS NOT excluded.mode
+                       OR provider_city_modes.timezone IS NOT excluded.timezone
+                       OR provider_city_modes.stop_id_prefix IS NOT excluded.stop_id_prefix
+                       OR provider_city_modes.identifier_prefix IS NOT excluded.identifier_prefix"""
+            else:
+                sql = f"INSERT OR IGNORE INTO {table}({columns}) VALUES ({placeholders})"
+            rows_changed += max(0, destination.executemany(sql, values).rowcount)
+        result[table] = {"rowsRead": rows_read, "rowsChanged": rows_changed}
+    return result
+
+
+def _reconcile_delta_ownership(
+    destination: sqlite3.Connection,
+    prepared: sqlite3.Connection,
+    provider: str,
+) -> dict[str, int]:
+    destination.execute("""CREATE TEMP TABLE phase3_new_entities (
+        entity_type TEXT NOT NULL, provider_id TEXT NOT NULL,
+        key_1 TEXT NOT NULL, key_2 TEXT NOT NULL, key_3 TEXT NOT NULL,
+        PRIMARY KEY(entity_type,provider_id,key_1,key_2,key_3)
+    ) WITHOUT ROWID""")
+    cursor = prepared.execute(
+        """SELECT entity_type,provider_id,key_1,key_2,key_3
+           FROM provider_entities WHERE provider_id=?""", (provider,)
+    )
+    while batch := cursor.fetchmany(5_000):
+        destination.executemany(
+            "INSERT INTO temp.phase3_new_entities VALUES (?,?,?,?,?)", batch
+        )
+    removed_entities = max(0, destination.execute(
+        """DELETE FROM provider_entities WHERE provider_id=? AND NOT EXISTS (
+             SELECT 1 FROM temp.phase3_new_entities incoming
+             WHERE incoming.entity_type=provider_entities.entity_type
+               AND incoming.provider_id=provider_entities.provider_id
+               AND incoming.key_1=provider_entities.key_1
+               AND incoming.key_2=provider_entities.key_2
+               AND incoming.key_3=provider_entities.key_3)""", (provider,)
+    ).rowcount)
+    inserted_entities = max(0, destination.execute(
+        """INSERT OR IGNORE INTO provider_entities(entity_type,provider_id,key_1,key_2,key_3)
+           SELECT entity_type,provider_id,key_1,key_2,key_3 FROM temp.phase3_new_entities"""
+    ).rowcount)
+    destination.execute("DROP TABLE temp.phase3_new_entities")
+
+    destination.execute("""CREATE TEMP TABLE phase3_new_city_stops (
+        provider_id TEXT NOT NULL,city_id TEXT NOT NULL,stop_id TEXT NOT NULL,
+        PRIMARY KEY(provider_id,city_id,stop_id)
+    ) WITHOUT ROWID""")
+    cursor = prepared.execute(
+        "SELECT provider_id,city_id,stop_id FROM provider_city_stops WHERE provider_id=?",
+        (provider,),
+    )
+    while batch := cursor.fetchmany(5_000):
+        destination.executemany(
+            "INSERT INTO temp.phase3_new_city_stops VALUES (?,?,?)", batch
+        )
+    removed_city_stops = max(0, destination.execute(
+        """DELETE FROM provider_city_stops WHERE provider_id=? AND NOT EXISTS (
+             SELECT 1 FROM temp.phase3_new_city_stops incoming
+             WHERE incoming.provider_id=provider_city_stops.provider_id
+               AND incoming.city_id=provider_city_stops.city_id
+               AND incoming.stop_id=provider_city_stops.stop_id)""", (provider,)
+    ).rowcount)
+    inserted_city_stops = max(0, destination.execute(
+        """INSERT OR IGNORE INTO provider_city_stops(provider_id,city_id,stop_id)
+           SELECT provider_id,city_id,stop_id FROM temp.phase3_new_city_stops"""
+    ).rowcount)
+    destination.execute("DROP TABLE temp.phase3_new_city_stops")
+    destination.execute("""CREATE TEMP TABLE phase3_new_city_modes (
+        provider_id TEXT NOT NULL,city_id TEXT NOT NULL,mode TEXT NOT NULL,
+        timezone TEXT NOT NULL,stop_id_prefix TEXT NOT NULL,identifier_prefix TEXT NOT NULL,
+        PRIMARY KEY(provider_id,city_id)
+    ) WITHOUT ROWID""")
+    cursor = prepared.execute(
+        """SELECT provider_id,city_id,mode,timezone,stop_id_prefix,identifier_prefix
+           FROM provider_city_modes WHERE provider_id=?""", (provider,)
+    )
+    while batch := cursor.fetchmany(5_000):
+        destination.executemany(
+            "INSERT INTO temp.phase3_new_city_modes VALUES (?,?,?,?,?,?)", batch
+        )
+    removed_city_modes = max(0, destination.execute(
+        """DELETE FROM provider_city_modes WHERE provider_id=? AND NOT EXISTS (
+             SELECT 1 FROM temp.phase3_new_city_modes incoming
+             WHERE incoming.provider_id=provider_city_modes.provider_id
+               AND incoming.city_id=provider_city_modes.city_id)""", (provider,)
+    ).rowcount)
+    inserted_city_modes = max(0, destination.execute(
+        """INSERT OR IGNORE INTO provider_city_modes(
+               provider_id,city_id,mode,timezone,stop_id_prefix,identifier_prefix)
+           SELECT provider_id,city_id,mode,timezone,stop_id_prefix,identifier_prefix
+           FROM temp.phase3_new_city_modes"""
+    ).rowcount)
+    destination.execute("DROP TABLE temp.phase3_new_city_modes")
+    return {
+        "providerEntitiesRead": destination.execute(
+            "SELECT count(*) FROM provider_entities WHERE provider_id=?", (provider,)
+        ).fetchone()[0],
+        "providerEntitiesChanged": removed_entities + inserted_entities,
+        "providerCityStopsChanged": removed_city_stops + inserted_city_stops,
+        "providerCityModesChanged": removed_city_modes + inserted_city_modes,
+    }
+
+
+def _apply_prepared_stop_times_delta(
+    destination: sqlite3.Connection,
+    delta_path: Path,
+    provider_scope: tuple[str, ...],
+    prepared_metrics: dict[str, int],
+) -> dict[str, int]:
+    if not provider_scope or not isinstance(prepared_metrics, dict):
+        raise BuildBlocked("prepared stop-time delta scope is malformed")
+    delta_path = delta_path.resolve(strict=True)
+    if delta_path.is_symlink() or not delta_path.is_file():
+        raise BuildBlocked("prepared stop-time delta is not a regular file")
+    expected = {
+        "rowsUpdated": int(prepared_metrics.get("rowsUpdated", -1)),
+        "rowsInserted": int(prepared_metrics.get("rowsInserted", -1)),
+        "rowsDeleted": int(prepared_metrics.get("rowsDeleted", -1)),
+    }
+    if any(value < 0 for value in expected.values()):
+        raise BuildBlocked("prepared stop-time delta counts are malformed")
+
+    with closing(open_readonly(delta_path)) as delta:
+        delete_rows = delta.execute(
+            "SELECT trip_id,stop_sequence FROM stop_times_deletes ORDER BY trip_id,stop_sequence"
+        )
+        deleted = 0
+        while batch := delete_rows.fetchmany(5_000):
+            deleted += max(0, destination.executemany(
+                "DELETE FROM stop_times WHERE trip_id=? AND stop_sequence=?", batch
+            ).rowcount)
+
+        update_rows = delta.execute(
+            """SELECT trip_id,raw_stop_id,arrival_time,departure_time,
+                      departure_seconds,stop_sequence
+               FROM stop_times_updates ORDER BY trip_id,stop_sequence"""
+        )
+        updated = 0
+        while batch := update_rows.fetchmany(5_000):
+            updated += max(0, destination.executemany(
+                """UPDATE stop_times SET raw_stop_id=?,arrival_time=?,departure_time=?,
+                           departure_seconds=? WHERE trip_id=? AND stop_sequence=?""",
+                ((row[1], row[2], row[3], row[4], row[0], row[5]) for row in batch),
+            ).rowcount)
+
+        insert_rows = delta.execute(
+            """SELECT trip_id,raw_stop_id,arrival_time,departure_time,
+                      departure_seconds,stop_sequence
+               FROM stop_times_inserts ORDER BY trip_id,stop_sequence"""
+        )
+        inserted = 0
+        while batch := insert_rows.fetchmany(5_000):
+            inserted += max(0, destination.executemany(
+                """INSERT INTO stop_times(trip_id,raw_stop_id,arrival_time,departure_time,
+                                            departure_seconds,stop_sequence)
+                   VALUES (?,?,?,?,?,?)""",
+                batch,
+            ).rowcount)
+
+    if (updated, inserted, deleted) != (
+        expected["rowsUpdated"], expected["rowsInserted"], expected["rowsDeleted"]
+    ):
+        raise BuildBlocked("prepared stop-time delta no longer matches the SQLite baseline")
+    return {
+        "rowsRead": int(prepared_metrics.get("rowsRead", 0)),
+        "rowsReadBeforeWrite": int(prepared_metrics.get("rowsRead", 0)),
+        "rowsComparedBeforeWrite": int(prepared_metrics.get("rowsCompared", 0)),
+        "rowsChanged": updated + inserted + deleted,
+        "rowsUpdated": updated,
+        "rowsInserted": inserted,
+        "rowsDeleted": deleted,
+        "rowsUnchanged": int(prepared_metrics.get("rowsUnchanged", 0)),
+    }
+
+
+def _prepared_stop_times_rows(prepared: sqlite3.Connection, provider: str):
+    return prepared.execute(
+        """SELECT s.trip_id,s.raw_stop_id,s.arrival_time,s.departure_time,
+                  s.departure_seconds,s.stop_sequence
+           FROM stop_times s JOIN provider_entities p
+             ON p.provider_id=? AND p.entity_type='trips' AND p.key_1=s.trip_id
+           ORDER BY s.trip_id,s.stop_sequence""",
+        (provider,),
+    )
+
+
+def _winner_stop_times_rows(
+    prepared: sqlite3.Connection,
+    winner_reader: sqlite3.Connection,
+    provider: str,
+):
+    """Yield the complete stop-time lists for trips won by one merge member."""
+    winners = iter(winner_reader.execute(
+        "SELECT trip_id FROM trip_winners WHERE provider_id=? ORDER BY trip_id", (provider,)
+    ))
+    current_winner = next(winners, None)
+    for row in _prepared_stop_times_rows(prepared, provider):
+        trip_id = row[0]
+        while current_winner is not None and current_winner[0] < trip_id:
+            current_winner = next(winners, None)
+        if current_winner is not None and current_winner[0] == trip_id:
+            yield tuple(row)
+
+
+def _prepare_stop_times_delta(
+    destination_path: Path,
+    prepared_paths: dict[str, Path],
+    provider_scope: tuple[str, ...],
+    output_path: Path,
+    *,
+    data_root: Path,
+    reserved_staging_bytes: int,
+    maximum_staging_bytes: int,
+    minimum_free_bytes: int,
+) -> dict[str, int]:
+    """Compare old and prepared stop times before opening the write transaction."""
+    if not provider_scope or any(provider not in prepared_paths for provider in provider_scope):
+        raise BuildBlocked("stop-time delta provider scope is incomplete")
+    output_path = output_path.resolve()
+    if output_path.exists() or output_path.is_symlink():
+        raise BuildBlocked("stop-time delta output already exists")
+    placeholders = ",".join("?" for _ in provider_scope)
+    old_sql = f"""SELECT s.trip_id,s.raw_stop_id,s.arrival_time,s.departure_time,
+                         s.departure_seconds,s.stop_sequence
+                  FROM stop_times s
+                  WHERE EXISTS (SELECT 1 FROM provider_entities p
+                    WHERE p.entity_type='trips' AND p.key_1=s.trip_id
+                      AND p.provider_id IN ({placeholders}))
+                  ORDER BY s.trip_id,s.stop_sequence"""
+    incoming_connections: list[sqlite3.Connection] = []
+    winner_connection = None
+    winner_writer = None
+    winner_created = False
+    winner_path = output_path.with_name(output_path.name + ".winners.sqlite")
+    delta = sqlite3.connect(output_path)
+    peak_staging_bytes = 0
+    delta_started_at = time.monotonic()
+    last_progress_at = delta_started_at
+    last_progress_rows = 0
+
+    def allocated(path: Path) -> int:
+        try:
+            return path.stat().st_blocks * 512
+        except FileNotFoundError:
+            return 0
+
+    def observe_staging() -> None:
+        nonlocal peak_staging_bytes
+        current = sum(allocated(path) for path in (
+            output_path, Path(str(output_path) + "-journal"), Path(str(output_path) + "-wal"),
+            Path(str(output_path) + "-shm"), winner_path,
+            Path(str(winner_path) + "-journal"), Path(str(winner_path) + "-wal"),
+            Path(str(winner_path) + "-shm"),
+        ))
+        peak_staging_bytes = max(peak_staging_bytes, current)
+        if reserved_staging_bytes + current > maximum_staging_bytes:
+            raise BuildBlocked("prepared stop-time delta exceeds the remaining incremental disk budget")
+        if free_bytes(data_root) < minimum_free_bytes + 5 * GIB:
+            raise BuildBlocked("stop-time delta preparation reached the protected free-space reserve")
+
+    try:
+        delta.execute("PRAGMA temp_store=FILE")
+        delta.execute("PRAGMA synchronous=OFF")
+        delta.executescript("""
+            CREATE TABLE stop_times_updates(
+                trip_id TEXT NOT NULL, raw_stop_id TEXT NOT NULL,
+                arrival_time TEXT NOT NULL, departure_time TEXT NOT NULL,
+                departure_seconds INTEGER NOT NULL, stop_sequence INTEGER NOT NULL,
+                PRIMARY KEY(trip_id,stop_sequence)
+            ) WITHOUT ROWID;
+            CREATE TABLE stop_times_inserts(
+                trip_id TEXT NOT NULL, raw_stop_id TEXT NOT NULL,
+                arrival_time TEXT NOT NULL, departure_time TEXT NOT NULL,
+                departure_seconds INTEGER NOT NULL, stop_sequence INTEGER NOT NULL,
+                PRIMARY KEY(trip_id,stop_sequence)
+            ) WITHOUT ROWID;
+            CREATE TABLE stop_times_deletes(
+                trip_id TEXT NOT NULL, stop_sequence INTEGER NOT NULL,
+                PRIMARY KEY(trip_id,stop_sequence)
+            ) WITHOUT ROWID;
+        """)
+
+        if len(provider_scope) > 1:
+            if winner_path.exists() or winner_path.is_symlink():
+                raise BuildBlocked("merge-group winner staging already exists")
+            winner_writer = sqlite3.connect(winner_path)
+            winner_created = True
+            winner_writer.execute("""CREATE TABLE trip_winners(
+                trip_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL
+            ) WITHOUT ROWID""")
+            for provider in provider_scope:
+                with closing(open_readonly(prepared_paths[provider])) as prepared:
+                    cursor = prepared.execute(
+                        """SELECT key_1 FROM provider_entities
+                           WHERE provider_id=? AND entity_type='trips' ORDER BY key_1""",
+                        (provider,),
+                    )
+                    while batch := cursor.fetchmany(20_000):
+                        winner_writer.executemany(
+                            """INSERT INTO trip_winners(trip_id,provider_id) VALUES (?,?)
+                               ON CONFLICT(trip_id) DO UPDATE SET provider_id=excluded.provider_id""",
+                            ((row[0], provider) for row in batch),
+                        )
+                        observe_staging()
+                        winner_writer.commit()
+                        observe_staging()
+            winner_writer.close()
+            winner_writer = None
+            winner_connection = open_readonly(winner_path)
+            group_streams = []
+            for provider in provider_scope:
+                prepared_connection = open_readonly(prepared_paths[provider])
+                incoming_connections.append(prepared_connection)
+                group_streams.append(
+                    _winner_stop_times_rows(prepared_connection, winner_connection, provider)
+                )
+            incoming_rows = heapq.merge(*group_streams, key=lambda row: (row[0], row[5]))
+        else:
+            provider = provider_scope[0]
+            connection = open_readonly(prepared_paths[provider])
+            incoming_connections.append(connection)
+            incoming_rows = (tuple(row) for row in _prepared_stop_times_rows(connection, provider))
+
+        source = open_readonly(destination_path)
+        try:
+            old_rows = iter(source.execute(old_sql, provider_scope))
+            old = next(old_rows, None)
+            incoming = iter(incoming_rows)
+            new = next(incoming, None)
+            old_count = incoming_count = update_count = insert_count = delete_count = unchanged_count = 0
+            batches = {"updates": [], "inserts": [], "deletes": []}
+
+            emit_event(
+                "START",
+                operation="stop-time-delta-preparation",
+                stage="incremental-preflight",
+                provider_id="|".join(provider_scope),
+                details={"providerScope": list(provider_scope)},
+            )
+
+            def report_progress() -> None:
+                nonlocal last_progress_at, last_progress_rows
+                now = time.monotonic()
+                if now - last_progress_at < 45:
+                    return
+                rows_read = old_count + incoming_count
+                interval = max(now - last_progress_at, 0.001)
+                emit_event(
+                    "PROGRESS",
+                    operation="stop-time-delta-preparation",
+                    stage="incremental-preflight",
+                    provider_id="|".join(provider_scope),
+                    elapsed_seconds=now - delta_started_at,
+                    details={
+                        "state": "running",
+                        "oldRows": old_count,
+                        "incomingRows": incoming_count,
+                        "rowsRead": rows_read,
+                        "rowsPerSecond": round(
+                            (rows_read - last_progress_rows) / interval, 1,
+                        ),
+                        "rowsChanged": update_count + insert_count + delete_count,
+                        "rowsUpdated": update_count,
+                        "rowsInserted": insert_count,
+                        "rowsDeleted": delete_count,
+                        "deltaAllocatedBytes": allocated(output_path),
+                        "peakStagingBytes": peak_staging_bytes,
+                    },
+                )
+                last_progress_at = now
+                last_progress_rows = rows_read
+
+            def flush(kind: str) -> None:
+                batch = batches[kind]
+                if not batch:
+                    return
+                if kind == "deletes":
+                    delta.executemany("INSERT INTO stop_times_deletes VALUES (?,?)", batch)
+                elif kind == "updates":
+                    delta.executemany("INSERT INTO stop_times_updates VALUES (?,?,?,?,?,?)", batch)
+                else:
+                    delta.executemany("INSERT INTO stop_times_inserts VALUES (?,?,?,?,?,?)", batch)
+                batch.clear()
+                observe_staging()
+                delta.commit()
+                observe_staging()
+
+            while old is not None or new is not None:
+                old_key = (old[0], old[5]) if old is not None else None
+                new_key = (new[0], new[5]) if new is not None else None
+                if new is None or (old is not None and old_key < new_key):
+                    batches["deletes"].append((old[0], old[5]))
+                    delete_count += 1
+                    old_count += 1
+                    old = next(old_rows, None)
+                elif old is None or new_key < old_key:
+                    batches["inserts"].append(tuple(new))
+                    insert_count += 1
+                    incoming_count += 1
+                    new = next(incoming, None)
+                else:
+                    old_count += 1
+                    incoming_count += 1
+                    if tuple(old[1:5]) != tuple(new[1:5]):
+                        batches["updates"].append(tuple(new))
+                        update_count += 1
+                    else:
+                        unchanged_count += 1
+                    old = next(old_rows, None)
+                    new = next(incoming, None)
+                for kind in batches:
+                    if len(batches[kind]) >= 5_000:
+                        flush(kind)
+                report_progress()
+            for kind in batches:
+                flush(kind)
+            delta.commit()
+            emit_event(
+                "PROGRESS",
+                operation="stop-time-delta-preparation",
+                stage="incremental-preflight",
+                provider_id="|".join(provider_scope),
+                elapsed_seconds=time.monotonic() - delta_started_at,
+                details={
+                    "state": "completed",
+                    "oldRows": old_count,
+                    "incomingRows": incoming_count,
+                    "rowsRead": old_count + incoming_count,
+                    "rowsChanged": update_count + insert_count + delete_count,
+                    "rowsUpdated": update_count,
+                    "rowsInserted": insert_count,
+                    "rowsDeleted": delete_count,
+                    "rowsUnchanged": unchanged_count,
+                    "deltaAllocatedBytes": allocated(output_path),
+                    "peakStagingBytes": peak_staging_bytes,
+                },
+            )
+        finally:
+            source.close()
+
+        if winner_connection is not None:
+            winner_connection.close()
+            winner_connection = None
+            winner_path.unlink(missing_ok=True)
+        structural_metrics = _prepare_structural_table_delta(
+            destination_path,
+            prepared_paths,
+            provider_scope,
+            delta,
+            observe_staging=observe_staging,
+        )
+        ownership_metrics = _prepare_ownership_table_delta(
+            destination_path,
+            prepared_paths,
+            provider_scope,
+            delta,
+            observe_staging=observe_staging,
+        )
+        delta.commit()
+        observe_staging()
+        if delta.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise BuildBlocked("prepared provider delta integrity_check failed")
+        return {
+            "oldRows": old_count,
+            "incomingRows": incoming_count,
+            "rowsRead": old_count + incoming_count,
+            "rowsCompared": old_count + incoming_count,
+            "rowsUpdated": update_count,
+            "rowsInserted": insert_count,
+            "rowsDeleted": delete_count,
+            "rowsUnchanged": unchanged_count,
+            "peakStagingBytes": peak_staging_bytes,
+            "deltaAllocatedBytes": allocated(output_path),
+            "structuralTables": structural_metrics,
+            "ownershipTables": ownership_metrics,
+        }
+    finally:
+        if winner_connection is not None:
+            winner_connection.close()
+        for connection in incoming_connections:
+            connection.close()
+        if winner_writer is not None:
+            winner_writer.close()
+        delta.close()
+        if winner_created:
+            for suffix in ("-journal", "-wal", "-shm"):
+                winner_path.with_name(winner_path.name + suffix).unlink(missing_ok=True)
+            winner_path.unlink(missing_ok=True)
+
+
+def _validate_prepared_provider_collisions(
+    destination_path: Path,
+    prepared_paths: dict[str, Path],
+    *,
+    scoped_delta_providers: set[str] | None = None,
+    merge_group_members: dict[str, tuple[str, ...]] | None = None,
+) -> set[str]:
+    """Reject new provider keys that would overwrite rows owned by another source."""
+    destination_path = destination_path.resolve(strict=True)
+    destination = sqlite3.connect(destination_path.as_uri() + "?mode=ro", uri=True)
+    try:
+        # Ownership comparison is deliberately performed before BEGIN IMMEDIATE.
+        # Build a small indexed key set for the scoped providers, then scan the
+        # ownership table once and probe that set by identity. This replaces the
+        # old self-join, which could grow quadratically while the writer held the
+        # SQLite transaction open.
+        shared_ownership: set[str] = set()
+        scoped_delta_providers = scoped_delta_providers or set()
+        merge_group_members = merge_group_members or {}
+        if scoped_delta_providers:
+            destination.execute("PRAGMA temp_store=FILE")
+            destination.execute("""CREATE TEMP TABLE phase7_delta_ownership (
+                entity_type TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                key_1 TEXT NOT NULL,
+                key_2 TEXT NOT NULL,
+                key_3 TEXT NOT NULL,
+                PRIMARY KEY(entity_type, provider_id, key_1, key_2, key_3)
+            ) WITHOUT ROWID""")
+            destination.execute("""CREATE INDEX temp.phase7_delta_ownership_by_identity
+                ON phase7_delta_ownership(entity_type, key_1, key_2, key_3, provider_id)""")
+            provider_placeholders = ",".join("?" for _ in scoped_delta_providers)
+            supported_types = (
+                "raw_stops", "routes", "trips", "calendar", "calendar_dates",
+                "transfers", "pathways",
+            )
+            type_placeholders = ",".join("?" for _ in supported_types)
+            destination.execute(
+                f"""INSERT INTO temp.phase7_delta_ownership
+                    SELECT entity_type, provider_id, key_1, key_2, key_3
+                    FROM main.provider_entities
+                    WHERE provider_id IN ({provider_placeholders})
+                      AND entity_type IN ({type_placeholders})""",
+                (*sorted(scoped_delta_providers), *supported_types),
+            )
+            shared_pairs = destination.execute("""SELECT DISTINCT
+                    scope.provider_id,other.provider_id,scope.entity_type
+                    FROM main.provider_entities AS other NOT INDEXED
+                    CROSS JOIN temp.phase7_delta_ownership AS scope
+                        INDEXED BY phase7_delta_ownership_by_identity
+                    WHERE other.entity_type=scope.entity_type
+                      AND other.key_1=scope.key_1
+                      AND other.key_2=scope.key_2
+                      AND other.key_3=scope.key_3
+                      AND other.provider_id<>scope.provider_id""")
+            for scope_provider, other_provider, entity_type in shared_pairs:
+                scope_provider = str(scope_provider)
+                other_provider = str(other_provider)
+                same_group = other_provider in set(
+                    merge_group_members.get(scope_provider, (scope_provider,))
+                )
+                if same_group and entity_type not in {"calendar", "calendar_dates"}:
+                    continue
+                shared_ownership.add(scope_provider)
+            destination.execute("DROP TABLE temp.phase7_delta_ownership")
+            destination.commit()
+
+        for index, (provider, raw_path) in enumerate(sorted(prepared_paths.items())):
+            path = Path(raw_path)
+            if path.is_symlink() or not path.is_file():
+                raise BuildBlocked(f"{provider}: prepared provider input is not a regular file")
+            alias = f"prepared_input_{index}"
+            destination.execute(
+                f'ATTACH DATABASE ? AS "{alias}"', (path.resolve(strict=True).as_uri() + "?mode=ro",)
+            )
+            try:
+                for table, entity_type, key_columns in _PREPARED_PROVIDER_TABLES:
+                    if not destination.execute(
+                        f"SELECT 1 FROM {alias}.sqlite_master WHERE type='table' AND name=?",
+                        (table,),
+                    ).fetchone():
+                        continue
+                    destination_columns = _table_columns(destination, table)
+                    prepared_columns = [
+                        str(row[1]) for row in destination.execute(
+                            f'PRAGMA {alias}.table_info("{table}")'
+                        )
+                    ]
+                    if not destination_columns or not prepared_columns:
+                        raise BuildBlocked(f"{provider}: prepared table is missing: {table}")
+                    if not set(key_columns) <= set(prepared_columns):
+                        raise BuildBlocked(f"{provider}: prepared key is missing for {table}")
+                    if not destination.execute(
+                        f"SELECT 1 FROM {alias}.provider_entities "
+                        "WHERE provider_id=? AND entity_type=? LIMIT 1",
+                        (provider, entity_type),
+                    ).fetchone():
+                        continue
+                    joins = " AND ".join(
+                        f"current.{column}=incoming.{column}" for column in key_columns
+                    )
+                    if table == "transfers":
+                        owner_key = "(incoming.from_stop_id || char(31) || incoming.to_stop_id || " \
+                                    "char(31) || incoming.from_trip_id || char(31) || incoming.to_trip_id || " \
+                                    "char(31) || incoming.from_route_id || char(31) || incoming.to_route_id)"
+                        owner_match = f"owner.key_1={owner_key}"
+                    elif table == "pathways":
+                        owner_match = (
+                            "owner.key_1=incoming.pathway_id "
+                            "AND owner.key_2=incoming.from_stop_id "
+                            "AND owner.key_3=incoming.to_stop_id"
+                        )
+                    elif table == "calendar_dates":
+                        owner_match = (
+                            "owner.key_1=incoming.service_id "
+                            "AND owner.key_2=incoming.service_date "
+                            "AND owner.key_3=CAST(incoming.exception_type AS TEXT)"
+                        )
+                    else:
+                        owner_match = f"owner.key_1=incoming.{key_columns[0]}"
+                    conflict = destination.execute(
+                        f"""SELECT 1 FROM {alias}."{table}" incoming
+                            JOIN main."{table}" current ON {joins}
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM main.provider_entities owner
+                                WHERE owner.provider_id=? AND owner.entity_type=? AND {owner_match}
+                            ) LIMIT 1""",
+                        (provider, entity_type),
+                    ).fetchone()
+                    if conflict:
+                        raise BuildBlocked(
+                            f"{provider}: prepared {entity_type} key conflicts with an unowned destination row"
+                        )
+            finally:
+                destination.execute(f'DETACH DATABASE "{alias}"')
+    finally:
+        destination.close()
+    return shared_ownership
+
+
+def _apply_prepared_stop_times_full(
+    destination: sqlite3.Connection,
+    prepared: sqlite3.Connection,
+    provider: str,
+) -> dict[str, int]:
+    rows_read = 0
+    rows_changed = 0
+    cursor = prepared.execute(
+        """SELECT s.trip_id,s.raw_stop_id,s.arrival_time,s.departure_time,
+                  s.departure_seconds,s.stop_sequence
+           FROM stop_times s JOIN provider_entities p
+             ON p.provider_id=? AND p.entity_type='trips' AND p.key_1=s.trip_id
+           ORDER BY s.trip_id,s.stop_sequence""",
+        (provider,),
+    )
+    while batch := cursor.fetchmany(20_000):
+        rows_read += len(batch)
+        rows_changed += max(0, destination.executemany(
+            "INSERT INTO stop_times VALUES (?,?,?,?,?,?)", batch
+        ).rowcount)
+    return {"rowsRead": rows_read, "rowsChanged": rows_changed}
+
+
+def _apply_prepared_provider(
+    destination: sqlite3.Connection,
+    prepared: sqlite3.Connection,
+    provider: str,
+    *,
+    delta: bool,
+    stop_times_delta: dict | None = None,
+    defer_stop_times: bool = False,
+    defer_structural: bool = False,
+    defer_ownership: bool = False,
+) -> dict[str, dict[str, int]]:
+    changes: dict[str, dict[str, int]] = {}
+    if delta and defer_structural:
+        changes["agencies"] = {"rowsRead": 0, "rowsChanged": 0}
+        for table, _entity_type, _key_columns in _PREPARED_PROVIDER_TABLES:
+            changes[table] = {"rowsRead": 0, "rowsChanged": 0}
+    else:
+        changes["agencies"] = _apply_prepared_agencies(
+            destination, prepared, provider, delta=delta
+        )
+        for table, _entity_type, key_columns in _PREPARED_PROVIDER_TABLES:
+            changes[table] = _apply_prepared_table(
+                destination, prepared, provider, table, key_columns, delta=delta
+            )
+    if delta:
+        if defer_stop_times:
+            changes["stop_times"] = {
+                "rowsReadBeforeWrite": 0,
+                "rowsComparedBeforeWrite": 0,
+                "rowsChanged": 0,
+                "rowsUpdated": 0,
+                "rowsInserted": 0,
+                "rowsDeleted": 0,
+                "rowsUnchanged": 0,
+            }
+        elif isinstance(stop_times_delta, dict):
+            changes["stop_times"] = _apply_prepared_stop_times_delta(
+                destination,
+                Path(str(stop_times_delta.get("path") or "")),
+                (provider,),
+                stop_times_delta.get("metrics", {}),
+            )
+        else:
+            raise BuildBlocked(f"{provider}: prepared scoped update lacks a stop-time delta")
+    else:
+        changes["stop_times"] = _apply_prepared_stop_times_full(
+            destination, prepared, provider
+        )
+    if delta and defer_ownership:
+        ownership_changes = {
+            "provider_entities": {"rowsRead": 0, "rowsChanged": 0},
+            "provider_city_stops": {"rowsRead": 0, "rowsChanged": 0},
+            "provider_city_modes": {"rowsRead": 0, "rowsChanged": 0},
+        }
+    else:
+        ownership_changes = _copy_prepared_ownership(destination, prepared, provider)
+        if delta:
+            ownership_changes["reconciliation"] = _reconcile_delta_ownership(
+                destination, prepared, provider
+            )
+    changes["ownership"] = ownership_changes
+    return changes
+
+
+def _remove_stale_delta_provider_rows(connection: sqlite3.Connection) -> dict[str, int]:
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_temp_schema WHERE type='table' AND name='phase3_old_entities'"
+    ).fetchone():
+        return {}
+    statements = {
+        "transfers": """DELETE FROM transfers AS target
+            WHERE EXISTS (SELECT 1 FROM temp.phase3_old_entities old
+              WHERE old.entity_type='transfers'
+                AND old.key_1=(target.from_stop_id || char(31) || target.to_stop_id || char(31) ||
+                   target.from_trip_id || char(31) || target.to_trip_id || char(31) ||
+                   target.from_route_id || char(31) || target.to_route_id)
+                AND NOT EXISTS (SELECT 1 FROM provider_entities owner
+                    WHERE owner.provider_id=old.provider_id
+                      AND owner.entity_type='transfers' AND owner.key_1=old.key_1))""",
+        "pathways": """DELETE FROM pathways AS target
+            WHERE EXISTS (SELECT 1 FROM temp.phase3_old_entities old
+                WHERE old.entity_type='pathways' AND old.key_1=target.pathway_id
+                  AND old.key_2=target.from_stop_id AND old.key_3=target.to_stop_id
+                  AND NOT EXISTS (SELECT 1 FROM provider_entities owner
+                    WHERE owner.provider_id=old.provider_id
+                      AND owner.entity_type='pathways' AND owner.key_1=old.key_1
+                      AND owner.key_2=old.key_2 AND owner.key_3=old.key_3))""",
+        "trips": """DELETE FROM trips AS target
+            WHERE EXISTS (SELECT 1 FROM temp.phase3_old_entities old
+                WHERE old.entity_type='trips' AND old.key_1=target.trip_id
+                  AND NOT EXISTS (SELECT 1 FROM provider_entities owner
+                    WHERE owner.provider_id=old.provider_id
+                      AND owner.entity_type='trips' AND owner.key_1=old.key_1))""",
+        "routes": """DELETE FROM routes AS target
+            WHERE EXISTS (SELECT 1 FROM temp.phase3_old_entities old
+                WHERE old.entity_type='routes' AND old.key_1=target.route_id
+                  AND NOT EXISTS (SELECT 1 FROM provider_entities owner
+                    WHERE owner.provider_id=old.provider_id
+                      AND owner.entity_type='routes' AND owner.key_1=old.key_1))""",
+        "calendar_dates": """DELETE FROM calendar_dates AS target
+            WHERE EXISTS (SELECT 1 FROM temp.phase3_old_entities old
+                WHERE old.entity_type='calendar_dates' AND old.key_1=target.service_id
+                  AND old.key_2=target.service_date
+                  AND NOT EXISTS (SELECT 1 FROM provider_entities owner
+                    WHERE owner.provider_id=old.provider_id
+                      AND owner.entity_type='calendar_dates' AND owner.key_1=old.key_1
+                      AND owner.key_2=old.key_2))""",
+        "calendar": """DELETE FROM calendar AS target
+            WHERE EXISTS (SELECT 1 FROM temp.phase3_old_entities old
+                WHERE old.entity_type='calendar' AND old.key_1=target.service_id
+                  AND NOT EXISTS (SELECT 1 FROM provider_entities owner
+                    WHERE owner.provider_id=old.provider_id
+                      AND owner.entity_type='calendar' AND owner.key_1=old.key_1))""",
+        "raw_stops": """DELETE FROM raw_stops AS target
+            WHERE EXISTS (SELECT 1 FROM temp.phase3_old_entities old
+                WHERE old.entity_type='raw_stops' AND old.key_1=target.stop_id
+                  AND NOT EXISTS (SELECT 1 FROM provider_entities owner
+                    WHERE owner.provider_id=old.provider_id
+                      AND owner.entity_type='raw_stops' AND owner.key_1=old.key_1))""",
+    }
+    removed: dict[str, int] = {}
+    for table in ("transfers", "pathways", "trips", "routes", "calendar_dates", "calendar", "raw_stops"):
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone():
+            removed[table] = max(0, connection.execute(statements[table]).rowcount)
+    tables = {
+        str(row[0]) for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    if {"trip_operator_assignments", "schedule_operators"} <= tables:
+        operator_keys = connection.execute(
+            """SELECT DISTINCT assignment.operator_key
+               FROM trip_operator_assignments assignment
+               JOIN temp.phase3_old_entities old
+                 ON old.entity_type='trips' AND old.key_1=assignment.trip_id
+               WHERE NOT EXISTS (SELECT 1 FROM provider_entities owner
+                   WHERE owner.provider_id=old.provider_id
+                     AND owner.entity_type='trips' AND owner.key_1=old.key_1)"""
+        ).fetchall()
+        connection.execute(
+            """DELETE FROM trip_operator_assignments
+               WHERE EXISTS (SELECT 1 FROM temp.phase3_old_entities old
+                 WHERE old.entity_type='trips' AND old.key_1=trip_operator_assignments.trip_id
+                   AND NOT EXISTS (SELECT 1 FROM provider_entities owner
+                     WHERE owner.provider_id=old.provider_id
+                       AND owner.entity_type='trips' AND owner.key_1=old.key_1))"""
+        )
+        connection.executemany(
+            """DELETE FROM schedule_operators WHERE operator_key=?
+               AND NOT EXISTS (SELECT 1 FROM trip_operator_assignments WHERE operator_key=?)""",
+            ((key, key) for (key,) in operator_keys),
+        )
+    return removed
 
 
 def validate_candidate(
@@ -989,6 +2694,17 @@ def connection_path(connection: sqlite3.Connection) -> Path:
     return Path(row[2])
 
 
+def _atomic_merge_groups(providers, registry: dict) -> dict[str, tuple[str, ...]]:
+    groups: dict[str, tuple[str, ...]] = {}
+    for provider in providers:
+        configured = configured_group_members(registry, provider)
+        if len(configured) > 1:
+            configured_set = set(configured)
+            members = tuple(item for item in providers if item in configured_set)
+            groups["|".join(sorted(configured))] = members
+    return groups
+
+
 def _apply_provider_changes(connection, source, destination, job, metrics, expected):
     work = job["work"]
     removed = [key for key, value in work.items() if value in (Operation.SCOPED_UPDATE, Operation.REMOVE_SOURCE)]
@@ -1003,14 +2719,93 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
             """, (provider,)).fetchone():
                 raise BuildBlocked(f"{provider}: scoped writes require verified temporal operator preparation")
     registry = source_registry(REPO)
-    changed_groups = {
-        configured_group_members(registry, provider)
-        for provider in set(removed) | set(imported)
-        if len(configured_group_members(registry, provider)) > 1
-    }
+    changed_groups = set(_atomic_merge_groups(imported, registry).values())
     metrics["before"] = database_stats(connection)
     metrics["baseline_bytes"] = source.stat().st_size
-    original_touched = owned_count(connection, removed)
+    stored_window = dict(connection.execute(
+        "SELECT key, value FROM metadata WHERE key IN ('validFrom', 'validThrough')"
+    ))
+    previous_database_window = (
+        {"validFrom": stored_window["validFrom"], "validThrough": stored_window["validThrough"]}
+        if set(stored_window) == {"validFrom", "validThrough"}
+        else None
+    )
+    prepared_mode = bool(job.get("preparedProviderDatabases"))
+    atomic_group_providers = {
+        provider for group in changed_groups for provider in group
+    }
+    delta_candidates = {
+        provider for provider in imported
+        if work.get(provider) == Operation.SCOPED_UPDATE and provider in removed
+    }
+    delta_providers = set(delta_candidates) if prepared_mode else (
+        delta_candidates - atomic_group_providers
+    )
+    metrics["deltaFallbackReasons"] = {
+        provider: "atomic-merge-group-requires-cross-provider-row-comparison"
+        for provider in imported if provider in atomic_group_providers
+    }
+    if prepared_mode:
+        for group in changed_groups:
+            if set(group) <= delta_providers:
+                for provider in group:
+                    metrics["deltaFallbackReasons"].pop(provider, None)
+            else:
+                delta_providers.difference_update(group)
+    prepared_delta_providers = set(delta_providers) if prepared_mode else set()
+    shared_ownership = job.get("sharedOwnershipProviders", [])
+    if prepared_delta_providers and job.get("preparedOwnershipPreflight") is not True:
+        raise BuildBlocked("prepared scoped update is missing ownership preflight")
+    if not isinstance(shared_ownership, list) or any(
+        not isinstance(provider, str) for provider in shared_ownership
+    ):
+        raise BuildBlocked("prepared shared ownership result is malformed")
+    unsafe_shared = set(shared_ownership) & prepared_delta_providers
+    for group in changed_groups:
+        if set(group) & unsafe_shared:
+            unsafe_shared.update(group)
+    for provider in sorted(unsafe_shared):
+        delta_providers.discard(provider)
+        prepared_delta_providers.discard(provider)
+        if provider in atomic_group_providers:
+            metrics["deltaFallbackReasons"][provider] = (
+                "merge-group-identifiers-overlap-outside-the-atomic-group"
+            )
+        else:
+            metrics["deltaFallbackReasons"][provider] = (
+                "existing-shared-identifiers-require-cross-provider-row-comparison"
+            )
+    prepared_delta_entries = [
+        entry for mapping in (
+            job.get("preparedStopTimesDeltaByProvider", {}),
+            job.get("preparedStopTimesDeltaGroups", {}),
+        )
+        for entry in mapping.values()
+        if isinstance(entry, dict)
+        and set(entry.get("members", ())) <= prepared_delta_providers
+    ]
+    staged_delta_members = {
+        provider for entry in prepared_delta_entries
+        for provider in entry.get("members", ())
+    }
+    if prepared_delta_providers and staged_delta_members != prepared_delta_providers:
+        raise BuildBlocked("prepared scoped update is missing a provider data delta")
+    prepared_delta_metrics_active = bool(prepared_mode and prepared_delta_providers)
+    prepared_old_rows = sum(
+        int(entry.get("metrics", {}).get("oldRows", 0))
+        for entry in prepared_delta_entries
+    )
+    prepared_incoming_rows = sum(
+        int(entry.get("metrics", {}).get("incomingRows", 0))
+        for entry in prepared_delta_entries
+    )
+    fallback_removed = [
+        provider for provider in removed if provider not in prepared_delta_providers
+    ]
+    original_touched = (
+        prepared_old_rows + owned_count(connection, fallback_removed)
+        if prepared_delta_metrics_active else owned_count(connection, removed)
+    )
     if "germany" in job["adapters"]:
         job["adapters"]["germany"]["explicitModeCities"] = [
             city for (city,) in connection.execute(
@@ -1023,26 +2818,288 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
         raise BuildBlocked("structural scope lacks verified provider ownership")
     connection.execute("CREATE TEMP TABLE phase3_stops(stop_id TEXT PRIMARY KEY) WITHOUT ROWID")
     connection.execute("CREATE TEMP TABLE phase3_agencies(agency_id TEXT PRIMARY KEY) WITHOUT ROWID")
+    connection.execute(
+        """CREATE TEMP TABLE phase3_stop_time_scope (
+            provider_id TEXT NOT NULL,
+            trip_id TEXT NOT NULL,
+            PRIMARY KEY(provider_id, trip_id)
+        ) WITHOUT ROWID"""
+    )
+    for provider in sorted(delta_providers - prepared_delta_providers):
+        connection.execute(
+            """INSERT INTO phase3_stop_time_scope(provider_id, trip_id)
+               SELECT ?, key_1 FROM provider_entities
+               WHERE provider_id=? AND entity_type='trips'""",
+            (provider, provider),
+        )
     if not connection.in_transaction:
         connection.execute("BEGIN IMMEDIATE")
+    connection.execute("""CREATE TEMP TABLE phase3_old_entities (
+        entity_type TEXT NOT NULL, provider_id TEXT NOT NULL,
+        key_1 TEXT NOT NULL, key_2 TEXT NOT NULL, key_3 TEXT NOT NULL,
+        PRIMARY KEY(entity_type,provider_id,key_1,key_2,key_3)
+    ) WITHOUT ROWID""")
+    connection.execute(
+        """CREATE INDEX temp.phase3_old_entities_by_identity
+           ON phase3_old_entities(entity_type,key_1,key_2,key_3,provider_id)"""
+    )
+    connection.execute(
+        "CREATE TEMP TABLE phase3_old_routes(route_id TEXT PRIMARY KEY) WITHOUT ROWID"
+    )
+    if prepared_delta_providers:
+        for entry in prepared_delta_entries:
+            delta_path = Path(str(entry.get("path") or ""))
+            if identity(delta_path) != tuple(entry.get("identity", ())):
+                raise BuildBlocked("prepared ownership delta changed before the SQLite write")
+            with closing(open_readonly(delta_path)) as staged:
+                deleted_entities = staged.execute(
+                    'SELECT entity_type,provider_id,key_1,key_2,key_3 '
+                    'FROM "ownership_delta_provider_entities" '
+                    "WHERE operation='delete'"
+                )
+                connection.executemany(
+                    "INSERT OR IGNORE INTO temp.phase3_old_entities VALUES (?,?,?,?,?)",
+                    deleted_entities,
+                )
+                old_routes = staged.execute(
+                    'SELECT route_id FROM "ownership_old_routes"'
+                )
+                connection.executemany(
+                    "INSERT OR IGNORE INTO temp.phase3_old_routes VALUES (?)",
+                    old_routes,
+                )
+                old_agencies = staged.execute(
+                    'SELECT agency_id FROM "ownership_old_route_agencies"'
+                )
+                connection.executemany(
+                    "INSERT OR IGNORE INTO temp.phase3_agencies VALUES (?)",
+                    old_agencies,
+                )
+        connection.execute(
+            """INSERT OR IGNORE INTO temp.phase3_stops
+               SELECT key_1 FROM temp.phase3_old_entities
+               WHERE entity_type='raw_stops'"""
+        )
     for provider in removed:
-        track_keys(connection, provider)
+        if provider not in prepared_delta_providers:
+            track_keys(connection, provider)
     with timed(metrics, "delete"):
         for provider in removed:
-            delete_provider_data(connection, [provider], bounded_foreign=True)
+            if provider in prepared_delta_providers:
+                # Preserve published service dates until the prepared calendar
+                # delta proves they need refresh. The unchanged-calendar case is
+                # common and should not delete/reinsert every active date.
+                continue
+            else:
+                delete_provider_data(
+                    connection,
+                    [provider],
+                    bounded_foreign=True,
+                    preserve_stop_times=provider in delta_providers,
+                )
             for (table,) in connection.execute(
                 "SELECT name FROM sqlite_temp_schema WHERE type='table' AND name GLOB 'scoped_*'"
             ).fetchall():
                 connection.execute(f'DROP TABLE temp."{table}"')
-    after_delete = owned_count(connection, removed)
+    fallback_delta_providers = sorted(delta_providers - prepared_delta_providers)
+    if prepared_delta_metrics_active:
+        after_delete = prepared_old_rows + owned_count(connection, fallback_delta_providers)
+    else:
+        fully_removed = [provider for provider in removed if provider not in delta_providers]
+        after_delete = owned_count(connection, fully_removed)
+        for provider in delta_providers:
+            after_delete += connection.execute(
+                """SELECT count(*) FROM stop_times
+                   WHERE trip_id IN (
+                       SELECT trip_id FROM phase3_stop_time_scope WHERE provider_id=?
+                   )""",
+                (provider,),
+            ).fetchone()[0]
     connection.execute("""CREATE TEMP TRIGGER phase3_agency_collision BEFORE INSERT ON main.agencies
         WHEN EXISTS (SELECT 1 FROM agencies a WHERE a.agency_id=NEW.agency_id AND a.agency_name<>NEW.agency_name)
-         AND EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=NEW.agency_id)
+         AND EXISTS (SELECT 1 FROM routes r WHERE r.agency_id=NEW.agency_id
+             AND NOT EXISTS (SELECT 1 FROM temp.phase3_old_routes old
+                 WHERE old.route_id=r.route_id))
         BEGIN SELECT RAISE(ABORT, 'agency ID collision with retained routes'); END""")
+    stop_times_delta_metrics: dict[str, dict[str, int]] = {}
+    prepared_calendar_refresh: set[str] = set()
     with timed(metrics, "import"):
-        for key, adapter in job["adapters"].items():
-            import_provider(connection, key, adapter, destination.parent)
-            track_keys(connection, key, agencies=False)
+        prepared_databases = job.get("preparedProviderDatabases")
+        stop_time_deltas = job.get("preparedStopTimesDeltaByProvider", {})
+        stop_time_group_deltas = job.get("preparedStopTimesDeltaGroups", {})
+        if not isinstance(stop_time_deltas, dict) or not isinstance(stop_time_group_deltas, dict):
+            raise BuildBlocked("prepared stop-time delta maps are malformed")
+        grouped_stop_time_providers = {
+            provider
+            for entry in stop_time_group_deltas.values()
+            if isinstance(entry, dict)
+            for provider in entry.get("members", ())
+        }
+        if prepared_databases:
+            if not isinstance(prepared_databases, dict) or set(prepared_databases) != set(job["adapters"]):
+                raise BuildBlocked("prepared provider database set does not match the update plan")
+            for key, entry in prepared_databases.items():
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    raise BuildBlocked(f"{key}: prepared provider input descriptor is invalid")
+                prepared_path = Path(entry["path"])
+                if identity(prepared_path) != tuple(entry.get("identity", ())):
+                    raise BuildBlocked(f"{key}: prepared provider input changed before the SQLite write")
+                stop_times_delta = stop_time_deltas.get(key)
+                if key in prepared_delta_providers and key not in grouped_stop_time_providers:
+                    if not isinstance(stop_times_delta, dict):
+                        raise BuildBlocked(f"{key}: prepared stop-time delta descriptor is missing")
+                    if identity(Path(str(stop_times_delta.get("path") or ""))) != tuple(
+                        stop_times_delta.get("identity", ())
+                    ):
+                        raise BuildBlocked(f"{key}: prepared stop-time delta changed before the SQLite write")
+                with closing(open_readonly(prepared_path)) as prepared:
+                    provider_table_changes = _apply_prepared_provider(
+                        connection,
+                        prepared,
+                        key,
+                        delta=key in prepared_delta_providers,
+                        stop_times_delta=stop_times_delta,
+                        defer_stop_times=key in prepared_delta_providers,
+                        defer_structural=key in prepared_delta_providers,
+                        defer_ownership=key in prepared_delta_providers,
+                    )
+                metrics.setdefault("providerTableChanges", {})[key] = provider_table_changes
+                if key in delta_providers:
+                    stop_times_delta_metrics[key] = provider_table_changes["stop_times"]
+                    if any(
+                        provider_table_changes[table]["rowsChanged"]
+                        for table in ("calendar", "calendar_dates")
+                    ):
+                        prepared_calendar_refresh.add(key)
+                if key not in prepared_delta_providers:
+                    track_keys(connection, key, agencies=False)
+            for provider, entry in sorted(stop_time_deltas.items()):
+                if provider not in prepared_delta_providers:
+                    continue
+                structural_metrics = entry.get("metrics", {}).get("structuralTables")
+                if not isinstance(structural_metrics, dict):
+                    raise BuildBlocked(f"{provider}: prepared structural delta metrics are missing")
+                provider_changes = metrics.setdefault("providerTableChanges", {}).setdefault(
+                    provider, {}
+                )
+                for table, (_entity_type, key_columns) in {
+                    "agencies": ("agencies", ("agency_id",)),
+                    **{table: (entity_type, key_columns)
+                       for table, entity_type, key_columns in _PREPARED_PROVIDER_TABLES},
+                }.items():
+                    counts = structural_metrics.get(table)
+                    if not isinstance(counts, dict):
+                        raise BuildBlocked(f"{provider}: structural delta is missing for {table}")
+                    provider_changes[table] = _apply_prepared_structural_table_delta(
+                        connection, Path(entry["path"]), table, key_columns, counts,
+                    )
+                with closing(open_readonly(Path(entry["path"]))) as staged:
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO temp.phase3_stops VALUES (?)",
+                        staged.execute(
+                            'SELECT stop_id FROM "structural_delta_raw_stops"'
+                        ),
+                    )
+                ownership_metrics = entry.get("metrics", {}).get("ownershipTables")
+                if not isinstance(ownership_metrics, dict):
+                    raise BuildBlocked(f"{provider}: prepared ownership delta metrics are missing")
+                provider_changes["ownership"] = _apply_prepared_ownership_delta(
+                    connection, Path(entry["path"]), ownership_metrics,
+                )
+                stop_time_metrics = entry.get("metrics", {})
+                stop_time_changes = _apply_prepared_stop_times_delta(
+                    connection, Path(entry["path"]), (provider,), stop_time_metrics,
+                )
+                provider_changes["stop_times"] = stop_time_changes
+                stop_times_delta_metrics[provider] = stop_time_changes
+                if any(
+                    provider_changes[table]["rowsChanged"]
+                    for table in ("calendar", "calendar_dates")
+                ):
+                    prepared_calendar_refresh.add(provider)
+            for group_key, entry in sorted(stop_time_group_deltas.items()):
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    raise BuildBlocked(f"{group_key}: prepared merge-group stop-time delta is invalid")
+                delta_path = Path(entry["path"])
+                if identity(delta_path) != tuple(entry.get("identity", ())):
+                    raise BuildBlocked(f"{group_key}: prepared merge-group stop-time delta changed")
+                members = tuple(entry.get("members", ()))
+                if not members or not set(members) <= prepared_delta_providers:
+                    raise BuildBlocked(f"{group_key}: prepared merge-group delta closure is incomplete")
+                structural_metrics = entry.get("metrics", {}).get("structuralTables")
+                if not isinstance(structural_metrics, dict):
+                    raise BuildBlocked(f"{group_key}: prepared structural delta metrics are missing")
+                structural_changes = {}
+                for table, (_entity_type, key_columns) in {
+                    "agencies": ("agencies", ("agency_id",)),
+                    **{table: (entity_type, key_columns)
+                       for table, entity_type, key_columns in _PREPARED_PROVIDER_TABLES},
+                }.items():
+                    counts = structural_metrics.get(table)
+                    if not isinstance(counts, dict):
+                        raise BuildBlocked(f"{group_key}: structural delta is missing for {table}")
+                    structural_changes[table] = _apply_prepared_structural_table_delta(
+                        connection, delta_path, table, key_columns, counts,
+                    )
+                group_metrics = metrics.setdefault("mergeGroupTableChanges", {}).setdefault(
+                    group_key, {"members": list(members)}
+                )
+                group_metrics["tables"] = structural_changes
+                with closing(open_readonly(delta_path)) as staged:
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO temp.phase3_stops VALUES (?)",
+                        staged.execute(
+                            'SELECT stop_id FROM "structural_delta_raw_stops"'
+                        ),
+                    )
+                ownership_metrics = entry.get("metrics", {}).get("ownershipTables")
+                if not isinstance(ownership_metrics, dict):
+                    raise BuildBlocked(f"{group_key}: prepared ownership delta metrics are missing")
+                group_metrics["ownership"] = _apply_prepared_ownership_delta(
+                    connection, delta_path, ownership_metrics,
+                )
+                group_changes = _apply_prepared_stop_times_delta(
+                    connection, delta_path, members, entry.get("metrics", {})
+                )
+                group_metrics["stop_times"] = group_changes
+                stop_times_delta_metrics[group_key] = group_changes
+                if any(
+                    structural_changes[table]["rowsChanged"]
+                    for table in ("calendar", "calendar_dates")
+                ):
+                    prepared_calendar_refresh.update(members)
+        else:
+            for key, adapter in job["adapters"].items():
+                provider_delta_metrics: dict[str, int] = {}
+                import_provider(
+                    connection,
+                    key,
+                    adapter,
+                    destination.parent,
+                    delta_stop_times=key in delta_providers,
+                    stop_times_delta_metrics=provider_delta_metrics,
+                )
+                if key in delta_providers:
+                    stop_times_delta_metrics[key] = provider_delta_metrics
+                track_keys(connection, key, agencies=False)
+    if prepared_delta_providers and job.get("preparedProviderDatabases"):
+        stale_rows_removed = _remove_stale_delta_provider_rows(connection)
+        metrics["staleProviderRowsRemoved"] = stale_rows_removed
+        prepared_calendar_refresh.update(
+            provider for provider in prepared_delta_providers
+            if stale_rows_removed.get("calendar", 0)
+            or stale_rows_removed.get("calendar_dates", 0)
+        )
+        for provider in sorted(prepared_calendar_refresh):
+            connection.execute("""DELETE FROM active_services
+                WHERE service_id IN (
+                    SELECT key_1 FROM temp.phase3_old_entities
+                    WHERE provider_id=? AND entity_type IN ('calendar','calendar_dates')
+                    UNION
+                    SELECT key_1 FROM provider_entities
+                    WHERE provider_id=? AND entity_type IN ('calendar','calendar_dates'))""",
+                (provider, provider),
+            )
     provider_inputs = job.get("providerInputs", {})
     if not isinstance(provider_inputs, dict) or set(provider_inputs) - set(imported):
         raise BuildBlocked("provider input receipts do not match imported providers")
@@ -1056,20 +3113,43 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
             (f"providerInput:{provider}", encoded),
         )
     with timed(metrics, "derived"):
-        for provider in imported:
-            duplicates = connection.execute(
-                """SELECT 1 FROM stop_times WHERE trip_id IN (
-                    SELECT key_1 FROM provider_entities WHERE entity_type='trips' AND provider_id=?)
-                    GROUP BY trip_id, stop_sequence HAVING count(*)>1 LIMIT 1""", (provider,),
-            ).fetchone()
-            if duplicates:
-                raise BuildBlocked(f"{provider}: duplicate stop sequence in imported trip")
         if removed or imported:
             connection.execute("""UPDATE raw_stops SET canonical_stop_id=COALESCE(
                 (SELECT p.stop_id FROM raw_stops p WHERE p.stop_id=raw_stops.parent_station), stop_id)
-                WHERE stop_id IN (SELECT stop_id FROM phase3_stops)
-                   OR parent_station IN (SELECT stop_id FROM phase3_stops)""")
-            update_terminal_stops(connection, imported, commit=False)
+                WHERE (stop_id IN (SELECT stop_id FROM phase3_stops)
+                   OR parent_station IN (SELECT stop_id FROM phase3_stops))
+                  AND canonical_stop_id IS NOT COALESCE(
+                    (SELECT p.stop_id FROM raw_stops p WHERE p.stop_id=raw_stops.parent_station), stop_id)""")
+            full_terminal_providers = [
+                provider for provider in imported
+                if provider not in prepared_delta_providers
+            ]
+            if full_terminal_providers:
+                update_terminal_stops(
+                    connection, full_terminal_providers, commit=False
+                )
+            changed_terminal_trip_ids: set[str] = set()
+            for entry in (
+                *job.get("preparedStopTimesDeltaByProvider", {}).values(),
+                *job.get("preparedStopTimesDeltaGroups", {}).values(),
+            ):
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    continue
+                with closing(open_readonly(Path(entry["path"]))) as staged:
+                    for table in (
+                        "stop_times_updates", "stop_times_inserts", "stop_times_deletes",
+                    ):
+                        changed_terminal_trip_ids.update(
+                            str(row[0]) for row in staged.execute(
+                                f'SELECT DISTINCT trip_id FROM "{table}"'
+                            )
+                        )
+            if changed_terminal_trip_ids:
+                update_terminal_stops(
+                    connection,
+                    trip_ids=changed_terminal_trip_ids,
+                    commit=False,
+                )
             cities.update(touched_ids(connection, imported))
             for city in cities:
                 modes = connection.execute(
@@ -1085,11 +3165,31 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
                 if not set(configured_members) <= set(removed) | set(imported):
                     raise BuildBlocked("candidate merge-group operation is incomplete")
     with timed(metrics, "calendar"):
+        calendar_changed_services = {}
         for provider, adapter in job.get("calendarAdapters", {}).items():
-            import_provider_calendar(connection, provider, adapter)
+            calendar_changed_services[provider] = import_provider_calendar(
+                connection, provider, adapter
+            )
+        calendar_updates = {}
         for provider, window in job["windows"].items():
-            update_window(connection, provider, window, job.get("calendarEvidence", {}).get(provider),
-                          commit=False)
+            window_metrics = {}
+            imported_full = provider in imported and provider not in prepared_delta_providers
+            previous_window = None if imported_full else previous_database_window
+            update_window(
+                connection,
+                provider,
+                window,
+                job.get("calendarEvidence", {}).get(provider),
+                commit=False,
+                previous_window=previous_window,
+                reprocess_existing_dates=(
+                    bool(calendar_changed_services.get(provider))
+                    or provider in prepared_calendar_refresh
+                ),
+                update_metrics=window_metrics,
+            )
+            calendar_updates[provider] = window_metrics
+        metrics["calendarUpdates"] = calendar_updates
     connection.executemany("""INSERT INTO metadata(key,value) VALUES(?,?)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
          (("releaseID", job["releaseID"]), ("databaseVersion", job["databaseVersion"]),
@@ -1116,12 +3216,23 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
                 (("validFrom", window["validFrom"]), ("validThrough", window["validThrough"])))
     metrics["after"] = database_stats(connection)
+    imported_stop_time_rows = (
+        prepared_incoming_rows + sum(
+            int(metrics.get("providerTableChanges", {}).get(provider, {})
+                .get("stop_times", {}).get("rowsChanged", 0))
+            for provider in imported if provider not in prepared_delta_providers
+        )
+        if prepared_delta_metrics_active else owned_count(connection, imported)
+    )
     metrics["rows"] = {
         "provider_stop_times_before": original_touched,
         "provider_stop_times_after_delete": after_delete,
-        "provider_stop_times_after_import": owned_count(connection, imported),
-        "deleted_stop_times": max(0, original_touched - after_delete),
-        "inserted_stop_times": owned_count(connection, imported),
+        "provider_stop_times_after_import": imported_stop_time_rows,
+        "deleted_stop_times": max(0, original_touched - after_delete)
+        + sum(item.get("rowsDeleted", 0) for item in stop_times_delta_metrics.values()),
+        "inserted_stop_times": imported_stop_time_rows,
+        "stop_times_delta": stop_times_delta_metrics,
+        "provider_table_changes": metrics.get("providerTableChanges", {}),
     }
 
 
@@ -1159,6 +3270,186 @@ def execute_native_candidate(
     validate_group_operation_closure(work, source_registry(REPO))
     metrics = {"seconds": {}}
     database = candidate / DATABASE
+    prepared_paths: dict[str, Path] = {}
+    stop_time_delta_paths: set[Path] = set()
+    temporary_workspace = None
+    if changes:
+        preparation_workspace = job.get("preparationWorkspace")
+        if preparation_workspace is None:
+            temporary_workspace = tempfile.TemporaryDirectory(
+                prefix="native-provider-preparation-", dir=str(candidate.parent)
+            )
+            preparation_workspace = temporary_workspace.name
+        try:
+            preparation_started = time.monotonic()
+            prepared_paths = prepare_provider_datasets(job, Path(preparation_workspace))
+            scoped_delta_providers = {
+                provider for provider in job["adapters"]
+                if job["work"].get(provider) == Operation.SCOPED_UPDATE
+            }
+            registry = source_registry(REPO)
+            merge_groups = _atomic_merge_groups(job["adapters"], registry)
+            merge_group_members = {
+                provider: members
+                for members in merge_groups.values()
+                for provider in members
+            }
+            ownership_preflight_started = time.monotonic()
+            shared_ownership = _validate_prepared_provider_collisions(
+                database,
+                prepared_paths,
+                scoped_delta_providers=scoped_delta_providers,
+                merge_group_members=merge_group_members,
+            )
+            metrics["seconds"]["ownership_preflight"] = (
+                time.monotonic() - ownership_preflight_started
+            )
+            job["sharedOwnershipProviders"] = sorted(shared_ownership)
+            job["preparedOwnershipPreflight"] = True
+            unsafe = set(shared_ownership)
+            for members in merge_groups.values():
+                if set(members) & unsafe:
+                    unsafe.update(members)
+            prepared_delta_providers = scoped_delta_providers - unsafe
+            for members in merge_groups.values():
+                if not set(members) <= scoped_delta_providers:
+                    prepared_delta_providers.difference_update(members)
+            job["preparedDeltaProviders"] = sorted(prepared_delta_providers)
+            metrics["preparedDeltaProviders"] = sorted(prepared_delta_providers)
+            metrics["preparedSharedOwnershipProviders"] = sorted(shared_ownership)
+            metrics["preparedAtomicMergeGroups"] = {
+                key: list(members) for key, members in merge_groups.items()
+            }
+
+            prepared_provider_bytes = sum(
+                path.stat().st_blocks * 512 for path in prepared_paths.values()
+            )
+            maximum_staging_bytes = int(job.get("maximumStagingBytes", 70 * GIB))
+            minimum_free_bytes = int(job.get("minimumFreeBytes", MINIMUM_FREE_GIB * GIB))
+            current_reserved_staging_bytes = prepared_provider_bytes
+            peak_preparation_staging_bytes = prepared_provider_bytes
+            stop_times_delta_started = time.monotonic()
+            single_deltas: dict[str, dict] = {}
+            group_deltas: dict[str, dict] = {}
+            grouped_provider_ids = {
+                provider
+                for key, members in merge_groups.items()
+                if set(members) <= prepared_delta_providers
+                for provider in members
+            }
+            for key, members in merge_groups.items():
+                if not set(members) <= prepared_delta_providers:
+                    continue
+                delta_path = Path(preparation_workspace) / (
+                    "native-stop-times-delta-" + uuid.uuid4().hex + ".sqlite"
+                )
+                stop_time_delta_paths.add(delta_path)
+                delta_metrics = _prepare_stop_times_delta(
+                    database,
+                    prepared_paths,
+                    members,
+                    delta_path,
+                    data_root=Path(root),
+                    reserved_staging_bytes=current_reserved_staging_bytes,
+                    maximum_staging_bytes=maximum_staging_bytes,
+                    minimum_free_bytes=minimum_free_bytes,
+                )
+                delta_bytes = delta_metrics["deltaAllocatedBytes"]
+                peak_preparation_staging_bytes = max(
+                    peak_preparation_staging_bytes,
+                    current_reserved_staging_bytes + delta_metrics["peakStagingBytes"],
+                )
+                current_reserved_staging_bytes += delta_bytes
+                group_deltas[key] = {
+                    "path": str(delta_path),
+                    "identity": list(identity(delta_path)),
+                    "members": list(members),
+                    "metrics": delta_metrics,
+                }
+            for provider in sorted(prepared_delta_providers - grouped_provider_ids):
+                delta_path = Path(preparation_workspace) / (
+                    "native-stop-times-delta-" + uuid.uuid4().hex + ".sqlite"
+                )
+                stop_time_delta_paths.add(delta_path)
+                delta_metrics = _prepare_stop_times_delta(
+                    database,
+                    prepared_paths,
+                    (provider,),
+                    delta_path,
+                    data_root=Path(root),
+                    reserved_staging_bytes=current_reserved_staging_bytes,
+                    maximum_staging_bytes=maximum_staging_bytes,
+                    minimum_free_bytes=minimum_free_bytes,
+                )
+                delta_bytes = delta_metrics["deltaAllocatedBytes"]
+                peak_preparation_staging_bytes = max(
+                    peak_preparation_staging_bytes,
+                    current_reserved_staging_bytes + delta_metrics["peakStagingBytes"],
+                )
+                current_reserved_staging_bytes += delta_bytes
+                single_deltas[provider] = {
+                    "path": str(delta_path),
+                    "identity": list(identity(delta_path)),
+                    "members": [provider],
+                    "metrics": delta_metrics,
+                }
+            metrics["seconds"]["provider_data_delta_preparation"] = (
+                time.monotonic() - stop_times_delta_started
+            )
+            metrics["preparedStopTimesDeltaCounts"] = {
+                key: {
+                    metric: count for metric, count in value["metrics"].items()
+                    if metric not in {"structuralTables", "ownershipTables"}
+                }
+                for key, value in {**single_deltas, **group_deltas}.items()
+            }
+            metrics["preparedProviderTableDeltaCounts"] = {
+                key: value["metrics"].get("structuralTables", {})
+                for key, value in {**single_deltas, **group_deltas}.items()
+            }
+            metrics["preparedOwnershipTableDeltaCounts"] = {
+                key: value["metrics"].get("ownershipTables", {})
+                for key, value in {**single_deltas, **group_deltas}.items()
+            }
+            job["preparedStopTimesDeltaByProvider"] = single_deltas
+            job["preparedStopTimesDeltaGroups"] = group_deltas
+            job["preparedMergeGroups"] = {
+                key: list(members) for key, members in merge_groups.items()
+            }
+            prepared_allocated_bytes = sum(
+                path.stat().st_blocks * 512 for path in prepared_paths.values()
+            ) + sum(
+                path.stat().st_blocks * 512
+                for path in stop_time_delta_paths if path.exists()
+            )
+            available_bytes = free_bytes(root)
+            if prepared_allocated_bytes > maximum_staging_bytes:
+                raise BuildBlocked("prepared provider data exceeds the remaining incremental disk budget")
+            if available_bytes < minimum_free_bytes + 5 * GIB:
+                raise BuildBlocked("provider preparation reached the protected free-space reserve")
+            job["maximumStagingBytes"] = maximum_staging_bytes - prepared_allocated_bytes
+            metrics["seconds"]["provider_preparation"] = time.monotonic() - preparation_started
+            metrics["prepared_provider_allocated_bytes"] = prepared_allocated_bytes
+            metrics["prepared_staging_peak_bytes"] = max(
+                peak_preparation_staging_bytes, prepared_allocated_bytes
+            )
+        except BaseException:
+            for delta_path in stop_time_delta_paths:
+                for suffix in (
+                    "", "-wal", "-shm", "-journal", ".winners.sqlite",
+                    ".winners.sqlite-wal", ".winners.sqlite-shm", ".winners.sqlite-journal",
+                ):
+                    delta_path.with_name(delta_path.name + suffix).unlink(missing_ok=True)
+            for prepared_path in prepared_paths.values():
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    prepared_path.with_name(prepared_path.name + suffix).unlink(missing_ok=True)
+            if temporary_workspace is not None:
+                temporary_workspace.cleanup()
+            raise
+        job["preparedProviderDatabases"] = {
+            provider: {"path": str(path), "identity": list(identity(path))}
+            for provider, path in prepared_paths.items()
+        }
 
     def apply(connection):
         expected = schema(connection)
@@ -1176,35 +3467,48 @@ def execute_native_candidate(
             provider_ids=changes | calendar,
         )
 
-    if allow_active:
-        expected_identity = job.get("baselineIdentity")
-        expected_metadata = job.get("baselineManifestRecord")
-        if not isinstance(expected_identity, (list, tuple)) or not isinstance(expected_metadata, dict):
-            raise BuildBlocked("active native update lacks pinned baseline evidence")
-        if job.get("baselineReleaseID") != candidate.name:
-            raise BuildBlocked("active native update release identity changed")
-        expected = {
-            "databaseIdentity": list(expected_identity),
-            "releaseMetadata": expected_metadata,
-        }
-        if job.get("legacyFreshness") is not None:
-            expected["legacyFreshness"] = job["legacyFreshness"]
-        journal = apply_active_update(
+    try:
+        if allow_active:
+            expected_identity = job.get("baselineIdentity")
+            expected_metadata = job.get("baselineManifestRecord")
+            if not isinstance(expected_identity, (list, tuple)) or not isinstance(expected_metadata, dict):
+                raise BuildBlocked("active native update lacks pinned baseline evidence")
+            if job.get("baselineReleaseID") != candidate.name:
+                raise BuildBlocked("active native update release identity changed")
+            expected = {
+                "databaseIdentity": list(expected_identity),
+                "releaseMetadata": expected_metadata,
+            }
+            if job.get("legacyFreshness") is not None:
+                expected["legacyFreshness"] = job["legacyFreshness"]
+            journal = apply_active_update(
+                root, candidate, operation_id, [], replacements,
+                estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
+                maximum_staging_bytes=job.get("maximumStagingBytes"),
+                scoped_validation=True, metrics=metrics, reseal_evidence=job.get("resealEvidence"),
+                expected_active_baseline=expected,
+            )
+            return {"status": "ACTIVE_UPDATED", "journal": str(journal), "metrics": metrics}
+
+        journal = apply_candidate_update(
             root, candidate, operation_id, [], replacements,
             estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
             maximum_staging_bytes=job.get("maximumStagingBytes"),
-            scoped_validation=True, metrics=metrics, reseal_evidence=job.get("resealEvidence"),
-            expected_active_baseline=expected,
+            scoped_validation=True, metrics=metrics,
         )
-        return {"status": "ACTIVE_UPDATED", "journal": str(journal), "metrics": metrics}
-
-    journal = apply_candidate_update(
-        root, candidate, operation_id, [], replacements,
-        estimated_journal_bytes=job["estimatedJournalBytes"], apply_rows=apply,
-        maximum_staging_bytes=job.get("maximumStagingBytes"),
-        scoped_validation=True, metrics=metrics,
-    )
-    return {"status": "CANDIDATE_UPDATED", "journal": str(journal), "metrics": metrics}
+        return {"status": "CANDIDATE_UPDATED", "journal": str(journal), "metrics": metrics}
+    finally:
+        for delta_path in stop_time_delta_paths:
+            for suffix in (
+                "", "-wal", "-shm", "-journal", ".winners.sqlite",
+                ".winners.sqlite-wal", ".winners.sqlite-shm", ".winners.sqlite-journal",
+            ):
+                delta_path.with_name(delta_path.name + suffix).unlink(missing_ok=True)
+        for prepared_path in prepared_paths.values():
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                prepared_path.with_name(prepared_path.name + suffix).unlink(missing_ok=True)
+        if temporary_workspace is not None:
+            temporary_workspace.cleanup()
 
 
 def build_database(source: Path, destination: Path, job: dict) -> dict:

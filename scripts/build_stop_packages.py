@@ -2088,7 +2088,7 @@ def build_vbb_city_network_index(
             stop_time["stopID"] for trip in trips for stop_time in trip["stopTimes"]
         }
         compact_stops = []
-        for stop_id in package_stop_ids:
+        for stop_id in sorted(package_stop_ids):
             row = stops.get(str(stop_id))
             if not row:
                 continue
@@ -2101,7 +2101,8 @@ def build_vbb_city_network_index(
                 })
             except (KeyError, ValueError):
                 continue
-        payload = {"version": date.today().isoformat(), "stops": compact_stops, "trips": trips}
+        service_day = f"{key[:4]}-{key[4:6]}-{key[6:8]}"
+        payload = {"version": service_day, "stops": compact_stops, "trips": trips}
         encoded_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         for transit_output in transit_outputs:
             (transit_output / f"{key}.json").write_text(

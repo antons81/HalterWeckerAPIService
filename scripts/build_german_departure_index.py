@@ -16,15 +16,17 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 if __package__:
-    from .build_stop_packages import load_gtfs_archive, normalized
+    from .build_stop_packages import load_gtfs_archive
     from .gtfs_csv import normalized_dict_reader
-    from .static_departures_ownership import ensure_ownership_schema, register_entities
     from .gtfs_stop_metadata import display_stop_metadata
+    from .pipeline_observability import emit_event
+    from .static_departures_ownership import ensure_ownership_schema, register_entities
 else:
-    from build_stop_packages import load_gtfs_archive, normalized
+    from build_stop_packages import load_gtfs_archive
     from gtfs_csv import normalized_dict_reader
-    from static_departures_ownership import ensure_ownership_schema, register_entities
     from gtfs_stop_metadata import display_stop_metadata
+    from pipeline_observability import emit_event
+    from static_departures_ownership import ensure_ownership_schema, register_entities
 
 
 SCHEMA_VERSION = 1
@@ -271,6 +273,8 @@ def populate_gtfs(
     provider_id: str = DEFAULT_PROVIDER_ID,
     stage_runner: ImportStageRunner | None = None,
     commit: bool = True,
+    delta_stop_times: bool = False,
+    stop_times_delta_metrics: dict[str, int] | None = None,
 ) -> None:
     required = {"stops.txt", "routes.txt", "trips.txt", "stop_times.txt"}
     missing = required - set(archive.namelist())
@@ -553,6 +557,103 @@ def populate_gtfs(
     def import_stop_times() -> int:
         batch: list[tuple[str, str, str, str, int, int]] = []
         imported_rows = 0
+        updated_rows = 0
+        inserted_rows = 0
+        deleted_rows = 0
+        last_reported_rows = 0
+        started_at = time.monotonic()
+        last_reported_at = started_at
+        delta_batch_size = 20_000
+
+        if delta_stop_times:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_temp_schema WHERE type='table' AND name='phase3_stop_time_scope'"
+            ).fetchone():
+                raise ValueError("Incremental stop-time scope is unavailable.")
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS phase3_incoming_stop_times (
+                    provider_id TEXT NOT NULL,
+                    trip_id TEXT NOT NULL,
+                    raw_stop_id TEXT NOT NULL,
+                    arrival_time TEXT NOT NULL,
+                    departure_time TEXT NOT NULL,
+                    departure_seconds INTEGER NOT NULL,
+                    stop_sequence INTEGER NOT NULL,
+                    PRIMARY KEY(provider_id, trip_id, stop_sequence)
+                ) WITHOUT ROWID"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS phase3_seen_stop_time_keys (
+                    provider_id TEXT NOT NULL,
+                    trip_id TEXT NOT NULL,
+                    stop_sequence INTEGER NOT NULL,
+                    PRIMARY KEY(provider_id, trip_id, stop_sequence)
+                ) WITHOUT ROWID"""
+            )
+            connection.execute(
+                "DELETE FROM temp.phase3_seen_stop_time_keys WHERE provider_id=?", (provider_id,)
+            )
+
+        def apply_delta_batch() -> None:
+            nonlocal updated_rows, inserted_rows
+            if not batch:
+                return
+            connection.executemany(
+                "INSERT INTO temp.phase3_incoming_stop_times VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ((provider_id, *row) for row in batch),
+            )
+            connection.execute(
+                """INSERT INTO temp.phase3_seen_stop_time_keys(provider_id, trip_id, stop_sequence)
+                   SELECT provider_id, trip_id, stop_sequence
+                   FROM temp.phase3_incoming_stop_times WHERE provider_id=?""",
+                (provider_id,),
+            )
+            updated = connection.execute(
+                """UPDATE stop_times AS current
+                   SET raw_stop_id=(SELECT incoming.raw_stop_id FROM temp.phase3_incoming_stop_times incoming
+                                    WHERE incoming.provider_id=? AND incoming.trip_id=current.trip_id
+                                      AND incoming.stop_sequence=current.stop_sequence),
+                       arrival_time=(SELECT incoming.arrival_time FROM temp.phase3_incoming_stop_times incoming
+                                     WHERE incoming.provider_id=? AND incoming.trip_id=current.trip_id
+                                       AND incoming.stop_sequence=current.stop_sequence),
+                       departure_time=(SELECT incoming.departure_time FROM temp.phase3_incoming_stop_times incoming
+                                       WHERE incoming.provider_id=? AND incoming.trip_id=current.trip_id
+                                         AND incoming.stop_sequence=current.stop_sequence),
+                       departure_seconds=(SELECT incoming.departure_seconds FROM temp.phase3_incoming_stop_times incoming
+                                          WHERE incoming.provider_id=? AND incoming.trip_id=current.trip_id
+                                            AND incoming.stop_sequence=current.stop_sequence)
+                   WHERE current.rowid IN (
+                       SELECT existing.rowid
+                       FROM temp.phase3_incoming_stop_times incoming
+                       JOIN stop_times existing ON existing.trip_id=incoming.trip_id
+                                                AND existing.stop_sequence=incoming.stop_sequence
+                       WHERE incoming.provider_id=?
+                         AND (existing.raw_stop_id IS NOT incoming.raw_stop_id
+                           OR existing.arrival_time IS NOT incoming.arrival_time
+                           OR existing.departure_time IS NOT incoming.departure_time
+                           OR existing.departure_seconds IS NOT incoming.departure_seconds)
+                   )""",
+                (provider_id,) * 5,
+            ).rowcount
+            inserted = connection.execute(
+                """INSERT INTO stop_times(
+                       trip_id, raw_stop_id, arrival_time, departure_time, departure_seconds, stop_sequence
+                   )
+                   SELECT incoming.trip_id, incoming.raw_stop_id, incoming.arrival_time,
+                          incoming.departure_time, incoming.departure_seconds, incoming.stop_sequence
+                   FROM temp.phase3_incoming_stop_times incoming
+                   WHERE incoming.provider_id=?
+                     AND NOT EXISTS (SELECT 1 FROM stop_times current
+                                     WHERE current.trip_id=incoming.trip_id
+                                       AND current.stop_sequence=incoming.stop_sequence)""",
+                (provider_id,),
+            ).rowcount
+            updated_rows += max(0, updated)
+            inserted_rows += max(0, inserted)
+            connection.execute(
+                "DELETE FROM temp.phase3_incoming_stop_times WHERE provider_id=?", (provider_id,)
+            )
+
         for row in gtfs_rows(archive, "stop_times.txt"):
             trip_id = row.get("trip_id", "").strip()
             raw_stop_id = row.get("stop_id", "").strip()
@@ -566,13 +667,65 @@ def populate_gtfs(
             except ValueError:
                 sequence = 0
             batch.append((identifier_prefix + trip_id, internal_stop_id(raw_stop_id, stop_id_prefix), arrival_time, departure_time, departure_seconds, sequence))
-            if len(batch) == 20_000:
-                connection.executemany("INSERT INTO stop_times VALUES (?, ?, ?, ?, ?, ?)", batch)
+            if len(batch) == delta_batch_size:
+                if delta_stop_times:
+                    apply_delta_batch()
+                else:
+                    connection.executemany("INSERT INTO stop_times VALUES (?, ?, ?, ?, ?, ?)", batch)
                 imported_rows += len(batch)
                 batch.clear()
+                now = time.monotonic()
+                if imported_rows - last_reported_rows >= 250_000 or now - last_reported_at >= 45:
+                    interval_seconds = max(now - last_reported_at, 0.001)
+                    reported_inserted = inserted_rows if delta_stop_times else imported_rows
+                    emit_event(
+                        "PROGRESS",
+                        operation="gtfs-stop-times-delta" if delta_stop_times else "gtfs-stop-times-import",
+                        stage="incremental-import" if delta_stop_times else "gtfs-import",
+                        provider_id=provider_id,
+                        elapsed_seconds=now - started_at,
+                        details={"rowsRead": imported_rows,
+                                 "rowsChanged": reported_inserted + updated_rows,
+                                 "rowsInserted": reported_inserted, "rowsUpdated": updated_rows,
+                                 "rowsPerSecond": round((imported_rows - last_reported_rows) / interval_seconds, 1)},
+                    )
+                    last_reported_rows = imported_rows
+                    last_reported_at = now
         if batch:
-            connection.executemany("INSERT INTO stop_times VALUES (?, ?, ?, ?, ?, ?)", batch)
+            if delta_stop_times:
+                apply_delta_batch()
+            else:
+                connection.executemany("INSERT INTO stop_times VALUES (?, ?, ?, ?, ?, ?)", batch)
             imported_rows += len(batch)
+        if delta_stop_times:
+            deleted_rows = max(0, connection.execute(
+                """DELETE FROM stop_times
+                   WHERE trip_id IN (SELECT trip_id FROM temp.phase3_stop_time_scope WHERE provider_id=?)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM temp.phase3_seen_stop_time_keys seen
+                         WHERE seen.provider_id=? AND seen.trip_id=stop_times.trip_id
+                           AND seen.stop_sequence=stop_times.stop_sequence
+                     )""",
+                (provider_id, provider_id),
+            ).rowcount)
+            if stop_times_delta_metrics is not None:
+                stop_times_delta_metrics.update({
+                    "rowsRead": imported_rows,
+                    "rowsUnchanged": max(0, imported_rows - inserted_rows - updated_rows),
+                    "rowsInserted": inserted_rows,
+                    "rowsUpdated": updated_rows,
+                    "rowsDeleted": deleted_rows,
+                })
+            emit_event(
+                "PROGRESS", operation="gtfs-stop-times-delta", stage="incremental-import",
+                provider_id=provider_id,
+                elapsed_seconds=time.monotonic() - started_at,
+                details={"state": "completed", "rowsRead": imported_rows,
+                         "rowsUnchanged": max(0, imported_rows - inserted_rows - updated_rows),
+                         "rowsInserted": inserted_rows, "rowsUpdated": updated_rows,
+                         "rowsDeleted": deleted_rows,
+                         "rowsPerSecond": round(imported_rows / max(time.monotonic() - started_at, 0.001), 1)},
+            )
         return imported_rows
 
     _run_import_stage(stage_runner, "stop_times", import_stop_times)
@@ -789,11 +942,12 @@ def populate_active_services(
     provider_ids: Iterable[str] | None = None,
     *,
     commit: bool = True,
-) -> None:
+) -> int:
     day_columns = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
     selected = _normalized_provider_ids(provider_ids)
     if selected == ():
-        return
+        return 0
+    inserted_rows = 0
     service_placeholders = "" if selected is None else ",".join("?" for _ in selected)
     calendar_scope = "" if selected is None else f"""
               AND service_id IN (
@@ -810,31 +964,39 @@ def populate_active_services(
     for service_date in dates:
         compact_date = service_date.strftime("%Y%m%d")
         day_column = day_columns[service_date.weekday()]
-        connection.execute(f"""
+        cursor = connection.execute(f"""
             INSERT OR IGNORE INTO active_services(service_id, service_date)
             SELECT service_id, ? FROM calendar
             WHERE start_date <= ? AND end_date >= ? AND {day_column} = 1
               AND NOT EXISTS (SELECT 1 FROM calendar_dates overrides WHERE overrides.service_id = calendar.service_id AND overrides.service_date = ? AND overrides.exception_type = 2)
               {calendar_scope}
         """, (compact_date, compact_date, compact_date, compact_date) + (() if selected is None else selected))
-        connection.execute(f"""
+        inserted_rows += max(0, cursor.rowcount)
+        cursor = connection.execute(f"""
             INSERT OR IGNORE INTO active_services(service_id, service_date)
             SELECT service_id, service_date FROM calendar_dates
             WHERE service_date = ? AND exception_type = 1
               {calendar_dates_scope}
         """, (compact_date,) + (() if selected is None else selected))
+        inserted_rows += max(0, cursor.rowcount)
     if commit:
         connection.commit()
+    return inserted_rows
 
 
 def update_terminal_stops(
     connection: sqlite3.Connection,
     provider_ids: Iterable[str] | None = None,
     *,
+    trip_ids: Iterable[str] | None = None,
     commit: bool = True,
 ) -> None:
     selected = _normalized_provider_ids(provider_ids)
-    if selected == ():
+    selected_trip_ids = (
+        None if trip_ids is None
+        else tuple(sorted({str(value).strip() for value in trip_ids if str(value).strip()}))
+    )
+    if selected == () or selected_trip_ids == ():
         return
 
     started = time.monotonic()
@@ -854,6 +1016,7 @@ def update_terminal_stops(
         return 0
 
     connection.set_progress_handler(heartbeat, 100_000)
+    trip_scope_created = False
     try:
         connection.execute("DROP TABLE IF EXISTS temp.terminal_stop_candidates")
         connection.execute("""
@@ -865,7 +1028,18 @@ def update_terminal_stops(
 
         provider_filter = ""
         provider_params: tuple[str, ...] = ()
-        if selected is not None:
+        if selected_trip_ids is not None:
+            connection.execute(
+                "CREATE TEMP TABLE terminal_trip_scope "
+                "(trip_id TEXT PRIMARY KEY) WITHOUT ROWID"
+            )
+            connection.executemany(
+                "INSERT OR IGNORE INTO terminal_trip_scope VALUES (?)",
+                ((trip_id,) for trip_id in selected_trip_ids),
+            )
+            trip_scope_created = True
+            provider_filter = "WHERE st.trip_id IN (SELECT trip_id FROM terminal_trip_scope)"
+        elif selected is not None:
             placeholders = ",".join("?" for _ in selected)
             provider_filter = f"""
                 WHERE st.trip_id IN (
@@ -898,8 +1072,10 @@ def update_terminal_stops(
             provider_params,
         )
 
-        if selected is None:
-            connection.execute("UPDATE trips SET terminal_stop_id = ''")
+        if selected_trip_ids is not None:
+            update_params: tuple[str, ...] = ()
+            update_scope = "WHERE trip_id IN (SELECT trip_id FROM terminal_trip_scope)"
+        elif selected is None:
             update_params: tuple[str, ...] = ()
             update_scope = ""
         else:
@@ -911,27 +1087,27 @@ def update_terminal_stops(
                 )
             """
             update_params = selected
-            connection.execute(
-                f"UPDATE trips SET terminal_stop_id = '' {update_scope}",
-                update_params,
-            )
+
+        terminal_value = "COALESCE((SELECT candidates.raw_stop_id " \
+                         "FROM terminal_stop_candidates candidates " \
+                         "WHERE candidates.trip_id = trips.trip_id), '')"
+        if selected_trip_ids is not None:
+            update_scope += f" AND terminal_stop_id IS NOT {terminal_value}"
+        elif selected is None:
+            update_scope = f"WHERE terminal_stop_id IS NOT {terminal_value}"
+        else:
+            update_scope += f" AND terminal_stop_id IS NOT {terminal_value}"
 
         connection.execute(
-            f"""
-            UPDATE trips
-            SET terminal_stop_id = COALESCE((
-                SELECT candidates.raw_stop_id
-                FROM terminal_stop_candidates candidates
-                WHERE candidates.trip_id = trips.trip_id
-            ), '')
-            {update_scope}
-            """,
+            f"UPDATE trips SET terminal_stop_id = {terminal_value} {update_scope}",
             update_params,
         )
         if commit:
             connection.commit()
     finally:
         connection.set_progress_handler(None, 0)
+        if trip_scope_created:
+            connection.execute("DROP TABLE IF EXISTS temp.terminal_trip_scope")
         connection.execute("DROP TABLE IF EXISTS temp.terminal_stop_candidates")
 
     print(

@@ -116,6 +116,57 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             expected_active_baseline=expected_active_baseline,
         )
 
+    def test_undo_capture_reports_live_sqlite_and_rollback_journal_sizes(self) -> None:
+        transaction_directory = self.root / "capture-progress"
+        transaction_directory.mkdir()
+        with closing(sqlite3.connect(self.database, isolation_level=None)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with (
+                mock.patch.object(
+                    native.time, "monotonic", side_effect=[0.0, 50.0, 51.0, 52.0]
+                ),
+                mock.patch("scripts.pipeline_observability.emit_event") as emit_event,
+            ):
+                native._capture_changes(
+                    connection,
+                    transaction_directory,
+                    lambda database: database.execute(
+                        "UPDATE rows SET value='new' WHERE id='one'"
+                    ),
+                    lambda: 0,
+                )
+            progress = [call for call in emit_event.call_args_list if call.args[0] == "PROGRESS"]
+            self.assertEqual(len(progress), 1)
+            details = progress[0].kwargs["details"]
+            self.assertEqual(details["table"], "rows")
+            self.assertEqual(details["mutation"], "UPDATE")
+            self.assertGreater(details["undoLogicalBytes"], 0)
+            self.assertGreater(details["rollbackJournalAllocatedBytes"], 0)
+            self.assertGreater(details["freeBytes"], 0)
+            connection.rollback()
+
+    def test_undo_capture_compresses_repetitive_before_images(self) -> None:
+        transaction_directory = self.root / "capture-compressed"
+        transaction_directory.mkdir()
+        with closing(sqlite3.connect(self.database, isolation_level=None)) as connection:
+            connection.executemany(
+                "INSERT INTO rows(id, value) VALUES (?, ?)",
+                ((f"row-{index:05d}", "the same repeated provider row value") for index in range(10_000)),
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            evidence = native._capture_changes(
+                connection,
+                transaction_directory,
+                lambda database: database.execute(
+                    "UPDATE rows SET value='changed value' WHERE id LIKE 'row-%'"
+                ),
+                lambda: 0,
+            )
+            self.assertEqual(evidence["format"], native.UNDO_FORMAT)
+            self.assertGreater(evidence["rawBytes"], 0)
+            self.assertLess(evidence["bytes"], evidence["rawBytes"])
+            connection.rollback()
+
     def active_baseline_evidence(self):
         information = self.active_database.stat()
         metadata_path = self.active / "release-metadata.json"

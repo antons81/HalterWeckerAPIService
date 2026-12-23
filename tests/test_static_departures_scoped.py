@@ -673,6 +673,130 @@ class StaticDepartureScopeTests(unittest.TestCase):
             )
             connection.close()
 
+    def test_terminal_stop_refresh_updates_only_changed_selected_trips(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            feed_a = root / "a-current.zip"
+            feed_b = root / "b-current.zip"
+            write_feed(feed_a, "a", "current")
+            write_feed(feed_b, "b", "current")
+            database_path = root / "departures.sqlite"
+            create_database(
+                database_path,
+                [
+                    ("provider-a", "a", feed_a),
+                    ("provider-b", "b", feed_b),
+                ],
+            )
+
+            connection = sqlite3.connect(database_path)
+            connection.execute("CREATE TEMP TABLE terminal_update_audit(trip_id TEXT)")
+            connection.execute("""CREATE TEMP TRIGGER audit_terminal_update
+                AFTER UPDATE OF terminal_stop_id ON main.trips
+                WHEN OLD.trip_id LIKE 'a:%'
+                BEGIN INSERT INTO terminal_update_audit VALUES (NEW.trip_id); END""")
+            connection.execute(
+                "UPDATE trips SET terminal_stop_id='stale-terminal' WHERE trip_id='a:trip-current'"
+            )
+            connection.execute("DELETE FROM terminal_update_audit")
+            connection.commit()
+
+            update_terminal_stops(
+                connection, provider_ids=["provider-a"], commit=False,
+            )
+            self.assertEqual(
+                connection.execute("SELECT trip_id FROM terminal_update_audit").fetchall(),
+                [("a:trip-current",)],
+            )
+            connection.execute("DELETE FROM terminal_update_audit")
+            update_terminal_stops(
+                connection, provider_ids=["provider-a"], commit=False,
+            )
+            self.assertEqual(
+                connection.execute("SELECT trip_id FROM terminal_update_audit").fetchall(),
+                [],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT terminal_stop_id FROM trips WHERE trip_id='b:trip-current'"
+                ).fetchone(),
+                ("b:terminal-current",),
+            )
+            connection.close()
+
+    def test_city_projection_refresh_mutates_only_changed_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            connection = connect(Path(temporary) / "departures.sqlite")
+            connection.execute("""CREATE TABLE city_departure_modes (
+                city_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                timezone TEXT NOT NULL,
+                stop_id_prefix TEXT NOT NULL DEFAULT '',
+                identifier_prefix TEXT NOT NULL DEFAULT ''
+            ) WITHOUT ROWID""")
+            register_city_stops(connection, "provider-a", [
+                ("fixture-city", "shared-stop"),
+                ("fixture-city", "removed-stop"),
+            ])
+            register_city_stops(connection, "provider-b", [
+                ("fixture-city", "shared-stop"),
+                ("fixture-city", "retained-stop"),
+            ])
+            register_city_mode(connection, "provider-a", "fixture-city", "canonical", "Europe/Berlin")
+            register_city_mode(connection, "provider-b", "fixture-city", "canonical", "Europe/Berlin")
+            rebuild_city_stops(connection, {"fixture-city"})
+            rebuild_city_departure_modes(connection, {"fixture-city"})
+            connection.executescript("""
+                CREATE TABLE projection_audit (
+                    table_name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    row_key TEXT NOT NULL
+                );
+                CREATE TRIGGER city_stops_insert_audit AFTER INSERT ON city_stops
+                BEGIN INSERT INTO projection_audit VALUES ('city_stops', 'insert', NEW.stop_id); END;
+                CREATE TRIGGER city_stops_delete_audit AFTER DELETE ON city_stops
+                BEGIN INSERT INTO projection_audit VALUES ('city_stops', 'delete', OLD.stop_id); END;
+                CREATE TRIGGER city_modes_update_audit AFTER UPDATE ON city_departure_modes
+                BEGIN INSERT INTO projection_audit VALUES ('city_departure_modes', 'update', NEW.city_id); END;
+            """)
+
+            connection.execute("""DELETE FROM provider_city_stops
+                WHERE provider_id='provider-a' AND city_id='fixture-city' AND stop_id='removed-stop'""")
+            register_city_stops(connection, "provider-a", [("fixture-city", "added-stop")])
+            rebuild_city_stops(connection, {"fixture-city"})
+            rebuild_city_departure_modes(connection, {"fixture-city"})
+
+            self.assertEqual(
+                connection.execute(
+                    "SELECT action, row_key FROM projection_audit ORDER BY table_name, action, row_key"
+                ).fetchall(),
+                [("delete", "removed-stop"), ("insert", "added-stop")],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT stop_id FROM city_stops WHERE city_id='fixture-city' ORDER BY stop_id"
+                ).fetchall(),
+                [("added-stop",), ("retained-stop",), ("shared-stop",)],
+            )
+
+            register_city_mode(
+                connection, "provider-a", "fixture-city", "compact", "Europe/Berlin"
+            )
+            rebuild_city_departure_modes(connection, {"fixture-city"})
+            self.assertEqual(
+                connection.execute(
+                    "SELECT action, row_key FROM projection_audit WHERE table_name='city_departure_modes'"
+                ).fetchall(),
+                [("update", "fixture-city")],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT mode FROM city_departure_modes WHERE city_id='fixture-city'"
+                ).fetchone(),
+                ("compact",),
+            )
+            connection.close()
+
     def test_scoped_stage_reports_elapsed_time(self) -> None:
         with mock.patch("builtins.print") as print_mock:
             result = scoped.timed_stage("fixture", lambda: "ok")

@@ -209,7 +209,13 @@ def rebuild_city_stops(
     elif selected:
         placeholders = ",".join("?" for _ in selected)
         connection.execute(
-            f"DELETE FROM city_stops WHERE city_id IN ({placeholders})",
+            f"""DELETE FROM city_stops AS current
+                WHERE current.city_id IN ({placeholders})
+                  AND NOT EXISTS (
+                      SELECT 1 FROM provider_city_stops incoming
+                      WHERE incoming.city_id=current.city_id
+                        AND incoming.stop_id=current.stop_id
+                  )""",
             selected,
         )
         connection.execute(
@@ -254,18 +260,36 @@ def rebuild_city_departure_modes(
     elif selected:
         placeholders = ",".join("?" for _ in selected)
         connection.execute(
-            f"DELETE FROM city_departure_modes WHERE city_id IN ({placeholders})",
+            f"""DELETE FROM city_departure_modes AS current
+                WHERE current.city_id IN ({placeholders})
+                  AND NOT EXISTS (
+                      SELECT 1 FROM provider_city_modes incoming
+                      WHERE incoming.city_id=current.city_id
+                  )""",
             selected,
         )
         connection.execute(
-            f"""
-            INSERT OR IGNORE INTO city_departure_modes(
+            f"""INSERT INTO city_departure_modes(
                 city_id, mode, timezone, stop_id_prefix, identifier_prefix
             )
-            SELECT city_id, mode, timezone, stop_id_prefix, identifier_prefix
-            FROM provider_city_modes
-            WHERE city_id IN ({placeholders})
-            ORDER BY city_id, provider_id
+            SELECT incoming.city_id, incoming.mode, incoming.timezone,
+                   incoming.stop_id_prefix, incoming.identifier_prefix
+            FROM provider_city_modes incoming
+            WHERE incoming.city_id IN ({placeholders})
+              AND NOT EXISTS (
+                  SELECT 1 FROM provider_city_modes prior
+                  WHERE prior.city_id=incoming.city_id
+                    AND prior.provider_id<incoming.provider_id
+              )
+            ON CONFLICT(city_id) DO UPDATE SET
+                mode=excluded.mode,
+                timezone=excluded.timezone,
+                stop_id_prefix=excluded.stop_id_prefix,
+                identifier_prefix=excluded.identifier_prefix
+            WHERE city_departure_modes.mode IS NOT excluded.mode
+               OR city_departure_modes.timezone IS NOT excluded.timezone
+               OR city_departure_modes.stop_id_prefix IS NOT excluded.stop_id_prefix
+               OR city_departure_modes.identifier_prefix IS NOT excluded.identifier_prefix
             """,
             selected,
         )
@@ -542,6 +566,7 @@ def delete_provider_data(
     provider_ids: Iterable[str],
     *,
     bounded_foreign: bool = False,
+    preserve_stop_times: bool = False,
 ) -> None:
     """Remove only rows owned by providers, preserving shared keys if needed."""
     selected = sorted({provider_id.strip() for provider_id in provider_ids if provider_id.strip()})
@@ -558,14 +583,15 @@ def delete_provider_data(
     params = tuple(selected)
     _prepare_scoped_delete_sets(connection, selected, bounded_foreign=bounded_foreign)
 
-    _timed_delete_statement(
-        connection,
-        "delete-stop-times",
-        """
-        DELETE FROM stop_times
-        WHERE trip_id IN (SELECT trip_id FROM scoped_trip_ids)
-        """,
-    )
+    if not preserve_stop_times:
+        _timed_delete_statement(
+            connection,
+            "delete-stop-times",
+            """
+            DELETE FROM stop_times
+            WHERE trip_id IN (SELECT trip_id FROM scoped_trip_ids)
+            """,
+        )
     _timed_delete_statement(
         connection,
         "delete-active-services",
