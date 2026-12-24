@@ -2230,8 +2230,7 @@ def _validate_prepared_provider_collisions(
                     elif table == "calendar_dates":
                         owner_match = (
                             "owner.key_1=incoming.service_id "
-                            "AND owner.key_2=incoming.service_date "
-                            "AND owner.key_3=CAST(incoming.exception_type AS TEXT)"
+                            "AND owner.key_2=incoming.service_date"
                         )
                     else:
                         owner_match = f"owner.key_1=incoming.{key_columns[0]}"

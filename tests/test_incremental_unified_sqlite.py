@@ -158,6 +158,75 @@ class UnifiedSQLiteTests(unittest.TestCase):
         )
         self.assertEqual(unshared, set())
 
+    def test_calendar_date_exception_change_keeps_service_date_ownership(self):
+        provider = "511-bay-area"
+        service_date = "20261224"
+        destination = self.root / "calendar-date-ownership-destination.sqlite"
+        prepared = self.root / "calendar-date-ownership-provider.sqlite"
+
+        def create_schema(path):
+            with sqlite3.connect(path) as connection:
+                connection.execute("""CREATE TABLE provider_entities (
+                    entity_type TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    key_1 TEXT NOT NULL,
+                    key_2 TEXT NOT NULL DEFAULT '',
+                    key_3 TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(entity_type, provider_id, key_1, key_2, key_3)
+                ) WITHOUT ROWID""")
+                connection.execute("""CREATE TABLE calendar_dates (
+                    service_id TEXT NOT NULL,
+                    service_date TEXT NOT NULL,
+                    exception_type INTEGER NOT NULL,
+                    PRIMARY KEY(service_id, service_date)
+                ) WITHOUT ROWID""")
+
+        create_schema(destination)
+        create_schema(prepared)
+        with sqlite3.connect(destination) as connection:
+            connection.execute(
+                "INSERT INTO calendar_dates VALUES ('svc', ?, 1)", (service_date,),
+            )
+            connection.execute(
+                "INSERT INTO provider_entities VALUES ('calendar_dates', ?, 'svc', ?, '1')",
+                (provider, service_date),
+            )
+        with sqlite3.connect(prepared) as connection:
+            connection.execute(
+                "INSERT INTO calendar_dates VALUES ('svc', ?, 2)", (service_date,),
+            )
+            connection.execute(
+                "INSERT INTO provider_entities VALUES ('calendar_dates', ?, 'svc', ?, '2')",
+                (provider, service_date),
+            )
+
+        shared = stage._validate_prepared_provider_collisions(
+            destination,
+            {provider: prepared},
+            scoped_delta_providers={provider},
+        )
+        self.assertEqual(shared, set())
+
+        unowned_destination = self.root / "calendar-date-unowned-destination.sqlite"
+        create_schema(unowned_destination)
+        with sqlite3.connect(unowned_destination) as connection:
+            connection.execute(
+                "INSERT INTO calendar_dates VALUES ('svc', ?, 1)", (service_date,),
+            )
+            connection.execute(
+                "INSERT INTO provider_entities VALUES ('calendar_dates', 'other-provider', 'svc', ?, '1')",
+                (service_date,),
+            )
+        with self.assertRaisesRegex(
+            stage.BuildBlocked,
+            "prepared calendar_dates key conflicts with an unowned destination row",
+        ):
+            stage._validate_prepared_provider_collisions(
+                unowned_destination,
+                {provider: prepared},
+                scoped_delta_providers={provider},
+            )
+
     def test_native_calendar_and_scoped_cycles(self):
         from scripts.native_incremental_transaction import rollback_candidate_update
 
