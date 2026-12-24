@@ -3,6 +3,7 @@
 Created by Anton on 2026-11-30.
 """
 
+import fcntl
 import hashlib
 import json
 import os
@@ -413,6 +414,281 @@ class UnifiedSQLiteTests(unittest.TestCase):
             sum(metrics[name] for name in ("rowsUpdated", "rowsInserted", "rowsDeleted")),
             0,
         )
+
+    def test_stop_time_delta_reports_changed_fields(self):
+        destination = self.root / "germany-field-delta-destination.sqlite"
+        prepared = self.root / "germany-field-delta-prepared.sqlite"
+        self.make_full(destination, {"germany": self.sources["germany"]})
+        self.make_full(prepared, {"germany": self.sources["germany"]})
+        with sqlite3.connect(prepared) as connection:
+            connection.execute(
+                "UPDATE stop_times SET departure_time='25:00:00',departure_seconds=90000 "
+                "WHERE trip_id='t0' AND stop_sequence=1"
+            )
+            connection.commit()
+
+        metrics = stage._prepare_stop_times_delta(
+            destination,
+            {"germany": prepared},
+            ("germany",),
+            self.root / "germany-field-stop-time-delta.sqlite",
+            data_root=self.root,
+            reserved_staging_bytes=0,
+            maximum_staging_bytes=1024 * 1024 * 1024,
+            minimum_free_bytes=0,
+        )
+
+        self.assertEqual(metrics["rowsUpdated"], 1)
+        self.assertEqual(metrics["changedFields"], {
+            "raw_stop_id": 0,
+            "arrival_time": 0,
+            "departure_time": 1,
+            "departure_seconds": 1,
+        })
+
+    def test_native_delta_queries_are_provider_driven_and_deduplicate_shared_ownership(self):
+        provider_scope = ("cta-chicago", "stm-montreal")
+        with closing(sqlite3.connect(self.db)) as connection:
+            shared_trip = connection.execute(
+                "SELECT key_1 FROM provider_entities "
+                "WHERE provider_id=? AND entity_type='trips' ORDER BY key_1 LIMIT 1",
+                (provider_scope[0],),
+            ).fetchone()[0]
+            connection.execute(
+                "INSERT INTO provider_entities VALUES ('trips',?,?, '', '')",
+                (provider_scope[1], shared_trip),
+            )
+            connection.commit()
+            expected_stop_times = connection.execute(
+                "SELECT count(*) FROM stop_times WHERE trip_id IN ("
+                "SELECT DISTINCT key_1 FROM provider_entities "
+                "WHERE entity_type='trips' AND provider_id IN (?,?))",
+                provider_scope,
+            ).fetchone()[0]
+            shared_trip_stop_times = connection.execute(
+                "SELECT count(*) FROM stop_times WHERE trip_id=?", (shared_trip,),
+            ).fetchone()[0]
+
+        with closing(stage.open_readonly(self.db)) as destination:
+            old_plan = [
+                row[3] for row in destination.execute(
+                    "EXPLAIN QUERY PLAN SELECT s.trip_id,s.stop_sequence FROM stop_times s "
+                    "WHERE EXISTS (SELECT 1 FROM provider_entities p "
+                    "WHERE p.entity_type='trips' AND p.key_1=s.trip_id "
+                    "AND p.provider_id IN (?,?)) ORDER BY s.trip_id,s.stop_sequence",
+                    provider_scope,
+                )
+            ]
+            new_sql, parameters = stage._destination_stop_times_query(provider_scope)
+            new_plan = [
+                row[3] for row in destination.execute(
+                    "EXPLAIN QUERY PLAN " + new_sql, parameters,
+                )
+            ]
+            self.assertTrue(any("SCAN s" in step for step in old_plan), old_plan)
+            self.assertFalse(any("SCAN s" in step for step in new_plan), new_plan)
+            self.assertTrue(
+                any("provider_entities_by_provider" in step for step in new_plan), new_plan,
+            )
+            self.assertTrue(
+                any("stop_times_by_trip (trip_id=?)" in step for step in new_plan), new_plan,
+            )
+            agency_plan = [
+                row[3] for row in destination.execute(
+                    "EXPLAIN QUERY PLAN "
+                    "WITH owned_routes(route_id) AS MATERIALIZED ("
+                    "SELECT DISTINCT key_1 FROM provider_entities "
+                    "INDEXED BY provider_entities_by_provider "
+                    "WHERE provider_id IN (?,?) AND entity_type='routes') "
+                    "SELECT DISTINCT route.agency_id FROM owned_routes owner "
+                    "CROSS JOIN routes route WHERE route.route_id=owner.route_id "
+                    "AND route.agency_id<>'' ORDER BY route.agency_id",
+                    provider_scope,
+                )
+            ]
+            self.assertTrue(
+                any("provider_entities_by_provider" in step for step in agency_plan),
+                agency_plan,
+            )
+            self.assertFalse(any(step.startswith("SCAN route") for step in agency_plan), agency_plan)
+            rows = destination.execute(new_sql, parameters).fetchall()
+            self.assertEqual(len(rows), expected_stop_times)
+            self.assertEqual(
+                sum(row[0] == shared_trip for row in rows), shared_trip_stop_times,
+            )
+
+            for table, entity_type, key_columns in stage._PREPARED_PROVIDER_TABLES:
+                if table == "transfers":
+                    continue
+                columns = [
+                    str(row[1]) for row in destination.execute(
+                        f'PRAGMA table_info("{table}")'
+                    )
+                ]
+                query, query_parameters = stage._destination_provider_table_query(
+                    table, columns, key_columns, entity_type, provider_scope,
+                )
+                plan = [
+                    row[3] for row in destination.execute(
+                        "EXPLAIN QUERY PLAN " + query, query_parameters,
+                    )
+                ]
+                self.assertTrue(
+                    any("provider_entities_by_provider" in step for step in plan),
+                    (table, plan),
+                )
+                self.assertFalse(
+                    any(step.startswith("SCAN t") for step in plan), (table, plan),
+                )
+
+    def test_transfer_delta_reads_only_owned_rows_without_join_duplicates(self):
+        provider_scope = ("cta-chicago", "stm-montreal")
+        transfer_key = "s1\x1fs2\x1f\x1f\x1f\x1f"
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.execute(
+                "INSERT INTO transfers VALUES ('s1','s2','','','','',2,60)"
+            )
+            connection.executemany(
+                "INSERT INTO provider_entities VALUES ('transfers',?,?, '', '')",
+                ((provider, transfer_key) for provider in provider_scope),
+            )
+            connection.commit()
+
+        with closing(stage.open_readonly(self.db)) as destination:
+            columns = [
+                str(row[1]) for row in destination.execute(
+                    'PRAGMA table_info("transfers")'
+                )
+            ]
+            cursor, scope_table = stage._destination_provider_table_rows(
+                destination,
+                "transfers",
+                columns,
+                stage._PREPARED_PROVIDER_TABLES[-2][2],
+                "transfers",
+                provider_scope,
+            )
+            rows = cursor.fetchall()
+            cursor.close()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][:6], ("s1", "s2", "", "", "", ""))
+            self.assertEqual(
+                destination.execute(
+                    f'SELECT count(*) FROM temp."{scope_table}"'
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_native_provider_input_cache_survives_late_failure_and_skips_reimport(self):
+        provider = "germany"
+        archive = self.root / "native-provider-cache-input.zip"
+        make_feed(archive, "native-provider-cache", count=4)
+        input_sha = content(archive)
+        adapter = {
+            "kind": "germany",
+            "identifierPrefix": "",
+            "stopPrefix": "",
+            "timezone": "Europe/Berlin",
+            "mode": "canonical",
+            "publicIdentifierPrefix": "",
+            "source": {},
+            "archives": [str(archive)],
+            "normalized": None,
+            "cities": {"berlin": ["s1", "s2"]},
+            "pinnedInputs": {str(archive): stage.identity(archive)},
+            "inputSHA256": input_sha,
+            "inputComponentsSHA256": {"archive": input_sha},
+        }
+        cache_root = self.root / "processed-cache" / "external-build"
+        preparation_workspace = self.root / "native-provider-cache-workspace"
+        preparation_workspace.mkdir()
+        candidate = self.data / "releases" / "native-provider-cache-candidate"
+        candidate.mkdir()
+        shutil.copyfile(self.db, candidate / stage.DATABASE)
+        job = {
+            "releaseID": candidate.name,
+            "work": {provider: stage.Operation.SCOPED_UPDATE},
+            "adapters": {provider: adapter},
+            "windows": {provider: {"start": "2026-12-19", "end": "2027-01-08"}},
+            "estimatedJournalBytes": 1024 * 1024,
+            "maximumStagingBytes": 1024 * 1024 * 1024,
+            "minimumFreeBytes": 0,
+            "preparationWorkspace": str(preparation_workspace),
+            "providerInputCacheRoot": str(cache_root),
+        }
+
+        with (
+            patch.object(stage, "_validate_prepared_provider_collisions", return_value=set()),
+            patch.object(
+                stage,
+                "_prepare_stop_times_delta",
+                side_effect=stage.BuildBlocked("simulated late delta failure"),
+            ),
+            self.assertRaisesRegex(stage.BuildBlocked, "simulated late delta failure"),
+        ):
+            stage.execute_native_candidate(
+                self.data, candidate, job, "native-provider-cache-test",
+            )
+
+        cache_provider_root = cache_root / provider
+        cache_entries = [path for path in cache_provider_root.iterdir() if path.is_dir()]
+        self.assertEqual(len(cache_entries), 1)
+        cached_database = cache_entries[0] / "provider.sqlite"
+        self.assertTrue(cached_database.is_file())
+        self.assertEqual(cached_database.stat().st_nlink, 1)
+        manifest = json.loads((cache_entries[0] / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["inputSHA256"], input_sha)
+        self.assertEqual(manifest["cachedOutputs"][0]["path"], "provider.sqlite")
+        from scripts.published_artifact_retention import Retention
+
+        retention = Retention(
+            self.data,
+            cache_root.parent / "external-departure-partitions",
+        )
+        cached_entry = retention.capture(cache_entries[0].resolve(), provider, "transformed")
+        self.assertTrue(cached_entry.complete, cached_entry.reason)
+
+        job_retry = {
+            "adapters": {provider: adapter},
+            "providerInputCacheRoot": str(cache_root),
+        }
+        with patch.object(stage, "import_provider", side_effect=AssertionError("cache miss reimported")), \
+                patch.object(stage, "emit_event") as events:
+            prepared = stage.prepare_provider_datasets(job_retry, preparation_workspace)
+
+        self.assertEqual(prepared[provider].resolve(), cached_database.resolve())
+        self.assertTrue(any(
+            call.kwargs.get("details", {}).get("cacheStatus") == "HIT"
+            for call in events.call_args_list
+        ))
+        lock_path = cache_provider_root / ".lock"
+        with lock_path.open("a+b") as lock, self.assertRaises(BlockingIOError):
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stage._release_provider_input_cache_locks(job_retry)
+        with lock_path.open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+        changed_adapter = adapter | {
+            "agencyID": "a",
+            "stopPrefix": "new:",
+            "cities": {"berlin": ["new:s1", "new:s2"]},
+        }
+        changed_job = {
+            "adapters": {provider: changed_adapter},
+            "providerInputCacheRoot": str(cache_root),
+        }
+        with patch.object(stage, "import_provider", wraps=stage.import_provider) as import_provider, \
+                patch.object(stage, "emit_event") as changed_events:
+            changed_prepared = stage.prepare_provider_datasets(changed_job, preparation_workspace)
+
+        self.assertEqual(import_provider.call_count, 1)
+        self.assertNotEqual(changed_prepared[provider].resolve(), cached_database.resolve())
+        self.assertTrue(any(
+            call.kwargs.get("details", {}).get("cacheStatus") == "PUBLISHED"
+            for call in changed_events.call_args_list
+        ))
+        stage._release_provider_input_cache_locks(changed_job)
 
     def test_native_preflight_accepts_absolute_upstream_records_after_workspace_binding(self):
         from scripts.incremental_pipeline_orchestrator import attach_input_paths

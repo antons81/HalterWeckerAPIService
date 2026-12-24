@@ -13,9 +13,12 @@ import hashlib
 import heapq
 import json
 import os
+import re
 import resource
+import shutil
 import signal
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -69,6 +72,8 @@ REQUIRED_INDEXES = {"trips_by_route", "trips_by_service", "stop_times_by_trip", 
                     "raw_stops_by_canonical", "provider_entities_by_provider"}
 LINUX_FICLONE = 0x40049409
 CLONE_UNAVAILABLE = frozenset({errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTTY, errno.EINVAL})
+NATIVE_PROVIDER_INPUT_CACHE_VERSION = 1
+NATIVE_PROVIDER_INPUT_CACHE_LAYER = "native-provider-input"
 
 
 def scoped_adapter_archive(archive, adapter):
@@ -94,6 +99,177 @@ def assert_sealed(database: Path) -> None:
         header = stream.read(20)
     if header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
         raise BuildBlocked("SQLite must be a sealed rollback-mode database")
+
+
+def _provider_input_cache_file_identity(path: Path) -> dict[str, int]:
+    value = path.stat(follow_symlinks=False)
+    if (
+        not stat.S_ISREG(value.st_mode)
+        or value.st_nlink != 1
+        or stat.S_IMODE(value.st_mode) & 0o222
+    ):
+        raise ValueError("cached provider database is not an independent regular file")
+    return {
+        "device": value.st_dev,
+        "inode": value.st_ino,
+        "size": value.st_size,
+        "mtimeNs": value.st_mtime_ns,
+        "ctimeNs": value.st_ctime_ns,
+        "mode": stat.S_IMODE(value.st_mode),
+        "links": value.st_nlink,
+    }
+
+
+def _provider_input_cache_context(job: dict, provider: str, adapter: dict) -> dict | None:
+    cache_root_value = job.get("providerInputCacheRoot")
+    input_sha = adapter.get("inputSHA256")
+    if not isinstance(cache_root_value, (str, Path)) or not re.fullmatch(r"[0-9a-f]{64}", str(input_sha or "")):
+        return None
+    components = adapter.get("inputComponentsSHA256", {})
+    if not isinstance(components, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", value)
+        for key, value in components.items()
+    ):
+        return None
+    cache_root = Path(cache_root_value)
+    if cache_root.is_symlink():
+        raise ValueError("provider input cache root is a symlink")
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_root = cache_root.resolve(strict=True)
+    provider_root = cache_root / provider
+    if provider_root.is_symlink():
+        raise ValueError("provider input cache directory is a symlink")
+    provider_root.mkdir(exist_ok=True)
+    if not provider_root.is_dir():
+        raise ValueError("provider input cache path is not a directory")
+
+    city_memberships = adapter.get("cities", {})
+    if not isinstance(city_memberships, dict):
+        return None
+    descriptor = {
+        "cacheLayer": NATIVE_PROVIDER_INPUT_CACHE_LAYER,
+        "cacheVersion": NATIVE_PROVIDER_INPUT_CACHE_VERSION,
+        "providerID": provider,
+        "inputSHA256": input_sha,
+        "inputComponentsSHA256": dict(sorted(components.items())),
+        "kind": adapter.get("kind"),
+        "agencyID": adapter.get("agencyID"),
+        "sqlEnabled": adapter.get("sqlEnabled"),
+        "identifierPrefix": adapter.get("identifierPrefix", ""),
+        "stopPrefix": adapter.get("stopPrefix", ""),
+        "mode": adapter.get("mode", ""),
+        "timezone": adapter.get("timezone", ""),
+        "publicIdentifierPrefix": adapter.get("publicIdentifierPrefix", ""),
+        "normalizedInputSHA256": adapter.get("normalizedInputSHA256"),
+        "normalizationFingerprint": adapter.get("normalizationFingerprint"),
+        "source": adapter.get("source", {}),
+        "normalizedInput": adapter.get("normalized") is not None,
+        "cities": {
+            str(city): sorted({str(stop) for stop in stops})
+            for city, stops in sorted(city_memberships.items())
+        },
+        "explicitModeCities": sorted(str(city) for city in adapter.get("explicitModeCities", ())),
+    }
+    encoded = json.dumps(descriptor, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    key = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    lock = (provider_root / ".lock").open("a+b")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    except BaseException:
+        lock.close()
+        raise
+    return {
+        "providerRoot": provider_root,
+        "directory": provider_root / key,
+        "database": provider_root / key / "provider.sqlite",
+        "key": key,
+        "inputSHA256": input_sha,
+        "descriptorSHA256": key,
+        "lock": lock,
+    }
+
+
+def _read_provider_input_cache(context: dict, provider: str) -> Path | None:
+    directory = context["directory"]
+    if not directory.exists():
+        return None
+    if directory.is_symlink() or not directory.is_dir():
+        return None
+    manifest_path = directory / "manifest.json"
+    database = directory / "provider.sqlite"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return None
+        outputs = manifest.get("cachedOutputs")
+        if (
+            manifest.get("cacheLayer") != NATIVE_PROVIDER_INPUT_CACHE_LAYER
+            or manifest.get("cacheVersion") != NATIVE_PROVIDER_INPUT_CACHE_VERSION
+            or manifest.get("providerID") != provider
+            or manifest.get("status") != "complete"
+            or manifest.get("key") != context["key"]
+            or manifest.get("inputSHA256") != context["inputSHA256"]
+            or manifest.get("descriptorSHA256") != context["descriptorSHA256"]
+            or not isinstance(outputs, list)
+            or len(outputs) != 1
+            or not isinstance(outputs[0], dict)
+            or outputs[0].get("path") != "provider.sqlite"
+            or database.is_symlink()
+            or not database.is_file()
+            or outputs[0].get("size") != database.stat(follow_symlinks=False).st_size
+            or outputs[0].get("fileIdentity") != _provider_input_cache_file_identity(database)
+        ):
+            return None
+        assert_sealed(database)
+        return database
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _publish_provider_input_cache(context: dict, provider: str, temporary_directory: Path) -> Path:
+    database = temporary_directory / "provider.sqlite"
+    database.chmod(0o444)
+    file_identity = _provider_input_cache_file_identity(database)
+    manifest = {
+        "cacheLayer": NATIVE_PROVIDER_INPUT_CACHE_LAYER,
+        "cacheVersion": NATIVE_PROVIDER_INPUT_CACHE_VERSION,
+        "providerID": provider,
+        "key": context["key"],
+        "descriptorSHA256": context["descriptorSHA256"],
+        "inputSHA256": context["inputSHA256"],
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+        "status": "complete",
+        "cachedOutputs": [{
+            "path": "provider.sqlite",
+            "size": file_identity["size"],
+            "fileIdentity": file_identity,
+        }],
+    }
+    manifest_path = temporary_directory / "manifest.json"
+    with manifest_path.open("x", encoding="utf-8") as stream:
+        json.dump(manifest, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    manifest_path.chmod(0o444)
+    sync_directory(temporary_directory)
+    final_directory = context["directory"]
+    os.replace(temporary_directory, final_directory)
+    sync_directory(context["providerRoot"])
+    return final_directory / "provider.sqlite"
+
+
+def _release_provider_input_cache_locks(job: dict) -> None:
+    locks = job.pop("_providerInputCacheLocks", [])
+    for lock in locks:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock.close()
 
 
 def pin_database(release: Path) -> tuple[Path, tuple]:
@@ -306,6 +482,8 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source,
             raise BuildBlocked(f"{source_id}: incomplete pinned stop memberships")
         pinned.append(city_path)
     normalized = None
+    normalized_input_sha256 = None
+    normalization_fingerprint = None
     if "phase2Receipt" in raw and (adapter.get("source") or {}).get("routeTypes") is None:
         if adapter["kind"] != "external" or adapter["agencyID"] or len(archive) != 1:
             raise BuildBlocked(f"{source_id}: Phase 2 normalization does not cover this adapter")
@@ -329,15 +507,34 @@ def adapter_inputs(source_id: str, adapter: dict, raw: dict, root: Path, source,
         relative = "structural/normalized.sqlite"
         normalized = regular_file(receipt_path.parent, f"phase2-artifacts/{source_id}/{relative}")
         assert_sealed(normalized)
-        if record(normalized) != entry.get("files", {}).get(relative):
+        normalized_record = entry.get("files", {}).get(relative)
+        if record(normalized) != normalized_record:
             raise BuildBlocked(f"{source_id}: normalized input checksum mismatch")
+        if not isinstance(normalized_record, dict) or not isinstance(normalized_record.get("sha256"), str):
+            raise BuildBlocked(f"{source_id}: normalized input checksum evidence is incomplete")
+        normalized_input_sha256 = normalized_record["sha256"]
+        normalization_fingerprint = receipt["generatorFingerprint"]
         pinned += [receipt_path, normalized]
     worker_fields = ("kind", "identifierPrefix", "stopPrefix", "timezone", "mode", "publicIdentifierPrefix", "agencyID")
     worker_adapter = {name: adapter[name] for name in worker_fields if name in adapter}
+    if source is not None:
+        worker_adapter["inputSHA256"] = source.archive.sha256
+        worker_adapter["inputComponentsSHA256"] = {
+            name: archive.sha256 for name, archive in sorted(source.archives().items())
+        }
+    else:
+        worker_adapter["inputSHA256"] = raw.get("sha256")
+        worker_adapter["inputComponentsSHA256"] = {
+            str(name): str(item["sha256"])
+            for name, item in sorted(raw.get("components", {}).items())
+            if isinstance(item, dict) and isinstance(item.get("sha256"), str)
+        }
     worker_adapter["source"] = {
         key: adapter["source"][key] for key in ("agencyID", "routeTypes", "stopIDFromCode", "omitUntimedNonRevenueTrips")
         if key in (adapter.get("source") or {})
     }
+    worker_adapter["normalizedInputSHA256"] = normalized_input_sha256
+    worker_adapter["normalizationFingerprint"] = normalization_fingerprint
     return worker_adapter | {"archives": [str(path) for path in archive], "cities": cities,
                       "normalized": str(normalized) if normalized else None,
                       "pinnedInputs": {str(path): identity(path) for path in pinned}}
@@ -872,11 +1069,14 @@ def import_provider(
     *,
     delta_stop_times: bool = False,
     stop_times_delta_metrics: dict[str, int] | None = None,
+    stage_runner=None,
 ) -> None:
     parameters = {"provider_id": provider, "identifier_prefix": adapter["identifierPrefix"],
                   "stop_id_prefix": adapter["stopPrefix"],
                   "delta_stop_times": delta_stop_times,
                   "stop_times_delta_metrics": stop_times_delta_metrics}
+    if stage_runner is not None:
+        parameters["stage_runner"] = stage_runner
     if adapter["normalized"]:
         path = Path(adapter["normalized"])
         assert_sealed(path)
@@ -929,14 +1129,130 @@ def prepare_provider_datasets(job: dict, workspace: Path) -> dict[str, Path]:
     if not workspace.is_dir() or workspace.is_symlink():
         raise BuildBlocked("provider preparation workspace is not a real directory")
     prepared_paths: dict[str, Path] = {}
+    persistent_paths: set[Path] = set()
+    temporary_cache_directories: set[Path] = set()
+    cache_locks: list = []
     try:
-        for provider, adapter in job["adapters"].items():
-            prepared_path = workspace / f"native-provider-inputs-{uuid.uuid4().hex}.sqlite"
-            prepared_paths[provider] = prepared_path
-            connection = connect_provider_staging(prepared_path)
+        providers = list(job["adapters"].items())
+        for provider_number, (provider, adapter) in enumerate(providers, start=1):
             started = time.monotonic()
+            cache_context = None
+            cache_status = "DISABLED"
+            temporary_cache_directory = None
             try:
-                import_provider(connection, provider, adapter, workspace)
+                cache_context = _provider_input_cache_context(job, provider, adapter)
+                if cache_context is not None:
+                    cache_locks.append(cache_context["lock"])
+                    cached_path = _read_provider_input_cache(cache_context, provider)
+                    if cached_path is not None:
+                        prepared_paths[provider] = cached_path
+                        persistent_paths.add(cached_path)
+                        cache_status = "HIT"
+                    elif cache_context["directory"].exists():
+                        cache_status = "BYPASS_INVALID"
+                        cache_context["lock"].close()
+                        cache_locks.remove(cache_context["lock"])
+                        cache_context = None
+                    else:
+                        cache_status = "MISS"
+                        temporary_cache_directory = Path(tempfile.mkdtemp(
+                            prefix=f".{cache_context['key']}.tmp-",
+                            dir=cache_context["providerRoot"],
+                        ))
+                        temporary_cache_directories.add(temporary_cache_directory)
+                        prepared_paths[provider] = temporary_cache_directory / "provider.sqlite"
+            except (OSError, ValueError, TypeError) as error:
+                if cache_context is not None:
+                    lock = cache_context.get("lock")
+                    if lock in cache_locks:
+                        cache_locks.remove(lock)
+                        lock.close()
+                cache_context = None
+                cache_status = "SKIP_" + type(error).__name__
+            if cache_status == "HIT":
+                cached_path = prepared_paths[provider]
+                emit_event(
+                    "PROGRESS",
+                    operation="provider-input-preparation",
+                    stage="incremental-preflight",
+                    provider_id=provider,
+                    elapsed_seconds=time.monotonic() - started,
+                    details={
+                        "state": "completed",
+                        "providerNumber": provider_number,
+                        "providerCount": len(providers),
+                        "cacheStatus": "HIT",
+                        "allocatedBytes": cached_path.stat().st_blocks * 512,
+                    },
+                )
+                continue
+
+            prepared_path = prepared_paths.get(provider)
+            if prepared_path is None:
+                prepared_path = workspace / f"native-provider-inputs-{uuid.uuid4().hex}.sqlite"
+                prepared_paths[provider] = prepared_path
+            connection = connect_provider_staging(prepared_path)
+            emit_event(
+                "START",
+                operation="provider-input-preparation",
+                stage="incremental-preflight",
+                provider_id=provider,
+                details={
+                    "providerNumber": provider_number,
+                    "providerCount": len(providers),
+                    "adapterKind": adapter.get("kind"),
+                    "archiveCount": len(adapter.get("archives", [])),
+                    "preparedInputCache": cache_status,
+                },
+            )
+
+            def observe_import_stage(
+                stage_name: str,
+                callback,
+                *,
+                provider_id=provider,
+                provider_index=provider_number,
+                output_path=prepared_path,
+            ):
+                stage_started_at = time.monotonic()
+                emit_event(
+                    "START",
+                    operation="provider-input-stage",
+                    stage="incremental-preflight",
+                    provider_id=provider_id,
+                    details={
+                        "providerNumber": provider_index,
+                        "providerCount": len(providers),
+                        "table": stage_name,
+                    },
+                )
+                row_count = callback()
+                emit_event(
+                    "PROGRESS",
+                    operation="provider-input-stage",
+                    stage="incremental-preflight",
+                    provider_id=provider_id,
+                    elapsed_seconds=time.monotonic() - stage_started_at,
+                    details={
+                        "state": "completed",
+                        "providerNumber": provider_index,
+                        "providerCount": len(providers),
+                        "table": stage_name,
+                        "rowsProcessed": int(row_count) if isinstance(row_count, int) else None,
+                        "allocatedBytes": output_path.stat().st_blocks * 512
+                        if output_path.exists() else 0,
+                    },
+                )
+                return row_count
+
+            try:
+                import_provider(
+                    connection,
+                    provider,
+                    adapter,
+                    workspace,
+                    stage_runner=observe_import_stage,
+                )
                 connection.commit()
                 if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise BuildBlocked(f"{provider}: prepared provider integrity_check failed")
@@ -946,19 +1262,56 @@ def prepare_provider_datasets(job: dict, workspace: Path) -> dict[str, Path]:
             finally:
                 connection.close()
             assert_sealed(prepared_path)
+            if cache_context is not None and cache_status == "MISS":
+                try:
+                    cached_path = _publish_provider_input_cache(
+                        cache_context, provider, temporary_cache_directory,
+                    )
+                    temporary_cache_directories.discard(temporary_cache_directory)
+                    prepared_paths[provider] = cached_path
+                    persistent_paths.add(cached_path)
+                    cache_status = "PUBLISHED"
+                except OSError as error:
+                    if error.errno == errno.ENOSPC:
+                        raise
+                    cache_status = "MISS_NOT_PERSISTED"
+                except (ValueError, TypeError):
+                    cache_status = "MISS_NOT_PERSISTED"
             emit_event(
                 "PROGRESS",
                 operation="provider-input-preparation",
                 stage="incremental-preflight",
                 provider_id=provider,
                 elapsed_seconds=time.monotonic() - started,
-                details={"state": "completed", "allocatedBytes": prepared_path.stat().st_blocks * 512},
+                details={
+                    "state": "completed",
+                    "providerNumber": provider_number,
+                    "providerCount": len(providers),
+                    "cacheStatus": cache_status,
+                    "allocatedBytes": prepared_paths[provider].stat().st_blocks * 512,
+                },
             )
     except BaseException:
         for prepared_path in prepared_paths.values():
+            if prepared_path in persistent_paths:
+                continue
+            if any(prepared_path.is_relative_to(directory) for directory in temporary_cache_directories):
+                continue
             for suffix in ("", "-wal", "-shm", "-journal"):
                 prepared_path.with_name(prepared_path.name + suffix).unlink(missing_ok=True)
+        for directory in temporary_cache_directories:
+            if directory.exists() and not directory.is_symlink():
+                shutil.rmtree(directory)
+        for lock in cache_locks:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock.close()
         raise
+    job["_persistentProviderInputPaths"] = {str(path) for path in persistent_paths}
+    job["_temporaryProviderInputCacheDirectories"] = [str(path) for path in temporary_cache_directories]
+    job["_providerInputCacheLocks"] = cache_locks
     return prepared_paths
 
 
@@ -1034,6 +1387,132 @@ def _prepared_provider_owner_clause(table: str) -> tuple[str, str]:
     return entity_type, owner_match
 
 
+def _destination_provider_table_query(
+    table: str,
+    columns: list[str],
+    key_columns: tuple[str, ...],
+    entity_type: str,
+    provider_scope: tuple[str, ...],
+) -> tuple[str, tuple[str, ...]]:
+    """Build an ownership-driven read that probes the destination table by key."""
+    lookup_columns = {
+        "raw_stops": ("stop_id",),
+        "routes": ("route_id",),
+        "trips": ("trip_id",),
+        "calendar": ("service_id",),
+        "calendar_dates": ("service_id", "service_date"),
+        "pathways": ("pathway_id", "from_stop_id", "to_stop_id"),
+    }
+    table_lookup_columns = lookup_columns.get(table)
+    if table_lookup_columns is None:
+        raise BuildBlocked(f"unsupported destination provider table: {table}")
+    if not provider_scope:
+        raise BuildBlocked("destination provider scope is empty")
+
+    owner_columns = tuple(f"key_{index}" for index in range(1, len(table_lookup_columns) + 1))
+    selected_columns = ",".join(f't."{column}"' for column in columns)
+    owner_select = ",".join(f'p."{column}"' for column in owner_columns)
+    owner_match = " AND ".join(
+        f'o."{owner_column}"=t."{table_column}"'
+        for owner_column, table_column in zip(owner_columns, table_lookup_columns)
+    )
+    ordered_keys = ",".join(f't."{column}"' for column in key_columns)
+    placeholders = ",".join("?" for _ in provider_scope)
+    sql = (
+        f"WITH owned_keys({','.join(owner_columns)}) AS MATERIALIZED ("
+        f"SELECT DISTINCT {owner_select} FROM provider_entities AS p "
+        "INDEXED BY provider_entities_by_provider "
+        f"WHERE p.provider_id IN ({placeholders}) AND p.entity_type=?) "
+        f'SELECT {selected_columns} FROM owned_keys AS o CROSS JOIN "{table}" AS t '
+        f"WHERE {owner_match} ORDER BY {ordered_keys}"
+    )
+    return sql, (*provider_scope, entity_type)
+
+
+def _destination_provider_table_rows(
+    destination: sqlite3.Connection,
+    table: str,
+    columns: list[str],
+    key_columns: tuple[str, ...],
+    entity_type: str,
+    provider_scope: tuple[str, ...],
+):
+    """Yield each destination row owned by a provider scope exactly once."""
+    if table != "transfers":
+        query, parameters = _destination_provider_table_query(
+            table, columns, key_columns, entity_type, provider_scope,
+        )
+        return destination.execute(query, parameters), None
+
+    placeholders = ",".join("?" for _ in provider_scope)
+    owner_rows = destination.execute(
+        "SELECT DISTINCT p.key_1 FROM provider_entities AS p "
+        "INDEXED BY provider_entities_by_provider "
+        f"WHERE p.provider_id IN ({placeholders}) AND p.entity_type=? ORDER BY p.key_1",
+        (*provider_scope, entity_type),
+    )
+    scope_table = "phase7_transfer_scope"
+    destination.execute(f'DROP TABLE IF EXISTS temp."{scope_table}"')
+    destination.execute(
+        f'CREATE TEMP TABLE "{scope_table}" ('
+        "from_stop_id TEXT NOT NULL,to_stop_id TEXT NOT NULL,"
+        "from_trip_id TEXT NOT NULL,to_trip_id TEXT NOT NULL,"
+        "from_route_id TEXT NOT NULL,to_route_id TEXT NOT NULL,"
+        "PRIMARY KEY(from_stop_id,to_stop_id,from_trip_id,to_trip_id,from_route_id,to_route_id)"
+        ") WITHOUT ROWID"
+    )
+    transfer_keys = []
+    for (encoded_key,) in owner_rows:
+        parts = str(encoded_key).split("\x1f")
+        if len(parts) != 6:
+            raise BuildBlocked("destination transfer ownership key is malformed")
+        transfer_keys.append(tuple(parts))
+        if len(transfer_keys) >= 5_000:
+            destination.executemany(
+                f'INSERT OR IGNORE INTO temp."{scope_table}" VALUES (?,?,?,?,?,?)',
+                transfer_keys,
+            )
+            transfer_keys.clear()
+    if transfer_keys:
+        destination.executemany(
+            f'INSERT OR IGNORE INTO temp."{scope_table}" VALUES (?,?,?,?,?,?)',
+            transfer_keys,
+        )
+
+    predicates = " AND ".join(
+        f'o."{column}"=t."{column}"' for column in key_columns
+    )
+    selected_columns = ",".join(f't."{column}"' for column in columns)
+    ordered_keys = ",".join(f't."{column}"' for column in key_columns)
+    query = (
+        f'SELECT {selected_columns} FROM temp."{scope_table}" AS o '
+        f'CROSS JOIN transfers AS t WHERE {predicates} ORDER BY {ordered_keys}'
+    )
+    return destination.execute(query), scope_table
+
+
+def _destination_provider_agency_rows(
+    destination: sqlite3.Connection,
+    provider_scope: tuple[str, ...],
+):
+    """Read only agencies referenced by routes owned by the selected providers."""
+    if not provider_scope:
+        raise BuildBlocked("destination agency scope is empty")
+    placeholders = ",".join("?" for _ in provider_scope)
+    query = (
+        "WITH owned_routes(route_id) AS MATERIALIZED ("
+        "SELECT DISTINCT key_1 FROM provider_entities "
+        "INDEXED BY provider_entities_by_provider "
+        f"WHERE provider_id IN ({placeholders}) AND entity_type='routes'), "
+        "owned_agencies(agency_id) AS MATERIALIZED ("
+        "SELECT DISTINCT r.agency_id FROM owned_routes AS o "
+        "CROSS JOIN routes AS r WHERE r.route_id=o.route_id AND r.agency_id<>'') "
+        "SELECT a.agency_id,a.agency_name FROM owned_agencies AS o "
+        "CROSS JOIN agencies AS a WHERE a.agency_id=o.agency_id ORDER BY a.agency_id"
+    )
+    return destination.execute(query, provider_scope)
+
+
 def _prepared_table_rows(
     prepared: sqlite3.Connection,
     provider: str,
@@ -1099,13 +1578,30 @@ def _prepare_structural_table_delta(
     delta: sqlite3.Connection,
     *,
     observe_staging,
+    group_number: int = 0,
+    group_count: int = 0,
 ) -> dict[str, dict[str, int]]:
     """Stage only changed structural rows before the active write transaction."""
     destination = open_readonly(destination_path)
     results: dict[str, dict[str, int]] = {}
     try:
         tables = (("agencies", "agencies", ("agency_id",)),) + _PREPARED_PROVIDER_TABLES
-        for table, entity_type, key_columns in tables:
+        for table_number, (table, entity_type, key_columns) in enumerate(tables, start=1):
+            table_started_at = time.monotonic()
+            last_progress_at = table_started_at
+            emit_event(
+                "START",
+                operation="structural-delta-preparation",
+                stage="incremental-preflight",
+                provider_id="|".join(provider_scope),
+                details={
+                    "table": table,
+                    "groupNumber": group_number,
+                    "groupCount": group_count,
+                    "tableNumber": table_number,
+                    "tableCount": len(tables),
+                },
+            )
             destination_info = destination.execute(f'PRAGMA table_info("{table}")').fetchall()
             prepared_info = None
             for provider in provider_scope:
@@ -1138,30 +1634,21 @@ def _prepare_structural_table_delta(
             )
 
             if table == "agencies":
-                old_query = "SELECT agency_id,agency_name FROM agencies ORDER BY agency_id"
+                old_cursor = _destination_provider_agency_rows(destination, provider_scope)
+                scope_table = None
             else:
-                owner_type, owner_match = _prepared_provider_owner_clause(table)
-                placeholders = ",".join("?" for _ in provider_scope)
-                selected_columns = ",".join(f't."{column}"' for column in columns)
-                ordered_keys = ",".join(f't."{column}"' for column in key_columns)
-                old_query = (
-                    f"SELECT {selected_columns} "
-                    f'FROM "{table}" t WHERE EXISTS (SELECT 1 FROM provider_entities p '
-                    f'WHERE p.entity_type=? AND p.provider_id IN ({placeholders}) AND {owner_match}) '
-                    f"ORDER BY {ordered_keys}"
+                old_cursor, scope_table = _destination_provider_table_rows(
+                    destination, table, columns, key_columns, entity_type, provider_scope,
                 )
-
-            if table == "agencies":
-                old_rows = iter(destination.execute(old_query))
-            else:
-                old_rows = iter(destination.execute(old_query, (entity_type, *provider_scope)))
+            old_rows = iter(old_cursor)
             incoming_rows = iter(_prepared_group_rows(
                 prepared_paths, provider_scope, table, columns, key_columns,
             ))
+            # Emit START before the first fetch; the old query used to hide a full
+            # destination scan while waiting for this first row.
             old = next(old_rows, None)
             incoming = next(incoming_rows, None)
             key_positions = tuple(columns.index(column) for column in key_columns)
-            update_columns = [column for column in columns if column not in key_columns]
             rows_read = rows_compared = rows_inserted = rows_updated = rows_unchanged = 0
             staged: list[tuple] = []
 
@@ -1200,7 +1687,38 @@ def _prepare_structural_table_delta(
                     incoming = next(incoming_rows, None)
                 if len(staged) >= 5_000:
                     stage_rows()
+                now = time.monotonic()
+                if now - last_progress_at >= 45:
+                    delta_bytes = int(delta.execute("PRAGMA page_count").fetchone()[0]) * int(
+                        delta.execute("PRAGMA page_size").fetchone()[0]
+                    )
+                    emit_event(
+                        "PROGRESS",
+                        operation="structural-delta-preparation",
+                        stage="incremental-preflight",
+                        provider_id="|".join(provider_scope),
+                        elapsed_seconds=now - table_started_at,
+                        details={
+                            "state": "running",
+                            "table": table,
+                            "groupNumber": group_number,
+                            "groupCount": group_count,
+                            "rowsRead": rows_read,
+                            "rowsCompared": rows_compared,
+                            "rowsChanged": rows_inserted + rows_updated,
+                            "rowsInserted": rows_inserted,
+                            "rowsUpdated": rows_updated,
+                            "rowsDeleted": 0,
+                            "rowsUnchanged": rows_unchanged,
+                            "stagingBytes": delta_bytes,
+                            "freeBytes": free_bytes(destination_path.parent),
+                        },
+                    )
+                    last_progress_at = now
             stage_rows()
+            old_cursor.close()
+            if scope_table is not None:
+                destination.execute(f'DROP TABLE temp."{scope_table}"')
             results[table] = {
                 "rowsRead": rows_read,
                 "rowsComparedBeforeWrite": rows_compared,
@@ -1209,6 +1727,7 @@ def _prepare_structural_table_delta(
                 "rowsDeleted": 0,
                 "rowsUnchanged": rows_unchanged,
                 "rowsChanged": rows_inserted + rows_updated,
+                "elapsedSeconds": round(time.monotonic() - table_started_at, 3),
             }
             emit_event(
                 "PROGRESS",
@@ -1217,8 +1736,15 @@ def _prepare_structural_table_delta(
                 provider_id="|".join(provider_scope),
                 details={
                     "table": table,
+                    "groupNumber": group_number,
+                    "groupCount": group_count,
                     "rowsRead": rows_read,
                     "rowsChanged": rows_inserted + rows_updated,
+                    "rowsInserted": rows_inserted,
+                    "rowsUpdated": rows_updated,
+                    "rowsUnchanged": rows_unchanged,
+                    "elapsedSeconds": round(time.monotonic() - table_started_at, 3),
+                    "freeBytes": free_bytes(destination_path.parent),
                 },
             )
         return results
@@ -1233,6 +1759,8 @@ def _prepare_ownership_table_delta(
     delta: sqlite3.Connection,
     *,
     observe_staging,
+    group_number: int = 0,
+    group_count: int = 0,
 ) -> dict[str, dict[str, int]]:
     """Stage provider-ownership changes before the writer lock is acquired."""
     ownership_tables = (
@@ -1265,10 +1793,14 @@ def _prepare_ownership_table_delta(
                 delta.commit()
                 observe_staging()
             agency_rows = destination.execute(
-                """SELECT DISTINCT route.agency_id
-                   FROM routes route JOIN provider_entities owner
-                     ON owner.entity_type='routes' AND owner.key_1=route.route_id
-                   WHERE owner.provider_id=? AND route.agency_id<>''
+                """WITH owned_routes(route_id) AS MATERIALIZED (
+                     SELECT DISTINCT key_1 FROM provider_entities
+                     INDEXED BY provider_entities_by_provider
+                     WHERE provider_id=? AND entity_type='routes'
+                   )
+                   SELECT DISTINCT route.agency_id
+                   FROM owned_routes owner CROSS JOIN routes route
+                   WHERE route.route_id=owner.route_id AND route.agency_id<>''
                    ORDER BY route.agency_id""",
                 (provider,),
             )
@@ -1280,6 +1812,8 @@ def _prepare_ownership_table_delta(
                 delta.commit()
                 observe_staging()
         for table, key_columns in ownership_tables:
+            table_started_at = time.monotonic()
+            last_progress_at = table_started_at
             info = destination.execute(f'PRAGMA table_info("{table}")').fetchall()
             columns = [str(row[1]) for row in info]
             if not set(key_columns) <= set(columns):
@@ -1299,6 +1833,19 @@ def _prepare_ownership_table_delta(
             key_positions = tuple(columns.index(column) for column in key_columns)
             rows_read = rows_compared = rows_inserted = rows_updated = rows_deleted = rows_unchanged = 0
             staged: list[tuple] = []
+
+            emit_event(
+                "START",
+                operation="ownership-delta-preparation",
+                stage="incremental-preflight",
+                provider_id="|".join(provider_scope),
+                details={
+                    "table": table,
+                    "groupNumber": group_number,
+                    "groupCount": group_count,
+                    "providerCount": len(provider_scope),
+                },
+            )
 
             def flush() -> None:
                 if not staged:
@@ -1352,6 +1899,35 @@ def _prepare_ownership_table_delta(
                             incoming = next(incoming_rows, None)
                         if len(staged) >= 5_000:
                             flush()
+                        if rows_read and rows_read % 10_000 == 0:
+                            now = time.monotonic()
+                            if now - last_progress_at >= 45:
+                                delta_bytes = int(delta.execute("PRAGMA page_count").fetchone()[0]) * int(
+                                    delta.execute("PRAGMA page_size").fetchone()[0]
+                                )
+                                emit_event(
+                                    "PROGRESS",
+                                    operation="ownership-delta-preparation",
+                                    stage="incremental-preflight",
+                                    provider_id="|".join(provider_scope),
+                                    elapsed_seconds=now - table_started_at,
+                                    details={
+                                        "state": "running",
+                                        "table": table,
+                                        "groupNumber": group_number,
+                                        "groupCount": group_count,
+                                        "rowsRead": rows_read,
+                                        "rowsCompared": rows_compared,
+                                        "rowsChanged": rows_inserted + rows_updated + rows_deleted,
+                                        "rowsInserted": rows_inserted,
+                                        "rowsUpdated": rows_updated,
+                                        "rowsDeleted": rows_deleted,
+                                        "rowsUnchanged": rows_unchanged,
+                                        "stagingBytes": delta_bytes,
+                                        "freeBytes": free_bytes(destination_path.parent),
+                                    },
+                                )
+                                last_progress_at = now
             flush()
             results[table] = {
                 "rowsRead": rows_read,
@@ -1369,8 +1945,16 @@ def _prepare_ownership_table_delta(
                 provider_id="|".join(provider_scope),
                 details={
                     "table": table,
+                    "groupNumber": group_number,
+                    "groupCount": group_count,
                     "rowsRead": rows_read,
                     "rowsChanged": rows_inserted + rows_updated + rows_deleted,
+                    "rowsInserted": rows_inserted,
+                    "rowsUpdated": rows_updated,
+                    "rowsDeleted": rows_deleted,
+                    "rowsUnchanged": rows_unchanged,
+                    "elapsedSeconds": round(time.monotonic() - table_started_at, 3),
+                    "freeBytes": free_bytes(destination_path.parent),
                 },
             )
         unique_old_route_count = int(delta.execute(
@@ -1829,6 +2413,26 @@ def _winner_stop_times_rows(
             yield tuple(row)
 
 
+def _destination_stop_times_query(
+    provider_scope: tuple[str, ...],
+) -> tuple[str, tuple[str, ...]]:
+    """Build an ownership-driven stop-time read using the trip index."""
+    if not provider_scope:
+        raise BuildBlocked("stop-time delta provider scope is empty")
+    placeholders = ",".join("?" for _ in provider_scope)
+    sql = (
+        "WITH owned_trip_ids(trip_id) AS MATERIALIZED ("
+        "SELECT DISTINCT p.key_1 FROM provider_entities AS p "
+        "INDEXED BY provider_entities_by_provider "
+        f"WHERE p.provider_id IN ({placeholders}) AND p.entity_type='trips') "
+        "SELECT s.trip_id,s.raw_stop_id,s.arrival_time,s.departure_time,"
+        "s.departure_seconds,s.stop_sequence "
+        "FROM owned_trip_ids AS o CROSS JOIN stop_times AS s INDEXED BY stop_times_by_trip "
+        "WHERE s.trip_id=o.trip_id ORDER BY s.trip_id,s.stop_sequence"
+    )
+    return sql, provider_scope
+
+
 def _prepare_stop_times_delta(
     destination_path: Path,
     prepared_paths: dict[str, Path],
@@ -1839,6 +2443,8 @@ def _prepare_stop_times_delta(
     reserved_staging_bytes: int,
     maximum_staging_bytes: int,
     minimum_free_bytes: int,
+    group_number: int = 0,
+    group_count: int = 0,
 ) -> dict[str, int]:
     """Compare old and prepared stop times before opening the write transaction."""
     if not provider_scope or any(provider not in prepared_paths for provider in provider_scope):
@@ -1846,14 +2452,7 @@ def _prepare_stop_times_delta(
     output_path = output_path.resolve()
     if output_path.exists() or output_path.is_symlink():
         raise BuildBlocked("stop-time delta output already exists")
-    placeholders = ",".join("?" for _ in provider_scope)
-    old_sql = f"""SELECT s.trip_id,s.raw_stop_id,s.arrival_time,s.departure_time,
-                         s.departure_seconds,s.stop_sequence
-                  FROM stop_times s
-                  WHERE EXISTS (SELECT 1 FROM provider_entities p
-                    WHERE p.entity_type='trips' AND p.key_1=s.trip_id
-                      AND p.provider_id IN ({placeholders}))
-                  ORDER BY s.trip_id,s.stop_sequence"""
+    old_sql, old_parameters = _destination_stop_times_query(provider_scope)
     incoming_connections: list[sqlite3.Connection] = []
     winner_connection = None
     winner_writer = None
@@ -1886,6 +2485,18 @@ def _prepare_stop_times_delta(
             raise BuildBlocked("stop-time delta preparation reached the protected free-space reserve")
 
     try:
+        emit_event(
+            "START",
+            operation="stop-time-delta-preparation",
+            stage="incremental-preflight",
+            provider_id="|".join(provider_scope),
+            details={
+                "providerScope": list(provider_scope),
+                "groupNumber": group_number,
+                "groupCount": group_count,
+                "table": "stop_times",
+            },
+        )
         delta.execute("PRAGMA temp_store=FILE")
         delta.execute("PRAGMA synchronous=OFF")
         delta.executescript("""
@@ -1950,20 +2561,18 @@ def _prepare_stop_times_delta(
 
         source = open_readonly(destination_path)
         try:
-            old_rows = iter(source.execute(old_sql, provider_scope))
+            old_rows = iter(source.execute(old_sql, old_parameters))
             old = next(old_rows, None)
             incoming = iter(incoming_rows)
             new = next(incoming, None)
             old_count = incoming_count = update_count = insert_count = delete_count = unchanged_count = 0
+            changed_fields = {
+                "raw_stop_id": 0,
+                "arrival_time": 0,
+                "departure_time": 0,
+                "departure_seconds": 0,
+            }
             batches = {"updates": [], "inserts": [], "deletes": []}
-
-            emit_event(
-                "START",
-                operation="stop-time-delta-preparation",
-                stage="incremental-preflight",
-                provider_id="|".join(provider_scope),
-                details={"providerScope": list(provider_scope)},
-            )
 
             def report_progress() -> None:
                 nonlocal last_progress_at, last_progress_rows
@@ -1980,6 +2589,10 @@ def _prepare_stop_times_delta(
                     elapsed_seconds=now - delta_started_at,
                     details={
                         "state": "running",
+                        "providerScope": list(provider_scope),
+                        "groupNumber": group_number,
+                        "groupCount": group_count,
+                        "table": "stop_times",
                         "oldRows": old_count,
                         "incomingRows": incoming_count,
                         "rowsRead": rows_read,
@@ -1990,8 +2603,10 @@ def _prepare_stop_times_delta(
                         "rowsUpdated": update_count,
                         "rowsInserted": insert_count,
                         "rowsDeleted": delete_count,
+                        "changedFields": changed_fields.copy(),
                         "deltaAllocatedBytes": allocated(output_path),
                         "peakStagingBytes": peak_staging_bytes,
+                        "freeBytes": free_bytes(data_root),
                     },
                 )
                 last_progress_at = now
@@ -2031,6 +2646,14 @@ def _prepare_stop_times_delta(
                     if tuple(old[1:5]) != tuple(new[1:5]):
                         batches["updates"].append(tuple(new))
                         update_count += 1
+                        for column, position in (
+                            ("raw_stop_id", 1),
+                            ("arrival_time", 2),
+                            ("departure_time", 3),
+                            ("departure_seconds", 4),
+                        ):
+                            if old[position] != new[position]:
+                                changed_fields[column] += 1
                     else:
                         unchanged_count += 1
                     old = next(old_rows, None)
@@ -2050,6 +2673,10 @@ def _prepare_stop_times_delta(
                 elapsed_seconds=time.monotonic() - delta_started_at,
                 details={
                     "state": "completed",
+                    "providerScope": list(provider_scope),
+                    "groupNumber": group_number,
+                    "groupCount": group_count,
+                    "table": "stop_times",
                     "oldRows": old_count,
                     "incomingRows": incoming_count,
                     "rowsRead": old_count + incoming_count,
@@ -2058,6 +2685,7 @@ def _prepare_stop_times_delta(
                     "rowsInserted": insert_count,
                     "rowsDeleted": delete_count,
                     "rowsUnchanged": unchanged_count,
+                    "changedFields": changed_fields.copy(),
                     "deltaAllocatedBytes": allocated(output_path),
                     "peakStagingBytes": peak_staging_bytes,
                 },
@@ -2075,6 +2703,8 @@ def _prepare_stop_times_delta(
             provider_scope,
             delta,
             observe_staging=observe_staging,
+            group_number=group_number,
+            group_count=group_count,
         )
         ownership_metrics = _prepare_ownership_table_delta(
             destination_path,
@@ -2082,6 +2712,8 @@ def _prepare_stop_times_delta(
             provider_scope,
             delta,
             observe_staging=observe_staging,
+            group_number=group_number,
+            group_count=group_count,
         )
         delta.commit()
         observe_staging()
@@ -2096,8 +2728,10 @@ def _prepare_stop_times_delta(
             "rowsInserted": insert_count,
             "rowsDeleted": delete_count,
             "rowsUnchanged": unchanged_count,
+            "changedFields": changed_fields,
             "peakStagingBytes": peak_staging_bytes,
             "deltaAllocatedBytes": allocated(output_path),
+                    "freeBytes": free_bytes(data_root),
             "structuralTables": structural_metrics,
             "ownershipTables": ownership_metrics,
         }
@@ -3102,10 +3736,10 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
     provider_inputs = job.get("providerInputs", {})
     if not isinstance(provider_inputs, dict) or set(provider_inputs) - set(imported):
         raise BuildBlocked("provider input receipts do not match imported providers")
-    for provider, record in sorted(provider_inputs.items()):
-        if not isinstance(record, dict) or not isinstance(record.get("sha256"), str):
+    for provider, input_record in sorted(provider_inputs.items()):
+        if not isinstance(input_record, dict) or not isinstance(input_record.get("sha256"), str):
             raise BuildBlocked(f"{provider}: provider input receipt is invalid")
-        encoded = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        encoded = json.dumps(input_record, sort_keys=True, separators=(",", ":"))
         connection.execute(
             """INSERT INTO metadata(key, value) VALUES(?, ?)
                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
@@ -3336,9 +3970,40 @@ def execute_native_candidate(
                 if set(members) <= prepared_delta_providers
                 for provider in members
             }
-            for key, members in merge_groups.items():
-                if not set(members) <= prepared_delta_providers:
-                    continue
+            delta_work = [
+                (key, tuple(members))
+                for key, members in sorted(merge_groups.items())
+                if set(members) <= prepared_delta_providers
+            ]
+            delta_work.extend(
+                (provider, (provider,))
+                for provider in sorted(prepared_delta_providers - grouped_provider_ids)
+            )
+            emit_event(
+                "PROGRESS",
+                operation="provider-delta-plan",
+                stage="incremental-preflight",
+                details={
+                    "groupCount": len(delta_work),
+                    "providerCount": len(prepared_delta_providers),
+                    "groups": [
+                        {"groupNumber": index, "groupID": key, "providers": list(members)}
+                        for index, (key, members) in enumerate(delta_work, start=1)
+                    ],
+                    "skippedProviderCount": len(scoped_delta_providers - prepared_delta_providers),
+                    "skippedProviders": sorted(scoped_delta_providers - prepared_delta_providers),
+                },
+            )
+            for group_number, (key, members) in enumerate(delta_work, start=1):
+                group_started_at = time.monotonic()
+                emit_event(
+                    "START",
+                    operation="provider-delta-group",
+                    stage="incremental-preflight",
+                    provider_id="|".join(members),
+                    details={"groupID": key, "groupNumber": group_number,
+                             "groupCount": len(delta_work), "providerScope": list(members)},
+                )
                 delta_path = Path(preparation_workspace) / (
                     "native-stop-times-delta-" + uuid.uuid4().hex + ".sqlite"
                 )
@@ -3352,6 +4017,8 @@ def execute_native_candidate(
                     reserved_staging_bytes=current_reserved_staging_bytes,
                     maximum_staging_bytes=maximum_staging_bytes,
                     minimum_free_bytes=minimum_free_bytes,
+                    group_number=group_number,
+                    group_count=len(delta_work),
                 )
                 delta_bytes = delta_metrics["deltaAllocatedBytes"]
                 peak_preparation_staging_bytes = max(
@@ -3359,39 +4026,40 @@ def execute_native_candidate(
                     current_reserved_staging_bytes + delta_metrics["peakStagingBytes"],
                 )
                 current_reserved_staging_bytes += delta_bytes
-                group_deltas[key] = {
+                delta_record = {
                     "path": str(delta_path),
                     "identity": list(identity(delta_path)),
                     "members": list(members),
                     "metrics": delta_metrics,
                 }
-            for provider in sorted(prepared_delta_providers - grouped_provider_ids):
-                delta_path = Path(preparation_workspace) / (
-                    "native-stop-times-delta-" + uuid.uuid4().hex + ".sqlite"
+                if len(members) == 1 and key == members[0]:
+                    single_deltas[members[0]] = delta_record
+                else:
+                    group_deltas[key] = delta_record
+                emit_event(
+                    "PROGRESS",
+                    operation="provider-delta-group",
+                    stage="incremental-preflight",
+                    provider_id="|".join(members),
+                    elapsed_seconds=time.monotonic() - group_started_at,
+                    details={
+                        "state": "completed",
+                        "groupID": key,
+                        "groupNumber": group_number,
+                        "groupCount": len(delta_work),
+                        "rowsRead": delta_metrics.get("rowsRead", 0),
+                        "rowsChanged": sum(delta_metrics.get(name, 0) for name in (
+                            "rowsUpdated", "rowsInserted", "rowsDeleted",
+                        )),
+                        "rowsUpdated": delta_metrics.get("rowsUpdated", 0),
+                        "rowsInserted": delta_metrics.get("rowsInserted", 0),
+                        "rowsDeleted": delta_metrics.get("rowsDeleted", 0),
+                        "stopTimeChangedFields": delta_metrics.get("changedFields", {}),
+                        "deltaAllocatedBytes": delta_metrics.get("deltaAllocatedBytes", 0),
+                        "peakStagingBytes": delta_metrics.get("peakStagingBytes", 0),
+                        "freeBytes": free_bytes(root),
+                    },
                 )
-                stop_time_delta_paths.add(delta_path)
-                delta_metrics = _prepare_stop_times_delta(
-                    database,
-                    prepared_paths,
-                    (provider,),
-                    delta_path,
-                    data_root=Path(root),
-                    reserved_staging_bytes=current_reserved_staging_bytes,
-                    maximum_staging_bytes=maximum_staging_bytes,
-                    minimum_free_bytes=minimum_free_bytes,
-                )
-                delta_bytes = delta_metrics["deltaAllocatedBytes"]
-                peak_preparation_staging_bytes = max(
-                    peak_preparation_staging_bytes,
-                    current_reserved_staging_bytes + delta_metrics["peakStagingBytes"],
-                )
-                current_reserved_staging_bytes += delta_bytes
-                single_deltas[provider] = {
-                    "path": str(delta_path),
-                    "identity": list(identity(delta_path)),
-                    "members": [provider],
-                    "metrics": delta_metrics,
-                }
             metrics["seconds"]["provider_data_delta_preparation"] = (
                 time.monotonic() - stop_times_delta_started
             )
@@ -3433,6 +4101,8 @@ def execute_native_candidate(
                 peak_preparation_staging_bytes, prepared_allocated_bytes
             )
         except BaseException:
+            persistent_paths = job.get("_persistentProviderInputPaths", set())
+            temporary_cache_directories = job.get("_temporaryProviderInputCacheDirectories", [])
             for delta_path in stop_time_delta_paths:
                 for suffix in (
                     "", "-wal", "-shm", "-journal", ".winners.sqlite",
@@ -3440,10 +4110,20 @@ def execute_native_candidate(
                 ):
                     delta_path.with_name(delta_path.name + suffix).unlink(missing_ok=True)
             for prepared_path in prepared_paths.values():
+                if str(prepared_path) in persistent_paths or any(
+                    prepared_path.is_relative_to(Path(directory))
+                    for directory in temporary_cache_directories
+                ):
+                    continue
                 for suffix in ("", "-wal", "-shm", "-journal"):
                     prepared_path.with_name(prepared_path.name + suffix).unlink(missing_ok=True)
+            for directory in temporary_cache_directories:
+                cache_directory = Path(directory)
+                if cache_directory.exists() and not cache_directory.is_symlink():
+                    shutil.rmtree(cache_directory)
             if temporary_workspace is not None:
                 temporary_workspace.cleanup()
+            _release_provider_input_cache_locks(job)
             raise
         job["preparedProviderDatabases"] = {
             provider: {"path": str(path), "identity": list(identity(path))}
@@ -3497,6 +4177,8 @@ def execute_native_candidate(
         )
         return {"status": "CANDIDATE_UPDATED", "journal": str(journal), "metrics": metrics}
     finally:
+        persistent_paths = job.get("_persistentProviderInputPaths", set())
+        temporary_cache_directories = job.get("_temporaryProviderInputCacheDirectories", [])
         for delta_path in stop_time_delta_paths:
             for suffix in (
                 "", "-wal", "-shm", "-journal", ".winners.sqlite",
@@ -3504,10 +4186,20 @@ def execute_native_candidate(
             ):
                 delta_path.with_name(delta_path.name + suffix).unlink(missing_ok=True)
         for prepared_path in prepared_paths.values():
+            if str(prepared_path) in persistent_paths or any(
+                prepared_path.is_relative_to(Path(directory))
+                for directory in temporary_cache_directories
+            ):
+                continue
             for suffix in ("", "-wal", "-shm", "-journal"):
                 prepared_path.with_name(prepared_path.name + suffix).unlink(missing_ok=True)
+        for directory in temporary_cache_directories:
+            cache_directory = Path(directory)
+            if cache_directory.exists() and not cache_directory.is_symlink():
+                shutil.rmtree(cache_directory)
         if temporary_workspace is not None:
             temporary_workspace.cleanup()
+        _release_provider_input_cache_locks(job)
 
 
 def build_database(source: Path, destination: Path, job: dict) -> dict:

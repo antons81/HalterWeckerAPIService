@@ -2029,6 +2029,7 @@ def _run_with_stable_baseline(args) -> dict:
                     "estimatedJournalBytes": journal_estimate,
                     "maximumStagingBytes": maximum_staging_bytes,
                     "preparationWorkspace": str(work_root),
+                    "providerInputCacheRoot": str(args.seed_cache / "external-build"),
                     "work": sqlite_inspection["work"],
                     "adapters": sqlite_inspection["adapters"],
                     "calendarAdapters": sqlite_inspection["calendarAdapters"],
