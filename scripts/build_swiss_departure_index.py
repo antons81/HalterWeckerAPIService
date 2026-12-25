@@ -39,6 +39,28 @@ def filename(stop_id: str) -> str:
     return hashlib.sha256(stop_id.encode("utf-8")).hexdigest() + ".json"
 
 
+def stop_payload_matches(previous_path: Path, payload: dict) -> bool:
+    """Return whether a prior stop file has the same data apart from fetch time."""
+    if (previous_path.parent.is_symlink() or previous_path.is_symlink()
+            or not previous_path.is_file()):
+        return False
+    try:
+        previous = json.loads(previous_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(previous, dict):
+        return False
+    previous_feed = previous.get("staticFeed")
+    current_feed = payload.get("staticFeed")
+    if not isinstance(previous_feed, dict) or not isinstance(current_feed, dict):
+        return False
+    previous = {**previous, "staticFeed": {**previous_feed}}
+    current = {**payload, "staticFeed": {**current_feed}}
+    previous["staticFeed"].pop("fetchedAt", None)
+    current["staticFeed"].pop("fetchedAt", None)
+    return previous == current
+
+
 def service_active(service: dict | None, date: str) -> bool:
     if not service:
         return False
@@ -76,9 +98,13 @@ def main():
     parser.add_argument("--gtfs-url", required=True)
     parser.add_argument("--cities", default="config/swiss-cities.json")
     parser.add_argument("--output", default="docs/data/swiss-static")
+    parser.add_argument("--reuse-from")
     args = parser.parse_args()
 
     output = Path(args.output)
+    reuse_from = Path(args.reuse_from) if args.reuse_from else None
+    if reuse_from is not None and (reuse_from.is_symlink() or not reuse_from.is_dir()):
+        parser.error("--reuse-from must be an existing regular directory")
     shutil.rmtree(output, ignore_errors=True)
     (output / "stops").mkdir(parents=True)
     cities = json.loads(Path(args.cities).read_text())
@@ -140,6 +166,8 @@ def main():
                     terminals[row["trip_id"]] = row.get("stop_id", "")
             generated = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             manifest = {"schemaVersion": 1, "generatedAt": generated, "stopCount": len(selected), "stops": {}}
+            reused_stop_files = 0
+            written_stop_files = 0
             for stop_id, stop in selected.items():
                 items = departures.get(stop_id, [])
                 for item in items:
@@ -147,9 +175,20 @@ def main():
                         item["destination"] = all_stops.get(terminals.get(item["tripId"]), {}).get("stop_name") or "Unbekanntes Ziel"
                 payload = {"staticFeed": {"version": feed_info.get("feed_version") or feed_info.get("feed_start_date"), "fetchedAt": generated}, "timezone": "Europe/Zurich", "stop": {"id": stop_id, "name": stop.get("stop_name", ""), "platform": stop.get("platform_code") or None}, "departures": items}
                 name = filename(stop_id)
-                (output / "stops" / name).write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+                previous_path = reuse_from / "stops" / name if reuse_from is not None else None
+                if previous_path is not None and stop_payload_matches(previous_path, payload):
+                    reused_stop_files += 1
+                else:
+                    (output / "stops" / name).write_text(
+                        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    written_stop_files += 1
                 manifest["stops"][stop_id] = name
             (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")))
+            print(
+                f"[SwissStatic] stop-files total={len(selected)} reused={reused_stop_files} "
+                f"written={written_stop_files}"
+            )
 
             # Also generate city-level compact index for iOS client (like Netherlands pattern)
             city_output = output.parent / "departures"

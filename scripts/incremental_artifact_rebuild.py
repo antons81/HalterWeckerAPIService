@@ -346,6 +346,17 @@ def prepare_artifact_rebuilds(
                 "--gtfs-url", str(input_path), "--cities", str(repository / "config/swiss-cities.json"),
                 "--output", str(output / "swiss-static"),
             ]
+            previous_receipt_path = release / "stop-data/provenance/input-artifacts.json"
+            previous_static = release / "stop-data/swiss-static"
+            if (previous_receipt_path.is_file() and not previous_receipt_path.is_symlink()
+                    and previous_static.is_dir() and not previous_static.is_symlink()):
+                try:
+                    previous_sources = _read_json(previous_receipt_path).get("sources", {})
+                except (OSError, UnicodeDecodeError, AttributeError, json.JSONDecodeError):
+                    previous_sources = {}
+                previous_source = previous_sources.get(source_id) if isinstance(previous_sources, dict) else None
+                if isinstance(previous_source, dict) and previous_source.get("sha256") == expected_sha:
+                    command.extend(("--reuse-from", str(previous_static)))
             subprocess.run(command, cwd=repository, check=True, env=os.environ.copy())
             manifest_entries.extend(entries)
         elif adapter_id == "rnv-network-overlay":
