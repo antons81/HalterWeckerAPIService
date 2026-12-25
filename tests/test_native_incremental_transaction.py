@@ -167,6 +167,57 @@ class NativeIncrementalTransactionTests(unittest.TestCase):
             self.assertLess(evidence["bytes"], evidence["rawBytes"])
             connection.rollback()
 
+    def test_undo_capture_batches_disk_guards_and_replays_in_reverse_order(self) -> None:
+        transaction_directory = self.root / "capture-batched-undo"
+        transaction_directory.mkdir()
+        with closing(sqlite3.connect(self.database, isolation_level=None)) as connection:
+            connection.executemany(
+                "INSERT INTO rows(id, value) VALUES (?, 'old')",
+                ((f"batch-{index:04d}",) for index in range(1_024)),
+            )
+            connection.commit()
+            connection.execute("BEGIN IMMEDIATE")
+            guard_calls = 0
+
+            def guard() -> int:
+                nonlocal guard_calls
+                guard_calls += 1
+                return 0
+
+            def apply(database: sqlite3.Connection) -> None:
+                database.execute(
+                    "UPDATE rows SET value='updated' WHERE id LIKE 'batch-%'"
+                )
+                database.execute("INSERT INTO rows VALUES('batch-new', 'inserted')")
+                database.execute(
+                    "UPDATE rows SET value='updated-again' WHERE id='batch-new'"
+                )
+                database.execute("DELETE FROM rows WHERE id='batch-0000'")
+
+            evidence = native._capture_changes(
+                connection, transaction_directory, apply, guard
+            )
+            native._undo_changes(
+                connection,
+                transaction_directory,
+                {"undo": evidence, "mutations": []},
+            )
+            connection.commit()
+
+            self.assertEqual(guard_calls, 9)
+            self.assertEqual(evidence["guardChecks"], guard_calls)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM rows WHERE id LIKE 'batch-%' AND value='old'"
+                ).fetchone(),
+                (1_024,),
+            )
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT 1 FROM rows WHERE id='batch-new'"
+                ).fetchone()
+            )
+
     def active_baseline_evidence(self):
         information = self.active_database.stat()
         metadata_path = self.active / "release-metadata.json"

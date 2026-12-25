@@ -31,6 +31,7 @@ MARKER_PREFIX = "nativeIncrementalOperation:"
 JOURNAL_VERSION = 1
 BLOCKING_READER_STATES = frozenset({"PUBLISHING", "RESEALING", "ROLLING_BACK", "RECOVERY_REQUIRED"})
 UNDO_CHUNK_BYTES = 1024 * 1024
+UNDO_GUARD_INTERVAL = 128
 UNDO_FORMAT = "zlib-chunks-v1"
 
 
@@ -1294,6 +1295,7 @@ def _capture_changes(db, directory, apply, guard):
     last_progress_at = started_at
     last_progress_rows = 0
     captured_rows = 0
+    guard_checks = 0
     raw_undo_bytes = 0
     last_mutation = None
     chunk = bytearray()
@@ -1322,12 +1324,15 @@ def _capture_changes(db, directory, apply, guard):
     )
     with undo.open("xb") as stream:
         def record(key, *values):
-            nonlocal captured_rows, raw_undo_bytes, last_mutation, last_progress_at, last_progress_rows
+            nonlocal captured_rows, guard_checks, raw_undo_bytes
+            nonlocal last_mutation, last_progress_at, last_progress_rows
             data = json.dumps([key, [_encode_value(x) for x in values]],
                               allow_nan=False, separators=(",", ":")).encode()
             frame = data + len(data).to_bytes(8, "big")
-            if guard():
-                raise NativeTransactionError("undo budget exhausted")
+            if captured_rows % UNDO_GUARD_INTERVAL == 0:
+                guard_checks += 1
+                if guard():
+                    raise NativeTransactionError("undo budget exhausted")
             chunk.extend(frame)
             raw_undo_bytes += len(frame)
             if len(chunk) >= UNDO_CHUNK_BYTES:
@@ -1437,6 +1442,7 @@ def _capture_changes(db, directory, apply, guard):
         elapsed_seconds=time.monotonic() - started_at,
         details={
             "capturedRows": sum(counts.values()),
+            "guardChecks": guard_checks,
             "undoUncompressedBytes": raw_undo_bytes,
             "undoLogicalBytes": undo.stat().st_size,
             "undoAllocatedBytes": allocated_size(undo),
@@ -1447,7 +1453,8 @@ def _capture_changes(db, directory, apply, guard):
         },
     )
     return {"sha256": digest.hexdigest(), "templates": templates, "counts": counts,
-            "bytes": undo.stat().st_size, "rawBytes": raw_undo_bytes, "format": UNDO_FORMAT}
+            "bytes": undo.stat().st_size, "rawBytes": raw_undo_bytes,
+            "guardChecks": guard_checks, "format": UNDO_FORMAT}
 
 
 def _undo_changes(db, directory, journal):
@@ -1510,6 +1517,20 @@ def _undo_compressed_changes(db: sqlite3.Connection, path: Path, evidence: dict)
 
 def _undo_raw_frame_block(db: sqlite3.Connection, payload: bytes, templates: dict) -> None:
     position = len(payload)
+    batch_key = None
+    batch_values = []
+
+    def apply_batch() -> None:
+        if not batch_values:
+            return
+        template = templates[batch_key]
+        cursor = db.executemany(
+            template,
+            (tuple(map(_decode_value, values)) for values in batch_values),
+        )
+        if cursor.rowcount != len(batch_values):
+            raise NativeTransactionError("undo did not restore exactly one row")
+
     while position:
         if position < 8:
             raise NativeTransactionError("invalid undo frame")
@@ -1517,8 +1538,19 @@ def _undo_raw_frame_block(db: sqlite3.Connection, payload: bytes, templates: dic
         frame_start = position - 8 - length
         if length <= 0 or frame_start < 0:
             raise NativeTransactionError("invalid undo frame")
-        _undo_raw_frame(db, payload[frame_start:position - 8], templates)
+        try:
+            key, values = json.loads(payload[frame_start:position - 8])
+            if key not in templates:
+                raise KeyError(key)
+        except (ValueError, TypeError, KeyError) as error:
+            raise NativeTransactionError("undo frame is invalid") from error
+        if batch_key is not None and key != batch_key:
+            apply_batch()
+            batch_values.clear()
+        batch_key = key
+        batch_values.append(values)
         position = frame_start
+    apply_batch()
 
 
 def _undo_raw_frame(db: sqlite3.Connection, payload: bytes, templates: dict) -> None:
@@ -1722,6 +1754,9 @@ def apply_candidate_update(
                     journal["undo"] = _capture_changes(
                         connection, transaction_dir, apply_with_manifest, disk_guard
                     )
+                    if metrics is not None:
+                        metrics["undoGuardChecks"] = journal["undo"]["guardChecks"]
+                        metrics["undoCapturedRows"] = sum(journal["undo"]["counts"].values())
                 for mutation in mutations:
                     connection.execute(mutation.forward, mutation.parameters)
                     if fault_hook:
