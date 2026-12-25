@@ -2161,6 +2161,66 @@ class UnifiedSQLiteTests(unittest.TestCase):
                     )
                 destination.close()
 
+    def test_structural_agency_insert_reuses_identical_unowned_destination_row(self):
+        destination = sqlite3.connect(":memory:")
+        columns = ("agency_id", "agency_name", "agency_url", "agency_timezone")
+        destination.execute(
+            "CREATE TABLE agencies (agency_id TEXT PRIMARY KEY, agency_name TEXT, "
+            "agency_url TEXT, agency_timezone TEXT)"
+        )
+        target = ("au-transperth:SCT-RRP", "Transperth", "https://example.test", "Australia/Perth")
+        destination.execute("INSERT INTO agencies VALUES (?, ?, ?, ?)", target)
+        delta_path = self.root / "structural-agency-identical-insert.sqlite"
+        delta_columns = (
+            "operation",
+            *(f"__phase7_before_{column}" for column in columns),
+            *columns,
+        )
+        with sqlite3.connect(delta_path) as delta:
+            delta.execute(
+                'CREATE TABLE structural_delta_agencies ('
+                + ",".join(f'"{column}" TEXT' for column in delta_columns)
+                + ")"
+            )
+            delta.execute(
+                "INSERT INTO structural_delta_agencies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("insert", *(None for _ in columns), *target),
+            )
+
+        applied = stage._apply_prepared_structural_table_delta(
+            destination,
+            delta_path,
+            "agencies",
+            ("agency_id",),
+            {"rowsRead": 1, "rowsChanged": 1, "rowsInserted": 1},
+            ("australia-transperth",),
+        )
+        self.assertEqual(applied["rowsChanged"], 0)
+        self.assertEqual(applied["rowsInserted"], 0)
+        self.assertEqual(
+            destination.execute("SELECT * FROM agencies WHERE agency_id=?", (target[0],)).fetchone(),
+            target,
+        )
+
+        destination.execute(
+            "UPDATE agencies SET agency_name='Conflicting operator' WHERE agency_id=?",
+            (target[0],),
+        )
+        with self.assertRaisesRegex(
+            stage.BuildBlocked,
+            r"prepared structural delta conflicts with an already-applied target: "
+            r"table=agencies;providers=australia-transperth;key=\('au-transperth:SCT-RRP',\)",
+        ):
+            stage._apply_prepared_structural_table_delta(
+                destination,
+                delta_path,
+                "agencies",
+                ("agency_id",),
+                {"rowsRead": 1, "rowsChanged": 1, "rowsInserted": 1},
+                ("australia-transperth",),
+            )
+        destination.close()
+
     def test_independent_groups_reject_conflicting_shared_agency_updates(self):
         providers = ("cta-chicago", "stm-montreal")
         labels = {"cta-chicago": "CTA agency update", "stm-montreal": "STM agency update"}
