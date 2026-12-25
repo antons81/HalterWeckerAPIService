@@ -1973,6 +1973,7 @@ def _prepare_structural_table_delta(
             derived_columns = {"canonical_stop_id", "terminal_stop_id"}
             columns = [column for column in prepared_columns
                        if column in destination_columns and column not in derived_columns]
+            ignored_update_columns = {"source_order"} if table == "raw_stops" else set()
             if not set(key_columns) <= set(columns):
                 raise BuildBlocked(f"{provider_scope[0]}: prepared key is missing for {table}")
 
@@ -2009,6 +2010,13 @@ def _prepare_structural_table_delta(
             old = next(old_rows, None)
             incoming = next(incoming_rows, None)
             key_positions = tuple(columns.index(column) for column in key_columns)
+            ignored_update_positions = tuple(
+                columns.index(column) for column in ignored_update_columns if column in columns
+            )
+            changed_fields = {
+                column: 0 for column in columns
+                if column not in key_columns and column not in ignored_update_columns
+            }
             rows_read = rows_compared = rows_inserted = rows_updated = rows_unchanged = 0
             staged: list[tuple] = []
 
@@ -2038,9 +2046,18 @@ def _prepare_structural_table_delta(
                 else:
                     rows_read += 2
                     rows_compared += 1
-                    if tuple(old[position] for position in range(len(columns))) != incoming:
-                        staged.append(("update", *old, *incoming))
+                    target = list(incoming)
+                    for position in ignored_update_positions:
+                        target[position] = old[position]
+                    changed_positions = [
+                        position for position, (previous, current) in enumerate(zip(old, target))
+                        if previous != current
+                    ]
+                    if changed_positions:
+                        staged.append(("update", *old, *target))
                         rows_updated += 1
+                        for position in changed_positions:
+                            changed_fields[columns[position]] += 1
                     else:
                         rows_unchanged += 1
                     old = next(old_rows, None)
@@ -2070,6 +2087,7 @@ def _prepare_structural_table_delta(
                             "rowsUpdated": rows_updated,
                             "rowsDeleted": 0,
                             "rowsUnchanged": rows_unchanged,
+                            "changedFields": changed_fields.copy(),
                             "stagingBytes": delta_bytes,
                             "freeBytes": free_bytes(destination_path.parent),
                         },
@@ -2087,6 +2105,7 @@ def _prepare_structural_table_delta(
                 "rowsDeleted": 0,
                 "rowsUnchanged": rows_unchanged,
                 "rowsChanged": rows_inserted + rows_updated,
+                "changedFields": changed_fields.copy(),
                 "elapsedSeconds": round(time.monotonic() - table_started_at, 3),
             }
             emit_event(
@@ -2103,6 +2122,7 @@ def _prepare_structural_table_delta(
                     "rowsInserted": rows_inserted,
                     "rowsUpdated": rows_updated,
                     "rowsUnchanged": rows_unchanged,
+                    "changedFields": changed_fields.copy(),
                     "elapsedSeconds": round(time.monotonic() - table_started_at, 3),
                     "freeBytes": free_bytes(destination_path.parent),
                 },
@@ -2586,7 +2606,11 @@ def _apply_prepared_table(
     quoted_columns = ",".join(f'"{column}"' for column in columns)
     sql = f'INSERT INTO "{table}" ({quoted_columns}) VALUES ({placeholders})'
     if delta:
-        update_columns = [column for column in columns if column not in key_columns]
+        ignored_update_columns = {"source_order"} if table == "raw_stops" else set()
+        update_columns = [
+            column for column in columns
+            if column not in key_columns and column not in ignored_update_columns
+        ]
         if update_columns:
             conflict = ",".join(f'"{column}"' for column in key_columns)
             assignments = ",".join(

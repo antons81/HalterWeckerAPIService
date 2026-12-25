@@ -447,6 +447,60 @@ class UnifiedSQLiteTests(unittest.TestCase):
             "departure_seconds": 1,
         })
 
+    def test_raw_stop_source_order_change_does_not_create_or_apply_update(self):
+        provider = "germany"
+        destination_path = self.root / "raw-stop-order-destination.sqlite"
+        prepared_path = self.root / "raw-stop-order-prepared.sqlite"
+        delta_path = self.root / "raw-stop-order-delta.sqlite"
+        self.make_full(destination_path, {provider: self.sources[provider]})
+        self.make_full(prepared_path, {provider: self.sources[provider]})
+
+        with sqlite3.connect(destination_path) as connection:
+            old_order = dict(connection.execute(
+                "SELECT stop_id,source_order FROM raw_stops ORDER BY stop_id"
+            ))
+        with sqlite3.connect(prepared_path) as connection:
+            connection.execute("UPDATE raw_stops SET source_order=source_order+100")
+            connection.execute(
+                "UPDATE raw_stops SET stop_name='Changed Terminal' WHERE stop_id='s2'"
+            )
+
+        with closing(sqlite3.connect(delta_path)) as delta:
+            metrics = stage._prepare_structural_table_delta(
+                destination_path,
+                {provider: prepared_path},
+                (provider,),
+                delta,
+                observe_staging=lambda: None,
+                group_number=1,
+                group_count=1,
+            )
+
+        stop_metrics = metrics["raw_stops"]
+        self.assertEqual(stop_metrics["rowsUpdated"], 1)
+        self.assertEqual(stop_metrics["changedFields"]["stop_name"], 1)
+        self.assertNotIn("source_order", stop_metrics["changedFields"])
+
+        with closing(sqlite3.connect(destination_path)) as destination:
+            applied = stage._apply_prepared_structural_table_delta(
+                destination,
+                delta_path,
+                "raw_stops",
+                ("stop_id",),
+                stop_metrics,
+                (provider,),
+            )
+            destination.commit()
+            current = dict(destination.execute(
+                "SELECT stop_id,source_order FROM raw_stops ORDER BY stop_id"
+            ))
+            terminal_name = destination.execute(
+                "SELECT stop_name FROM raw_stops WHERE stop_id='s2'"
+            ).fetchone()[0]
+        self.assertEqual(applied["rowsUpdated"], 1)
+        self.assertEqual(current, old_order)
+        self.assertEqual(terminal_name, "Changed Terminal")
+
     def test_native_delta_queries_are_provider_driven_and_deduplicate_shared_ownership(self):
         provider_scope = ("cta-chicago", "stm-montreal")
         with closing(sqlite3.connect(self.db)) as connection:
