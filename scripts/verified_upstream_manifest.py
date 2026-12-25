@@ -46,7 +46,9 @@ from scripts.gtfs_early_validation import (
     validate_calendar_window, validation_contract,
 )
 from scripts.gtfs_source_cache import GTFSArtifactCache, validate_gtfs_archive
-from scripts.pipeline_observability import OperationMonitor, ProgressReporter, emit_event
+from scripts.pipeline_observability import (
+    OperationMonitor, ProgressReporter, emit_event, safe_error_detail,
+)
 from scripts.incremental_build_planner import Manifest, Window, load_baseline, read_object
 from scripts.incremental_unified_sqlite import REPO, source_registry
 from scripts.normalized_provider_artifact import (
@@ -255,12 +257,15 @@ def persist_verified_cache_heads(
         summary["reasons"] = {"same-cache-root": 1}
         return summary
 
-    def skip(reason: str, source_id: str) -> None:
+    def skip(reason: str, source_id: str, error: Exception | None = None) -> None:
         summary["skipped"] = int(summary["skipped"]) + 1
         reasons = summary["reasons"]
         reasons[reason] = reasons.get(reason, 0) + 1
+        details = {"status": "SKIP", "reason": reason}
+        if error is not None:
+            details["errorDetail"] = safe_error_detail(error)
         emit_event("PROGRESS", operation="persist-raw-cache", stage="incremental-preflight",
-                   provider_id=source_id, details={"status": "SKIP", "reason": reason})
+                   provider_id=source_id, details=details)
 
     for parent in (Path("."), Path("austria")):
         source_root = source / parent
@@ -360,7 +365,7 @@ def persist_verified_cache_heads(
                            provider_id=source_id, elapsed_seconds=time.monotonic() - started,
                            details={"status": "promoted", "bytesCopied": allocated})
             except (OSError, ValueError, zipfile.BadZipFile) as error:
-                skip("promotion-failed:" + type(error).__name__, source_id)
+                skip("promotion-failed:" + type(error).__name__, source_id, error)
 
     if int(summary["skipped"]):
         summary["status"] = "PARTIAL"

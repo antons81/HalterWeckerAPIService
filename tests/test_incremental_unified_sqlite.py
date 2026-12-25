@@ -5,6 +5,7 @@ Created by Anton on 2026-11-30.
 
 import fcntl
 import hashlib
+import io
 import json
 import os
 import signal
@@ -15,7 +16,7 @@ import sys
 import unittest
 import zipfile
 from argparse import Namespace
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1015,6 +1016,7 @@ class UnifiedSQLiteTests(unittest.TestCase):
             key: inspected[key]
             for key in (
                 "work", "adapters", "windows", "calendarEvidence", "calendarAdapters",
+                "releaseID", "manifestRecord",
             )
         }
         job.update(
@@ -1970,6 +1972,283 @@ class UnifiedSQLiteTests(unittest.TestCase):
             self.assertEqual(scoped.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertIsNone(scoped.execute("PRAGMA foreign_key_check").fetchone())
         self.assertEqual(content(self.db), self.baseline_sha)
+
+    def test_independent_groups_accept_identical_shared_agency_update(self):
+        providers = ("cta-chicago", "stm-montreal")
+        for provider in providers:
+            self.prepare_shared_agency_feed(provider, "shared-agency-update")
+
+        self.write_inputs()
+        inspected = stage.inspect_plan(self.data, self.input)
+        for provider in providers:
+            self.assertEqual(inspected["work"][provider], stage.Operation.SCOPED_UPDATE)
+
+        candidate = self.data / "releases" / "private-shared-agency"
+        candidate.mkdir()
+        shutil.copyfile(self.db, candidate / stage.DATABASE)
+        with sqlite3.connect(candidate / stage.DATABASE) as connection:
+            connection.execute(
+                "INSERT INTO metadata(key, value) VALUES('releaseID', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (candidate.name,),
+            )
+            connection.commit()
+        job = {
+            key: inspected[key]
+            for key in (
+                "work", "adapters", "windows", "calendarEvidence", "calendarAdapters",
+            )
+        }
+        for provider in providers:
+            job["adapters"][provider]["identifierPrefix"] = "shared:"
+        job.update(
+            releaseID=candidate.name,
+            baselineReleaseID=inspected["releaseID"],
+            baselineManifestRecord=inspected["manifestRecord"],
+            databaseVersion="shared-agency-delta-fixture",
+            estimatedJournalBytes=16 * 1024 * 1024,
+            providerInputCacheRoot=str(self.data / "cache" / "gtfs" / "external-build"),
+        )
+        prepare = stage._prepare_stop_times_delta
+        preparation_calls = 0
+
+        def fail_second_delta(*args, **kwargs):
+            nonlocal preparation_calls
+            preparation_calls += 1
+            if preparation_calls == 2:
+                raise stage.BuildBlocked("simulated interruption after first delta group")
+            return prepare(*args, **kwargs)
+
+        with patch.object(stage, "_prepare_stop_times_delta", side_effect=fail_second_delta), \
+                self.assertRaisesRegex(stage.BuildBlocked, "simulated interruption"):
+            stage.execute_native_candidate(
+                self.data, candidate, job, "shared-agency-delta-fixture",
+            )
+
+        delta_cache_root = self.data / "cache" / "gtfs" / "external-build" / "native-incremental"
+        delta_cache_entries = [path for path in delta_cache_root.iterdir() if path.is_dir()]
+        self.assertEqual(len(delta_cache_entries), 1)
+        partial_manifest = json.loads(
+            (delta_cache_entries[0] / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(len(partial_manifest["groups"]), 1)
+
+        resumed_calls = 0
+
+        def resume_missing_delta(*args, **kwargs):
+            nonlocal resumed_calls
+            resumed_calls += 1
+            return prepare(*args, **kwargs)
+
+        with patch.object(stage, "_prepare_stop_times_delta", side_effect=resume_missing_delta):
+            report = stage.execute_native_candidate(
+                self.data, candidate, job, "shared-agency-delta-fixture",
+            )
+
+        self.assertEqual(report["status"], "CANDIDATE_UPDATED")
+        self.assertEqual(resumed_calls, 1)
+        self.assertEqual(list(delta_cache_root.iterdir()), [delta_cache_root / ".lock"])
+
+    def test_native_delta_cache_resumes_partial_groups_in_plan_order(self):
+        from scripts.incremental_unified_sqlite import _publish_native_delta_cache
+
+        provider_root = self.data / "cache" / "gtfs" / "external-build" / "native-incremental"
+        provider_root.mkdir(parents=True)
+        work = [("z-group", ("z-provider",)), ("a-group", ("a-provider",)),
+                ("m-group", ("m-provider",))]
+        context = {
+            "providerRoot": provider_root,
+            "directory": provider_root / ("f" * 64),
+            "key": "f" * 64,
+            "descriptor": {"groups": [{"groupID": key} for key, _ in work]},
+        }
+
+        def record_for(index):
+            source = self.root / f"native-delta-{index}.sqlite"
+            with sqlite3.connect(source) as connection:
+                connection.execute("CREATE TABLE sample(value TEXT)")
+                connection.execute("INSERT INTO sample VALUES(?)", (work[index][0],))
+            return {
+                "path": str(source),
+                "identity": list(stage.identity(source)),
+                "members": list(work[index][1]),
+                "metrics": {"rowsRead": index + 1, "rowsChanged": 1},
+            }
+
+        cached_groups = {}
+        for index in (0, 2):
+            cached_groups[work[index][0]] = _publish_native_delta_cache(
+                context, work, index, record_for(index),
+            )
+        resumed = stage._read_native_delta_cache(context, work)
+        self.assertEqual(set(resumed), {"z-group", "m-group"})
+        cached_groups["a-group"] = _publish_native_delta_cache(
+            context, work, 1, record_for(1),
+        )
+        complete = stage._read_native_delta_cache(context, work)
+        self.assertEqual(list(complete), ["z-group", "a-group", "m-group"])
+        self.assertEqual(complete["a-group"]["metrics"]["rowsRead"], 2)
+        from scripts.published_artifact_retention import Retention
+
+        retention = Retention(
+            self.data,
+            self.data / "cache" / "gtfs" / "external-departure-partitions",
+        )
+        entry = retention.capture(context["directory"].resolve(), "native-incremental", "transformed")
+        self.assertTrue(entry.complete, entry.reason)
+
+    def test_structural_baseline_replay_and_conflict_guard_cover_all_tables(self):
+        key_columns_by_table = {
+            "agencies": ("agency_id",),
+            "raw_stops": ("stop_id",),
+            "routes": ("route_id",),
+            "trips": ("trip_id",),
+            "calendar": ("service_id",),
+            "calendar_dates": ("service_id", "service_date"),
+            "transfers": (
+                "from_stop_id", "to_stop_id", "from_trip_id", "to_trip_id",
+                "from_route_id", "to_route_id",
+            ),
+            "pathways": ("pathway_id",),
+        }
+        for table, keys in key_columns_by_table.items():
+            with self.subTest(table=table):
+                columns = (*keys, "payload")
+                quoted_columns = ",".join(f'"{column}" TEXT NOT NULL' for column in columns)
+                primary_key = ",".join(f'"{column}"' for column in keys)
+                destination = sqlite3.connect(":memory:")
+                destination.execute(
+                    f'CREATE TABLE "{table}" ({quoted_columns}, PRIMARY KEY ({primary_key}))'
+                )
+                key_values = tuple(f"key-{index}" for index in range(len(keys)))
+                baseline = (*key_values, "before")
+                target = (*key_values, "after")
+                destination.execute(
+                    f'INSERT INTO "{table}" VALUES ({",".join("?" for _ in columns)})',
+                    baseline,
+                )
+                delta_path = self.root / f"structural-{table}.sqlite"
+                before_columns = tuple(f"__phase7_before_{column}" for column in columns)
+                delta_columns = ("operation", *before_columns, *columns)
+                with sqlite3.connect(delta_path) as delta:
+                    delta.execute(
+                        f'CREATE TABLE "structural_delta_{table}" ('
+                        + ",".join(f'"{column}"' + (" TEXT" if index == 0 else " TEXT")
+                                   for index, column in enumerate(delta_columns))
+                        + ")"
+                    )
+                    delta.execute(
+                        f'INSERT INTO "structural_delta_{table}" VALUES '
+                        f'({",".join("?" for _ in delta_columns)})',
+                        ("update", *baseline, *target),
+                    )
+                metrics = {"rowsRead": 1, "rowsChanged": 1, "rowsUpdated": 1}
+                first = stage._apply_prepared_structural_table_delta(
+                    destination, delta_path, table, keys, metrics, ("provider-one",),
+                )
+                replay = stage._apply_prepared_structural_table_delta(
+                    destination, delta_path, table, keys, metrics, ("provider-two",),
+                )
+                self.assertEqual(first["rowsChanged"], 1)
+                self.assertEqual(replay["rowsChanged"], 0)
+                destination.execute(
+                    f'UPDATE "{table}" SET payload=? WHERE {" AND ".join(f"{key}=?" for key in keys)}',
+                    ("conflicting-value", *key_values),
+                )
+                with self.assertRaisesRegex(stage.BuildBlocked, f"table={table}"):
+                    stage._apply_prepared_structural_table_delta(
+                        destination, delta_path, table, keys, metrics, ("provider-three",),
+                    )
+                destination.close()
+
+    def test_independent_groups_reject_conflicting_shared_agency_updates(self):
+        providers = ("cta-chicago", "stm-montreal")
+        labels = {"cta-chicago": "CTA agency update", "stm-montreal": "STM agency update"}
+        for provider in providers:
+            self.prepare_shared_agency_feed(provider, labels[provider])
+
+        self.write_inputs()
+        inspected = stage.inspect_plan(self.data, self.input)
+        for provider in providers:
+            self.assertEqual(inspected["work"][provider], stage.Operation.SCOPED_UPDATE)
+
+        candidate = self.data / "releases" / "private-conflicting-agency"
+        candidate.mkdir()
+        shutil.copyfile(self.db, candidate / stage.DATABASE)
+        with sqlite3.connect(candidate / stage.DATABASE) as connection:
+            connection.execute(
+                "INSERT INTO metadata(key, value) VALUES('releaseID', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (candidate.name,),
+            )
+            connection.commit()
+        candidate_database = candidate / stage.DATABASE
+        baseline_sha = content(candidate_database)
+        job = {
+            key: inspected[key]
+            for key in (
+                "work", "adapters", "windows", "calendarEvidence", "calendarAdapters",
+            )
+        }
+        for provider in providers:
+            job["adapters"][provider]["identifierPrefix"] = "shared:"
+        job.update(
+            releaseID=candidate.name,
+            baselineReleaseID=inspected["releaseID"],
+            baselineManifestRecord=inspected["manifestRecord"],
+            databaseVersion="shared-agency-conflict-fixture",
+            estimatedJournalBytes=16 * 1024 * 1024,
+            providerInputCacheRoot=str(self.data / "cache" / "gtfs" / "external-build"),
+        )
+        first_output = io.StringIO()
+        with redirect_stderr(first_output), self.assertRaisesRegex(
+                stage.BuildBlocked,
+                "prepared structural delta conflicts with an already-applied target: table=agencies",
+        ):
+            stage.execute_native_candidate(self.data, candidate, job, "shared-agency-conflict-fixture")
+        self.assertIn('"cacheStatus":"PUBLISHED"', first_output.getvalue())
+        delta_cache_root = self.data / "cache" / "gtfs" / "external-build" / "native-incremental"
+        delta_cache_entries = [path for path in delta_cache_root.iterdir() if path.is_dir()]
+        self.assertEqual(len(delta_cache_entries), 1)
+
+        second_output = io.StringIO()
+        with redirect_stderr(second_output), self.assertRaisesRegex(
+                stage.BuildBlocked,
+                "prepared structural delta conflicts with an already-applied target: table=agencies",
+        ):
+            stage.execute_native_candidate(self.data, candidate, job, "shared-agency-conflict-fixture")
+        self.assertIn('"cacheStatus":"HIT"', second_output.getvalue())
+        self.assertNotIn('"operation":"stop-time-delta-preparation"', second_output.getvalue())
+        self.assertEqual(len([path for path in delta_cache_root.iterdir() if path.is_dir()]), 1)
+        self.assertEqual(content(candidate_database), baseline_sha)
+
+    def prepare_shared_agency_feed(self, provider, agency_name):
+        self.set_feed(provider, 2, agency_name)
+        original = self.root / self.sources[provider]["path"]
+        rewritten = self.root / f"{provider}-shared-agency.zip"
+        short = "cta" if provider == "cta-chicago" else "stm"
+        with zipfile.ZipFile(original) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        members["routes.txt"] = members["routes.txt"].decode("utf-8").replace(
+            "\nr,", f"\nroute-{short},"
+        ).encode("utf-8")
+        members["trips.txt"] = members["trips.txt"].decode("utf-8").replace(
+            "r,svc,t", f"route-{short},service-{short},trip-{short}-"
+        ).encode("utf-8")
+        stop_times = members["stop_times.txt"].decode("utf-8")
+        for index in range(2):
+            stop_times = stop_times.replace(f"t{index},", f"trip-{short}-{index},")
+        members["stop_times.txt"] = stop_times.encode("utf-8")
+        members["calendar.txt"] = members["calendar.txt"].decode("utf-8").replace(
+            "\nsvc,", f"\nservice-{short},"
+        ).encode("utf-8")
+        with zipfile.ZipFile(rewritten, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, contents in members.items():
+                archive.writestr(name, contents)
+        self.sources[provider] = self.sources[provider] | {
+            "path": rewritten.name,
+            "sha256": content(rewritten),
+        }
 
     def test_austrian_linz_sources_update_as_one_atomic_group(self):
         providers = ("ooevv", "linz-ag")

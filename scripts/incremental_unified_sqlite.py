@@ -24,7 +24,7 @@ import tempfile
 import time
 import uuid
 import zipfile
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -74,6 +74,9 @@ LINUX_FICLONE = 0x40049409
 CLONE_UNAVAILABLE = frozenset({errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTTY, errno.EINVAL})
 NATIVE_PROVIDER_INPUT_CACHE_VERSION = 1
 NATIVE_PROVIDER_INPUT_CACHE_LAYER = "native-provider-input"
+NATIVE_DELTA_CACHE_VERSION = 2
+NATIVE_DELTA_CACHE_LAYER = "native-incremental-delta"
+NATIVE_DELTA_CACHE_PROVIDER = "native-incremental"
 
 
 def scoped_adapter_archive(archive, adapter):
@@ -188,6 +191,358 @@ def _provider_input_cache_context(job: dict, provider: str, adapter: dict) -> di
         "descriptorSHA256": key,
         "lock": lock,
     }
+
+
+def _native_delta_cache_context(job: dict, delta_work: list[tuple[str, tuple[str, ...]]]) -> dict | None:
+    cache_root_value = job.get("providerInputCacheRoot")
+    baseline_record = job.get("baselineManifestRecord")
+    if not isinstance(cache_root_value, (str, Path)) or not isinstance(baseline_record, dict):
+        return None
+    adapters = job.get("adapters")
+    if not isinstance(adapters, dict):
+        return None
+
+    provider_inputs = {}
+    for provider, adapter in sorted(adapters.items()):
+        if not isinstance(adapter, dict):
+            return None
+        provider_inputs[provider] = {
+            name: adapter.get(name)
+            for name in (
+                "inputSHA256", "inputComponentsSHA256", "kind", "agencyID", "sqlEnabled",
+                "identifierPrefix", "stopPrefix", "mode", "timezone", "publicIdentifierPrefix",
+                "normalizedInputSHA256", "normalizationFingerprint", "source",
+                "cities", "explicitModeCities",
+            )
+        }
+        provider_inputs[provider]["normalizedInput"] = adapter.get("normalized") is not None
+    descriptor = {
+        "cacheLayer": NATIVE_DELTA_CACHE_LAYER,
+        "cacheVersion": NATIVE_DELTA_CACHE_VERSION,
+        "baselineReleaseID": job.get("baselineReleaseID"),
+        "baselineManifestRecord": baseline_record,
+        "providerInputs": provider_inputs,
+        "preparedDeltaProviders": sorted(job.get("preparedDeltaProviders", ())),
+        "groups": [
+            {"groupID": key, "members": list(members)}
+            for key, members in delta_work
+        ],
+    }
+    try:
+        encoded = json.dumps(
+            descriptor, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        )
+    except (TypeError, ValueError):
+        return None
+
+    cache_root = Path(cache_root_value)
+    if cache_root.is_symlink():
+        raise ValueError("native delta cache root is a symlink")
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_root = cache_root.resolve(strict=True)
+    provider_root = cache_root / NATIVE_DELTA_CACHE_PROVIDER
+    if provider_root.is_symlink():
+        raise ValueError("native delta cache directory is a symlink")
+    provider_root.mkdir(exist_ok=True)
+    if not provider_root.is_dir():
+        raise ValueError("native delta cache path is not a directory")
+    key = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    lock = (provider_root / ".lock").open("a+b")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    except BaseException:
+        lock.close()
+        raise
+    return {
+        "providerRoot": provider_root,
+        "directory": provider_root / key,
+        "key": key,
+        "descriptor": descriptor,
+        "lock": lock,
+    }
+
+
+def _read_native_delta_cache(
+    context: dict, delta_work: list[tuple[str, tuple[str, ...]]],
+) -> dict[str, dict]:
+    directory = context["directory"]
+    if not directory.exists():
+        return {}
+    if directory.is_symlink() or not directory.is_dir():
+        return {}
+    manifest_path = directory / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return {}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return {}
+        groups = manifest.get("groups") if isinstance(manifest, dict) else None
+        outputs = manifest.get("cachedOutputs") if isinstance(manifest, dict) else None
+        if (
+            manifest.get("cacheLayer") != NATIVE_DELTA_CACHE_LAYER
+            or manifest.get("cacheVersion") != NATIVE_DELTA_CACHE_VERSION
+            or manifest.get("status") != "complete"
+            or manifest.get("providerID") != NATIVE_DELTA_CACHE_PROVIDER
+            or manifest.get("key") != context["key"]
+            or manifest.get("descriptor") != context["descriptor"]
+            or not isinstance(groups, list)
+            or not isinstance(outputs, list)
+        ):
+            return {}
+        expected = {
+            index: (group_id, members)
+            for index, (group_id, members) in enumerate(delta_work)
+        }
+        output_by_path = {
+            output.get("path"): output
+            for output in outputs
+            if isinstance(output, dict) and isinstance(output.get("path"), str)
+        }
+        cached = {}
+        seen_indices = set()
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            index = group.get("groupIndex")
+            if not isinstance(index, int) or isinstance(index, bool) or index in seen_indices:
+                continue
+            seen_indices.add(index)
+            expected_group = expected.get(index)
+            filename = group.get("output")
+            if (
+                expected_group is None
+                or group.get("groupID") != expected_group[0]
+                or group.get("members") != list(expected_group[1])
+                or not isinstance(group.get("metrics"), dict)
+                or not isinstance(filename, str)
+                or Path(filename).name != filename
+                or not filename.startswith(f"delta-{index:03d}-")
+                or not filename.endswith(".sqlite")
+            ):
+                continue
+            output = output_by_path.get(filename)
+            path = directory / filename
+            try:
+                if (
+                    not isinstance(output, dict)
+                    or output.get("size") != path.stat(follow_symlinks=False).st_size
+                    or path.is_symlink()
+                    or not path.is_file()
+                    or output.get("fileIdentity") != _provider_input_cache_file_identity(path)
+                ):
+                    continue
+                assert_sealed(path)
+            except (OSError, ValueError, BuildBlocked):
+                continue
+            group_id = expected_group[0]
+            cached[group_id] = {
+                "path": str(path),
+                "identity": list(identity(path)),
+                "members": list(expected_group[1]),
+                "metrics": group["metrics"],
+            }
+        return cached
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return {}
+
+
+def _publish_native_delta_cache(
+    context: dict,
+    delta_work: list[tuple[str, tuple[str, ...]]],
+    group_index: int,
+    group_record: dict,
+) -> dict | None:
+    final_directory = context["directory"]
+    if final_directory.is_symlink():
+        return None
+    provider_root = context["providerRoot"]
+    if not final_directory.exists():
+        final_directory.mkdir()
+    if not final_directory.is_dir():
+        return None
+    previous_manifest_path = final_directory / "manifest.json"
+    previous_manifest = None
+    if previous_manifest_path.exists() or previous_manifest_path.is_symlink():
+        if previous_manifest_path.is_symlink():
+            return None
+        try:
+            previous_manifest = json.loads(previous_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if (
+            not isinstance(previous_manifest, dict)
+            or
+            previous_manifest.get("cacheLayer") != NATIVE_DELTA_CACHE_LAYER
+            or previous_manifest.get("cacheVersion") != NATIVE_DELTA_CACHE_VERSION
+            or previous_manifest.get("providerID") != NATIVE_DELTA_CACHE_PROVIDER
+            or previous_manifest.get("key") != context["key"]
+            or previous_manifest.get("descriptor") != context["descriptor"]
+            or previous_manifest.get("status") != "complete"
+        ):
+            return None
+    elif any(final_directory.iterdir()):
+        unexpected = [
+            path for path in final_directory.iterdir()
+            if not path.is_file()
+            or path.is_symlink()
+            or not (
+                re.fullmatch(r"delta-[0-9]{3}-[a-f0-9]{32}\.sqlite", path.name)
+                or re.fullmatch(r"manifest\.json\.tmp-[a-f0-9]{32}", path.name)
+            )
+        ]
+        if unexpected:
+            return None
+
+    expected_group = delta_work[group_index] if 0 <= group_index < len(delta_work) else None
+    if expected_group is None or group_record.get("members") != list(expected_group[1]):
+        return None
+    group_id = expected_group[0]
+    cached = _read_native_delta_cache(context, delta_work)
+    if group_id in cached:
+        return cached[group_id]
+
+    source = Path(str(group_record["path"]))
+    if source.is_symlink() or not source.is_file():
+        return None
+    expected_identity = group_record.get("identity")
+    if expected_identity is not None and list(identity(source)) != list(expected_identity):
+        return None
+    filename = f"delta-{group_index:03d}-{uuid.uuid4().hex}.sqlite"
+    target = final_directory / filename
+    manifest_temp = final_directory / f"manifest.json.tmp-{uuid.uuid4().hex}"
+    source_moved = False
+    manifest_replaced = False
+    old_files = set()
+    if isinstance(previous_manifest, dict):
+        for previous_group in previous_manifest.get("groups", []):
+            if (
+                isinstance(previous_group, dict)
+                and previous_group.get("groupIndex") == group_index
+                and isinstance(previous_group.get("output"), str)
+            ):
+                old_files.add(final_directory / previous_group["output"])
+    try:
+        if source.stat().st_dev != final_directory.stat().st_dev:
+            return None
+        os.replace(source, target)
+        source_moved = True
+        target.chmod(0o444)
+        with target.open("rb") as stream:
+            os.fsync(stream.fileno())
+        file_identity = _provider_input_cache_file_identity(target)
+        prior = _read_native_delta_cache(context, delta_work)
+        prior[group_id] = {
+            "path": str(target),
+            "identity": list(identity(target)),
+            "members": list(expected_group[1]),
+            "metrics": group_record["metrics"],
+        }
+        group_indexes = {key: index for index, (key, _) in enumerate(delta_work)}
+        groups = []
+        outputs = []
+        for key in sorted(prior, key=lambda value: group_indexes[value]):
+            index = group_indexes[key]
+            record = prior[key]
+            output_path = Path(record["path"])
+            output_identity = _provider_input_cache_file_identity(output_path)
+            output_name = output_path.name
+            groups.append({
+                "groupIndex": index,
+                "groupID": key,
+                "members": list(record["members"]),
+                "output": output_name,
+                "metrics": record["metrics"],
+            })
+            outputs.append({
+                "path": output_name,
+                "size": output_identity["size"],
+                "fileIdentity": output_identity,
+            })
+        manifest = {
+            "cacheLayer": NATIVE_DELTA_CACHE_LAYER,
+            "cacheVersion": NATIVE_DELTA_CACHE_VERSION,
+            "providerID": NATIVE_DELTA_CACHE_PROVIDER,
+            "key": context["key"],
+            "descriptor": context["descriptor"],
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+            "status": "complete",
+            "groups": groups,
+            "cachedOutputs": outputs,
+        }
+        with manifest_temp.open("x", encoding="utf-8") as stream:
+            json.dump(manifest, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        manifest_temp.chmod(0o444)
+        os.replace(manifest_temp, previous_manifest_path)
+        manifest_replaced = True
+        sync_directory(final_directory)
+        sync_directory(provider_root)
+    except BaseException:
+        cached_after_publish = _read_native_delta_cache(context, delta_work)
+        if group_id in cached_after_publish:
+            return cached_after_publish[group_id]
+        if source_moved and target.exists() and not source.exists():
+            try:
+                os.replace(target, source)
+            except OSError:
+                if manifest_replaced:
+                    raise BuildBlocked("prepared delta cache publication could not be recovered")
+                raise
+        raise
+    finally:
+        if manifest_temp.exists() and not manifest_temp.is_symlink():
+            with suppress(OSError):
+                manifest_temp.unlink()
+    for old_path in old_files:
+        old = Path(old_path)
+        if old != target and old.parent == final_directory and old.is_file() and not old.is_symlink():
+            with suppress(OSError):
+                old.unlink()
+    referenced_files = {Path(output["path"]).name for output in outputs}
+    for orphan in final_directory.iterdir():
+        if orphan.name in referenced_files or orphan.name == "manifest.json":
+            continue
+        if orphan.is_symlink() or not orphan.is_file():
+            continue
+        if (
+            re.fullmatch(r"delta-[0-9]{3}-[a-f0-9]{32}\.sqlite", orphan.name)
+            or re.fullmatch(r"manifest\.json\.tmp-[a-f0-9]{32}", orphan.name)
+        ):
+            with suppress(OSError):
+                orphan.unlink()
+    return {
+        "path": str(target),
+        "identity": list(identity(target)),
+        "members": list(expected_group[1]),
+        "metrics": group_record["metrics"],
+    }
+
+
+def _release_native_delta_cache_context(context: dict, *, discard: bool) -> None:
+    directory = context["directory"]
+    provider_root = context["providerRoot"]
+    lock = context.get("lock")
+    try:
+        if discard and directory.exists() and not directory.is_symlink():
+            if directory.parent != provider_root or directory.resolve(strict=True).parent != provider_root:
+                raise ValueError("native delta cache path escaped its owner")
+            shutil.rmtree(directory)
+    except OSError as error:
+        emit_event(
+            "FAIL",
+            operation="native-delta-cache-cleanup",
+            stage="native-write",
+            details={"errorType": type(error).__name__, "cleanupDeferred": True},
+        )
+    finally:
+        if lock is not None:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock.close()
 
 
 def _read_provider_input_cache(context: dict, provider: str) -> Path | None:
@@ -1622,12 +1977,17 @@ def _prepare_structural_table_delta(
                 raise BuildBlocked(f"{provider_scope[0]}: prepared key is missing for {table}")
 
             delta_table = f"structural_delta_{table}"
-            delta_schema = []
+            delta_before_schema = []
+            delta_target_schema = []
             for info in destination_info:
                 column = str(info[1])
                 if column in columns:
                     declared_type = str(info[2] or "")
-                    delta_schema.append(f'"{column}" {declared_type}'.rstrip())
+                    delta_before_schema.append(
+                        f'"__phase7_before_{column}" {declared_type}'.rstrip()
+                    )
+                    delta_target_schema.append(f'"{column}" {declared_type}'.rstrip())
+            delta_schema = [*delta_before_schema, *delta_target_schema]
             delta.execute(
                 f'CREATE TABLE "{delta_table}" '
                 f'(operation TEXT NOT NULL,{",".join(delta_schema)})'
@@ -1655,7 +2015,7 @@ def _prepare_structural_table_delta(
             def stage_rows() -> None:
                 if not staged:
                     return
-                placeholders = ",".join("?" for _ in range(len(columns) + 1))
+                placeholders = ",".join("?" for _ in range((len(columns) * 2) + 1))
                 delta.executemany(
                     f'INSERT INTO "{delta_table}" VALUES ({placeholders})', staged,
                 )
@@ -1672,14 +2032,14 @@ def _prepare_structural_table_delta(
                     old = next(old_rows, None)
                 elif old is None or new_key < old_key:
                     rows_read += 1
-                    staged.append(("insert", *incoming))
+                    staged.append(("insert", *((None,) * len(columns)), *incoming))
                     rows_inserted += 1
                     incoming = next(incoming_rows, None)
                 else:
                     rows_read += 2
                     rows_compared += 1
                     if tuple(old[position] for position in range(len(columns))) != incoming:
-                        staged.append(("update", *incoming))
+                        staged.append(("update", *old, *incoming))
                         rows_updated += 1
                     else:
                         rows_unchanged += 1
@@ -1982,12 +2342,22 @@ def _apply_prepared_structural_table_delta(
     table: str,
     key_columns: tuple[str, ...],
     prepared_metrics: dict[str, int],
+    provider_scope: tuple[str, ...] = (),
 ) -> dict[str, int]:
     delta_table = f"structural_delta_{table}"
     with closing(open_readonly(delta_path)) as delta:
         delta_info = delta.execute(f'PRAGMA table_info("{delta_table}")').fetchall()
-        columns = [str(row[1]) for row in delta_info if str(row[1]) != "operation"]
-        if not columns or not set(key_columns) <= set(columns):
+        delta_columns = [str(row[1]) for row in delta_info]
+        columns = [
+            column for column in delta_columns
+            if column != "operation" and not column.startswith("__phase7_before_")
+        ]
+        before_columns = [f"__phase7_before_{column}" for column in columns]
+        if (
+            not columns
+            or not set(key_columns) <= set(columns)
+            or delta_columns != ["operation", *before_columns, *columns]
+        ):
             raise BuildBlocked(f"prepared structural delta is invalid: {table}")
         update_columns = [column for column in columns if column not in key_columns]
         placeholders = ",".join("?" for _ in columns)
@@ -2005,22 +2375,106 @@ def _apply_prepared_structural_table_delta(
             sql += f" ON CONFLICT({conflict}) DO UPDATE SET {assignments} WHERE {changed}"
         else:
             sql += " ON CONFLICT DO NOTHING"
-        rows = delta.execute(
-            f'SELECT {quoted_columns} FROM "{delta_table}" ORDER BY rowid'
+        selected = ",".join(f'"{column}"' for column in delta_columns)
+        rows = delta.execute(f'SELECT {selected} FROM "{delta_table}" ORDER BY rowid')
+        batch_table = f"phase7_structural_batch_{table}"
+        destination.execute(f'DROP TABLE IF EXISTS temp."{batch_table}"')
+        batch_columns = ["operation TEXT NOT NULL"]
+        batch_columns.extend(f'"baseline_{index}"' for index in range(len(columns)))
+        batch_columns.extend(f'"target_{index}"' for index in range(len(columns)))
+        destination.execute(
+            f'CREATE TEMP TABLE "{batch_table}" ({",".join(batch_columns)})'
+        )
+        batch_insert = (
+            f'INSERT INTO temp."{batch_table}" VALUES '
+            f'({",".join("?" for _ in range((len(columns) * 2) + 1))})'
+        )
+        target_positions = {column: index for index, column in enumerate(columns)}
+        join = " AND ".join(
+            f't."{column}"=d."target_{target_positions[column]}"'
+            for column in key_columns
+        )
+        target_matches = " AND ".join(
+            f't."{column}" IS d."target_{index}"'
+            for index, column in enumerate(columns)
+        )
+        baseline_matches = " AND ".join(
+            f't."{column}" IS d."baseline_{index}"'
+            for index, column in enumerate(columns)
+        )
+        row_exists = f't."{key_columns[0]}" IS NOT NULL'
+        insert_conflict = (
+            f"(d.operation='insert' AND {row_exists} AND NOT ({target_matches}))"
+        )
+        update_conflict = (
+            f"(d.operation='update' AND (NOT ({row_exists}) OR "
+            f"(NOT ({target_matches}) AND NOT ({baseline_matches}))))"
+        )
+        duplicate_query = (
+            f'SELECT count(*), '
+            f'COALESCE(sum(CASE WHEN d.operation=\'insert\' THEN 1 ELSE 0 END),0), '
+            f'COALESCE(sum(CASE WHEN d.operation=\'update\' THEN 1 ELSE 0 END),0) '
+            f'FROM temp."{batch_table}" AS d JOIN "{table}" AS t ON {join} '
+            f'WHERE ({target_matches}) AND '
+            f"(d.operation='insert' OR NOT ({baseline_matches}))"
+        )
+        selected_keys = ",".join(
+            f'd."target_{target_positions[column]}"' for column in key_columns
+        )
+        conflict_query = (
+            f'SELECT {selected_keys} '
+            f'FROM temp."{batch_table}" AS d LEFT JOIN "{table}" AS t ON {join} '
+            f'WHERE ({insert_conflict} OR {update_conflict}) LIMIT 1'
         )
         changed_rows = 0
-        while batch := rows.fetchmany(5_000):
-            changed_rows += max(0, destination.executemany(sql, batch).rowcount)
+        duplicate_rows = duplicate_inserts = duplicate_updates = 0
+        try:
+            while batch := rows.fetchmany(5_000):
+                prepared_batch = []
+                target_batch = []
+                for row in batch:
+                    operation = str(row[0])
+                    if operation not in {"insert", "update"}:
+                        raise BuildBlocked(f"prepared structural delta has invalid operation: {table}")
+                    baseline = tuple(row[1:1 + len(columns)])
+                    target = tuple(row[1 + len(columns):])
+                    prepared_batch.append((operation, *baseline, *target))
+                    target_batch.append(target)
+                destination.executemany(batch_insert, prepared_batch)
+                conflict = destination.execute(conflict_query).fetchone()
+                if conflict is not None:
+                    conflict_key = tuple(conflict)
+                    scope = "|".join(provider_scope) or "unknown"
+                    raise BuildBlocked(
+                        f"prepared structural delta conflicts with an already-applied target: "
+                        f"table={table};providers={scope};key={conflict_key}"
+                    )
+                duplicate_count, duplicate_insert_count, duplicate_update_count = (
+                    destination.execute(duplicate_query).fetchone()
+                )
+                duplicate_rows += int(duplicate_count or 0)
+                duplicate_inserts += int(duplicate_insert_count or 0)
+                duplicate_updates += int(duplicate_update_count or 0)
+                changed_rows += max(0, destination.executemany(sql, target_batch).rowcount)
+                destination.execute(f'DELETE FROM temp."{batch_table}"')
+        finally:
+            destination.execute(f'DROP TABLE IF EXISTS temp."{batch_table}"')
     expected = int(prepared_metrics.get("rowsChanged", -1))
-    if expected < 0 or changed_rows != expected:
-        raise BuildBlocked(f"prepared structural delta no longer matches the SQLite baseline: {table}")
+    expected_changes = expected - duplicate_rows
+    if expected < 0 or expected_changes < 0 or changed_rows != expected_changes:
+        scope = "|".join(provider_scope) or "unknown"
+        raise BuildBlocked(
+            f"prepared structural delta no longer matches the SQLite baseline: "
+            f"table={table};providers={scope};expected={expected};"
+            f"alreadyApplied={duplicate_rows};actual={changed_rows}"
+        )
     return {
         "rowsRead": int(prepared_metrics.get("rowsRead", 0)),
         "rowsReadBeforeWrite": int(prepared_metrics.get("rowsRead", 0)),
         "rowsComparedBeforeWrite": int(prepared_metrics.get("rowsComparedBeforeWrite", 0)),
         "rowsChanged": changed_rows,
-        "rowsInserted": int(prepared_metrics.get("rowsInserted", 0)),
-        "rowsUpdated": int(prepared_metrics.get("rowsUpdated", 0)),
+        "rowsInserted": int(prepared_metrics.get("rowsInserted", 0)) - duplicate_inserts,
+        "rowsUpdated": int(prepared_metrics.get("rowsUpdated", 0)) - duplicate_updates,
         "rowsDeleted": int(prepared_metrics.get("rowsDeleted", 0)),
         "rowsUnchanged": int(prepared_metrics.get("rowsUnchanged", 0)),
     }
@@ -3625,6 +4079,7 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
                         raise BuildBlocked(f"{provider}: structural delta is missing for {table}")
                     provider_changes[table] = _apply_prepared_structural_table_delta(
                         connection, Path(entry["path"]), table, key_columns, counts,
+                        (provider,),
                     )
                 with closing(open_readonly(Path(entry["path"]))) as staged:
                     connection.executemany(
@@ -3672,7 +4127,7 @@ def _apply_provider_changes(connection, source, destination, job, metrics, expec
                     if not isinstance(counts, dict):
                         raise BuildBlocked(f"{group_key}: structural delta is missing for {table}")
                     structural_changes[table] = _apply_prepared_structural_table_delta(
-                        connection, delta_path, table, key_columns, counts,
+                        connection, delta_path, table, key_columns, counts, members,
                     )
                 group_metrics = metrics.setdefault("mergeGroupTableChanges", {}).setdefault(
                     group_key, {"members": list(members)}
@@ -3905,6 +4360,9 @@ def execute_native_candidate(
     database = candidate / DATABASE
     prepared_paths: dict[str, Path] = {}
     stop_time_delta_paths: set[Path] = set()
+    persistent_delta_paths: set[Path] = set()
+    delta_cache_context = None
+    native_update_succeeded = False
     temporary_workspace = None
     if changes:
         preparation_workspace = job.get("preparationWorkspace")
@@ -3979,6 +4437,35 @@ def execute_native_candidate(
                 (provider, (provider,))
                 for provider in sorted(prepared_delta_providers - grouped_provider_ids)
             )
+            cached_delta_records: dict[str, dict] = {}
+            delta_cache_status = "DISABLED"
+            delta_cache_persist_failed = False
+            delta_cache_published_count = 0
+            if delta_work:
+                try:
+                    delta_cache_context = _native_delta_cache_context(job, delta_work)
+                    if delta_cache_context is not None:
+                        cached_delta_records = _read_native_delta_cache(
+                            delta_cache_context, delta_work,
+                        )
+                        delta_cache_status = (
+                            "HIT" if len(cached_delta_records) == len(delta_work) else
+                            "PARTIAL" if cached_delta_records else "MISS"
+                        )
+                except (OSError, ValueError, TypeError) as error:
+                    if delta_cache_context is not None:
+                        _release_native_delta_cache_context(delta_cache_context, discard=False)
+                        delta_cache_context = None
+                    delta_cache_status = "SKIPPED_" + type(error).__name__
+                emit_event(
+                    "PROGRESS",
+                    operation="native-delta-cache",
+                    stage="incremental-preflight",
+                    details={
+                        "cacheStatus": delta_cache_status,
+                        "groupCount": len(delta_work),
+                    },
+                )
             emit_event(
                 "PROGRESS",
                 operation="provider-delta-plan",
@@ -3995,6 +4482,36 @@ def execute_native_candidate(
                 },
             )
             for group_number, (key, members) in enumerate(delta_work, start=1):
+                if key in cached_delta_records:
+                    delta_record = cached_delta_records[key]
+                    delta_path = Path(delta_record["path"])
+                    stop_time_delta_paths.add(delta_path)
+                    persistent_delta_paths.add(delta_path)
+                    if len(members) == 1 and key == members[0]:
+                        single_deltas[members[0]] = delta_record
+                    else:
+                        group_deltas[key] = delta_record
+                    emit_event(
+                        "PROGRESS",
+                        operation="provider-delta-group",
+                        stage="incremental-preflight",
+                        provider_id="|".join(members),
+                        details={
+                            "state": "completed",
+                            "cacheStatus": "HIT",
+                            "groupID": key,
+                            "groupNumber": group_number,
+                            "groupCount": len(delta_work),
+                            "rowsRead": delta_record["metrics"].get("rowsRead", 0),
+                            "rowsChanged": sum(delta_record["metrics"].get(name, 0) for name in (
+                                "rowsUpdated", "rowsInserted", "rowsDeleted",
+                            )),
+                            "deltaAllocatedBytes": delta_path.stat().st_blocks * 512,
+                            "freeBytes": free_bytes(root),
+                        },
+                    )
+                    continue
+
                 group_started_at = time.monotonic()
                 emit_event(
                     "START",
@@ -4032,6 +4549,26 @@ def execute_native_candidate(
                     "members": list(members),
                     "metrics": delta_metrics,
                 }
+                group_cache_status = "DISABLED"
+                if delta_cache_context is not None:
+                    try:
+                        cached = _publish_native_delta_cache(
+                            delta_cache_context, delta_work, group_number - 1, delta_record,
+                        )
+                    except (OSError, ValueError, TypeError) as error:
+                        cached = None
+                        delta_cache_persist_failed = True
+                        group_cache_status = "MISS_NOT_PERSISTED_" + type(error).__name__
+                    if cached is not None:
+                        delta_record = cached
+                        delta_path = Path(delta_record["path"])
+                        stop_time_delta_paths.add(delta_path)
+                        persistent_delta_paths.add(delta_path)
+                        delta_cache_published_count += 1
+                        group_cache_status = "PUBLISHED"
+                    else:
+                        group_cache_status = "MISS_NOT_PERSISTED"
+                        delta_cache_persist_failed = True
                 if len(members) == 1 and key == members[0]:
                     single_deltas[members[0]] = delta_record
                 else:
@@ -4044,6 +4581,7 @@ def execute_native_candidate(
                     elapsed_seconds=time.monotonic() - group_started_at,
                     details={
                         "state": "completed",
+                        "cacheStatus": group_cache_status,
                         "groupID": key,
                         "groupNumber": group_number,
                         "groupCount": len(delta_work),
@@ -4058,6 +4596,25 @@ def execute_native_candidate(
                         "deltaAllocatedBytes": delta_metrics.get("deltaAllocatedBytes", 0),
                         "peakStagingBytes": delta_metrics.get("peakStagingBytes", 0),
                         "freeBytes": free_bytes(root),
+                    },
+                )
+            if delta_cache_context is not None:
+                cached_total = len(cached_delta_records)
+                if len(delta_work) == 0 or cached_total == len(delta_work):
+                    delta_cache_status = "HIT"
+                elif delta_cache_persist_failed:
+                    delta_cache_status = "PARTIAL_NOT_PERSISTED" if cached_total else "MISS_NOT_PERSISTED"
+                else:
+                    delta_cache_status = "PUBLISHED"
+                emit_event(
+                    "PROGRESS",
+                    operation="native-delta-cache",
+                    stage="incremental-preflight",
+                    details={
+                        "cacheStatus": delta_cache_status,
+                        "cachedGroupCount": len(cached_delta_records),
+                        "publishedGroupCount": delta_cache_published_count,
+                        "groupCount": len(delta_work),
                     },
                 )
             metrics["seconds"]["provider_data_delta_preparation"] = (
@@ -4078,6 +4635,7 @@ def execute_native_candidate(
                 key: value["metrics"].get("ownershipTables", {})
                 for key, value in {**single_deltas, **group_deltas}.items()
             }
+            metrics["preparedDeltaCacheStatus"] = delta_cache_status
             job["preparedStopTimesDeltaByProvider"] = single_deltas
             job["preparedStopTimesDeltaGroups"] = group_deltas
             job["preparedMergeGroups"] = {
@@ -4104,6 +4662,8 @@ def execute_native_candidate(
             persistent_paths = job.get("_persistentProviderInputPaths", set())
             temporary_cache_directories = job.get("_temporaryProviderInputCacheDirectories", [])
             for delta_path in stop_time_delta_paths:
+                if delta_path in persistent_delta_paths:
+                    continue
                 for suffix in (
                     "", "-wal", "-shm", "-journal", ".winners.sqlite",
                     ".winners.sqlite-wal", ".winners.sqlite-shm", ".winners.sqlite-journal",
@@ -4123,6 +4683,9 @@ def execute_native_candidate(
                     shutil.rmtree(cache_directory)
             if temporary_workspace is not None:
                 temporary_workspace.cleanup()
+            if delta_cache_context is not None:
+                _release_native_delta_cache_context(delta_cache_context, discard=False)
+                delta_cache_context = None
             _release_provider_input_cache_locks(job)
             raise
         job["preparedProviderDatabases"] = {
@@ -4167,6 +4730,7 @@ def execute_native_candidate(
                 scoped_validation=True, metrics=metrics, reseal_evidence=job.get("resealEvidence"),
                 expected_active_baseline=expected,
             )
+            native_update_succeeded = True
             return {"status": "ACTIVE_UPDATED", "journal": str(journal), "metrics": metrics}
 
         journal = apply_candidate_update(
@@ -4175,11 +4739,14 @@ def execute_native_candidate(
             maximum_staging_bytes=job.get("maximumStagingBytes"),
             scoped_validation=True, metrics=metrics,
         )
+        native_update_succeeded = True
         return {"status": "CANDIDATE_UPDATED", "journal": str(journal), "metrics": metrics}
     finally:
         persistent_paths = job.get("_persistentProviderInputPaths", set())
         temporary_cache_directories = job.get("_temporaryProviderInputCacheDirectories", [])
         for delta_path in stop_time_delta_paths:
+            if delta_path in persistent_delta_paths:
+                continue
             for suffix in (
                 "", "-wal", "-shm", "-journal", ".winners.sqlite",
                 ".winners.sqlite-wal", ".winners.sqlite-shm", ".winners.sqlite-journal",
@@ -4199,6 +4766,10 @@ def execute_native_candidate(
                 shutil.rmtree(cache_directory)
         if temporary_workspace is not None:
             temporary_workspace.cleanup()
+        if delta_cache_context is not None:
+            _release_native_delta_cache_context(
+                delta_cache_context, discard=native_update_succeeded,
+            )
         _release_provider_input_cache_locks(job)
 
 

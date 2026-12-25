@@ -1,5 +1,7 @@
 """Regression coverage for the raw-input manifest and planner boundary."""
 
+import io
+import contextlib
 import json
 import os
 import subprocess
@@ -400,6 +402,36 @@ class VerifiedUpstreamTests(unittest.TestCase):
         self.assertEqual(summary["status"], "PARTIAL")
         self.assertEqual(summary["reasons"], {"disk-budget": 1})
         self.assertFalse((persistent_cache_root / "germany/current.zip").exists())
+
+    def test_verified_cache_promotion_logs_sanitized_error_detail(self):
+        workspace_cache_root = self.root / "workspace-cache"
+        persistent_cache_root = self.root / "persistent-cache"
+        source_cache = GTFSArtifactCache(workspace_cache_root)
+        source_feed = self.receipt("promotion-diagnostic")
+        with patch("scripts.gtfs_source_cache.urllib.request.urlopen", return_value=FakeResponse(
+            Path(source_feed["path"]).read_bytes(), headers={"ETag": '"diagnostic"'},
+        )):
+            source_cache.resolve("germany", "https://example.test/germany.zip", metadata_probe=False)
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output), patch.object(
+            GTFSArtifactCache,
+            "resolve",
+            side_effect=ValueError("invalid state at https://account.example/feed?token=private"),
+        ):
+            summary = builder.persist_verified_cache_heads(
+                workspace_cache_root, persistent_cache_root,
+                already_allocated_bytes=0,
+                maximum_additional_bytes=1024**3,
+                minimum_free_bytes=0,
+            )
+
+        events = [json.loads(line.removeprefix("[Pipeline] "))
+                  for line in output.getvalue().splitlines() if line.startswith("[Pipeline] ")]
+        skipped = next(event for event in events if event.get("providerID") == "germany")
+        self.assertEqual(summary["reasons"], {"promotion-failed:ValueError": 1})
+        self.assertEqual(skipped["errorDetail"], "invalid state at <url>")
+        self.assertNotIn("account.example", output.getvalue())
+        self.assertNotIn("private", output.getvalue())
 
     def test_calendar_exclusion_does_not_remove_rule_coverage(self):
         path = self.root / "exceptions.zip"

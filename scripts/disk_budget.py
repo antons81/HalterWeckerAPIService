@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextvars
 import fcntl
+import io
 import json
 import os
 import signal
@@ -406,6 +407,13 @@ def run_guarded(
     stage = os.environ.get("HALTEWECKER_PIPELINE_STAGE")
     release_id = os.environ.get("HALTEWECKER_PIPELINE_RELEASE_ID")
     provider_id = os.environ.get("HALTEWECKER_PIPELINE_PROVIDER_ID")
+    observed_child: dict[str, str | None] = {
+        "stage": stage,
+        "operation": None,
+        "providerID": provider_id,
+    }
+    observed_child_lock = threading.Lock()
+    output_thread = None
     heartbeat_seconds = max(1.0, heartbeat_seconds)
     next_heartbeat = started_at + heartbeat_seconds
     emit_event("START", operation=operation, stage=stage, release_id=release_id,
@@ -449,7 +457,40 @@ def run_guarded(
             child_env["HALTEWECKER_INCREMENTAL_SUPERVISED"] = "1"
             child_env["HALTEWECKER_INCREMENTAL_INHERITED_LOCK_FDS"] = ",".join(map(str, budget.lock_fds))
         process_options["env"] = child_env
+        process_options.update(stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         process = subprocess.Popen(background_command(command), **process_options)
+
+        if isinstance(process.stderr, io.TextIOBase):
+            def relay_child_events() -> None:
+                for line in process.stderr:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                    prefix = "[Pipeline] "
+                    if not line.startswith(prefix):
+                        continue
+                    try:
+                        payload = json.loads(line[len(prefix):])
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    with observed_child_lock:
+                        child_stage = payload.get("stage")
+                        child_operation = payload.get("operation")
+                        child_provider = payload.get("providerID")
+                        if isinstance(child_stage, str) and child_stage:
+                            observed_child["stage"] = child_stage
+                        if isinstance(child_operation, str) and child_operation:
+                            observed_child["operation"] = child_operation
+                        if isinstance(child_provider, str) and child_provider:
+                            observed_child["providerID"] = child_provider
+
+            output_thread = threading.Thread(
+                target=relay_child_events,
+                name="guarded-child-event-relay",
+                daemon=True,
+            )
+            output_thread.start()
 
         def interrupted(signum, _frame):
             raise InterruptedError(f"build interrupted by signal {signum}")
@@ -493,8 +534,14 @@ def run_guarded(
                         "peakAdditionalBytes": budget.peak_additional_bytes,
                         "effectiveAdditionalBudgetBytes": budget.effective_budget,
                     })
-                emit_event("HEARTBEAT", operation=operation, stage=stage,
-                           release_id=release_id, provider_id=provider_id,
+                with observed_child_lock:
+                    current_stage = observed_child["stage"]
+                    current_child_operation = observed_child["operation"]
+                    current_provider = observed_child["providerID"]
+                if current_child_operation:
+                    details["childOperation"] = current_child_operation
+                emit_event("HEARTBEAT", operation=operation, stage=current_stage,
+                           release_id=release_id, provider_id=current_provider,
                            elapsed_seconds=now - started_at, details=details)
                 next_heartbeat = now + heartbeat_seconds
             time.sleep(interval)
@@ -509,6 +556,10 @@ def run_guarded(
             if process is not None and process.poll() is None:
                 terminate_build(process)
         finally:
+            if output_thread is not None:
+                output_thread.join(timeout=5)
+            if process is not None and isinstance(process.stderr, io.TextIOBase):
+                process.stderr.close()
             for signum, handler in previous_handlers.items():
                 signal.signal(signum, handler)
             print(f"[DiskBudget] minimum_free_bytes={minimum_observed} reserve_gib={minimum_gib}", flush=True)
@@ -526,8 +577,14 @@ def run_guarded(
                     "peakAdditionalBytes": budget.peak_additional_bytes,
                     "effectiveAdditionalBudgetBytes": budget.effective_budget,
                 })
-            emit_event(final_status, operation=operation, stage=stage,
-                       release_id=release_id, provider_id=provider_id,
+            with observed_child_lock:
+                final_stage = observed_child["stage"]
+                final_child_operation = observed_child["operation"]
+                final_provider = observed_child["providerID"]
+            if final_child_operation:
+                details["childOperation"] = final_child_operation
+            emit_event(final_status, operation=operation, stage=final_stage,
+                       release_id=release_id, provider_id=final_provider,
                        elapsed_seconds=time.monotonic() - started_at, details=details)
 
 

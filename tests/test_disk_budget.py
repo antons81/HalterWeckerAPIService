@@ -78,6 +78,40 @@ class DiskBudgetTests(unittest.TestCase):
         self.assertEqual(events[1]["operation"], "importer.py")
         self.assertEqual(events[1]["freeBytes"], 40 * GIB)
 
+    def test_guarded_heartbeat_tracks_child_stage(self):
+        output = io.StringIO()
+        event = json.dumps({
+            "event": "START",
+            "operation": "sqlite-undo-capture",
+            "stage": "native-write",
+            "providerID": "provider-fixture",
+        })
+        command = [
+            sys.executable,
+            "-c",
+            "import sys,time; "
+            f"print('[Pipeline] {event}', file=sys.stderr, flush=True); "
+            "time.sleep(1.2)",
+        ]
+        with patch("scripts.disk_budget.free_bytes", return_value=40 * GIB), \
+             patch.dict("os.environ", {
+                 "HALTEWECKER_PIPELINE_OPERATION": "incremental_pipeline_orchestrator",
+                 "HALTEWECKER_PIPELINE_STAGE": "incremental-preflight",
+             }), contextlib.redirect_stderr(output):
+            result = run_guarded(
+                command,
+                Path("/tmp"),
+                interval=0.01,
+                heartbeat_seconds=1,
+            )
+        self.assertEqual(result, 0)
+        events = [json.loads(line.removeprefix("[Pipeline] "))
+                  for line in output.getvalue().splitlines() if line.startswith("[Pipeline] ")]
+        heartbeat = next(event for event in events if event["event"] == "HEARTBEAT")
+        self.assertEqual(heartbeat["stage"], "native-write")
+        self.assertEqual(heartbeat["childOperation"], "sqlite-undo-capture")
+        self.assertEqual(heartbeat["providerID"], "provider-fixture")
+
     def test_build_failure_is_propagated(self):
         result, *_ = self.run_fixture([30 * GIB, 30 * GIB], status=7)
         self.assertEqual(result, 7)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,22 @@ from typing import Any, Callable
 
 
 HEARTBEAT_INTERVAL_SECONDS = 45.0
+
+
+def safe_error_detail(error: Exception) -> str:
+    detail = str(error).replace("\r", " ").replace("\n", " ")
+    detail = re.sub(r"https?://[^\s,;'\"<>]+", "<url>", detail)
+    detail = re.sub(
+        r"(?i)\b(authorization|proxy-authorization)\b\s*[:=]\s*(?:bearer\s+)?[^,\s;&'\"]+",
+        r"\1=<redacted>",
+        detail,
+    )
+    detail = re.sub(
+        r"(?i)\b(authorization|proxy-authorization|x-api-key|api[_-]?key|token|password|secret|signature|sig)\b\s*[:=]\s*['\"]?[^,\s;&'\"]+",
+        r"\1=<redacted>",
+        detail,
+    )
+    return detail[:240] or "<empty>"
 
 
 def emit_event(
@@ -88,13 +105,14 @@ class OperationMonitor(AbstractContextManager):
                        elapsed_seconds=time.monotonic() - self.started_at,
                        details={"state": "running"})
 
-    def __exit__(self, exception_type, _exception, _traceback) -> bool:
+    def __exit__(self, exception_type, exception, _traceback) -> bool:
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
         details = {"state": "completed"} if exception_type is None else {
             "state": "failed",
             "errorType": exception_type.__name__,
+            "errorDetail": safe_error_detail(exception),
         }
         emit_event("PASS" if exception_type is None else "FAIL",
                    operation=self.operation, stage=self.stage,
